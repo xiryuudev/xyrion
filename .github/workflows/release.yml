@@ -46,13 +46,17 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release
+          key: release-v2
 
       # The rust-cache key does not include build-script env vars, so an older
       # cached whisper.cpp built with GGML_NATIVE=ON (AVX-512 code) could be
       # reused; force a re-configure with the portable baseline flags.
       - name: Rebuild whisper.cpp with portable CPU baseline
-        run: cargo clean -p whisper-rs-sys -p whisper-rs
+        run: |
+          # `cargo clean -p` without a profile filter does not remove the
+          # release-profile build, so clean both profiles explicitly.
+          cargo clean -p whisper-rs-sys -p whisper-rs
+          cargo clean --release -p whisper-rs-sys -p whisper-rs
 
       - name: Compute release metadata
         id: meta
