@@ -7,17 +7,20 @@
 //! written on Save.
 
 pub mod activity;
+pub mod artifacts;
 pub mod chat;
 pub mod compact;
 pub mod dashboard;
 pub mod diff;
 pub mod inbox;
+pub mod markdown;
 pub mod memory;
 pub mod orb;
 pub mod overlay;
 pub mod settings;
 pub mod skills;
 pub mod theme;
+pub mod tray;
 pub mod widgets;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,8 +36,9 @@ use eframe::NativeOptions;
 use crate::config::{AppPaths, Config, UiConfig};
 use crate::i18n::{resolve, t, Lang};
 use crate::state::{
-    ActivityItem, AssistantState, BackendTx, ChatMessage, ConfirmRequest, DiffEntry, InboxItem,
-    JobInfo, MemoryFact, NoteInfo, Shared, SkillInfo, Toast, UsageStats,
+    ActivityItem, Artifact, AssistantState, BackendMsg, BackendTx, ChatMessage, ConfirmRequest,
+    DiffEntry, InboxItem, JobInfo, MemoryFact, ModelEntry, NoteInfo, Shared, SkillInfo,
+    ThinkingState, Toast, UpdateState, UsageStats, VoiceOption,
 };
 
 use self::orb::{Orb, OrbFrame};
@@ -131,6 +135,12 @@ pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String>
         viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnTop);
     }
 
+    let tray = tray::TrayState::spawn(cfg.ui.tray_enabled && shot_path.is_none());
+    let start_hidden = tray.active && cfg.ui.start_hidden && shot_path.is_none();
+    if start_hidden {
+        viewport = viewport.with_visible(false);
+    }
+
     let options = NativeOptions {
         viewport,
         ..Default::default()
@@ -139,7 +149,16 @@ pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String>
     eframe::run_native(
         "Xyrion",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, shared, tx, paths)))),
+        Box::new(move |cc| {
+            Ok(Box::new(App::new(
+                cc,
+                shared,
+                tx,
+                paths,
+                tray,
+                start_hidden,
+            )))
+        }),
     )
     .map_err(|e| format!("eframe: {e}"))
 }
@@ -251,6 +270,16 @@ pub struct Snapshot {
     pub usage: UsageStats,
     pub active_session: String,
     pub cancel: Arc<AtomicBool>,
+    pub thinking: ThinkingState,
+    pub model_catalog: Vec<ModelEntry>,
+    pub model_catalog_for: Option<String>,
+    pub model_catalog_loading: bool,
+    pub model_catalog_error: Option<String>,
+    pub voice_catalog: Vec<VoiceOption>,
+    pub artifacts: Vec<Artifact>,
+    pub update: UpdateState,
+    pub window_show_request: u64,
+    pub last_prompt_tokens: Option<u64>,
 }
 
 impl Snapshot {
@@ -274,6 +303,16 @@ impl Snapshot {
             usage: s.usage.clone(),
             active_session: s.active_session.clone(),
             cancel: s.cancel.clone(),
+            thinking: s.thinking.clone(),
+            model_catalog: s.model_catalog.clone(),
+            model_catalog_for: s.model_catalog_for.clone(),
+            model_catalog_loading: s.model_catalog_loading,
+            model_catalog_error: s.model_catalog_error.clone(),
+            voice_catalog: s.voice_catalog.clone(),
+            artifacts: s.artifacts.clone(),
+            update: s.update.clone(),
+            window_show_request: s.window_show_request,
+            last_prompt_tokens: s.last_prompt_tokens,
         };
         if expanded {
             match tab {
@@ -345,6 +384,12 @@ pub struct App {
     settings: settings::SettingsUi,
     overlay: OverlayUi,
     shot: Option<ShotState>,
+    tray: tray::TrayState,
+    hidden: bool,
+    quitting: bool,
+    last_show_request: u64,
+    minimized_prev: bool,
+    artifacts: artifacts::ArtifactWindows,
 }
 
 impl App {
@@ -353,6 +398,8 @@ impl App {
         shared: Shared,
         tx: BackendTx,
         paths: AppPaths,
+        tray: tray::TrayState,
+        hidden: bool,
     ) -> Self {
         let cfg = {
             let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -415,7 +462,41 @@ impl App {
             settings: settings::SettingsUi::new(&cfg),
             overlay: OverlayUi::default(),
             shot,
+            tray,
+            hidden,
+            quitting: false,
+            last_show_request: 0,
+            minimized_prev: false,
+            artifacts: artifacts::ArtifactWindows::default(),
         }
+    }
+
+    fn reveal_window(&mut self, ctx: &egui::Context, compact_if_hidden: bool, ui: &UiConfig) {
+        let was_hidden = self.hidden;
+        if was_hidden && compact_if_hidden {
+            set_expanded(ctx, &mut self.expanded, false, ui);
+        }
+        if was_hidden {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            self.hidden = false;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        self.hidden = true;
+        ctx.request_repaint();
+    }
+
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        let _ = self.tx.send(BackendMsg::Shutdown);
+        self.tray.shutdown();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     /// Hidden screenshot hook: after N frames, ask eframe for a framebuffer
@@ -501,6 +582,59 @@ impl eframe::App for App {
             self.applied_accent = snap.config.ui.accent.clone();
         }
 
+        // ── Tray actions, hide/show requests and close handling ──────────
+        for action in self.tray.poll() {
+            match action {
+                tray::TrayAction::Show => {
+                    self.reveal_window(&ctx, true, &snap.config.ui);
+                }
+                tray::TrayAction::NewChat => {
+                    let _ = self.tx.send(BackendMsg::NewSession);
+                    self.tab = Tab::Chat;
+                    set_expanded(&ctx, &mut self.expanded, true, &snap.config.ui);
+                    self.reveal_window(&ctx, false, &snap.config.ui);
+                }
+                tray::TrayAction::Settings => {
+                    self.tab = Tab::Settings;
+                    set_expanded(&ctx, &mut self.expanded, true, &snap.config.ui);
+                    self.reveal_window(&ctx, false, &snap.config.ui);
+                }
+                tray::TrayAction::Quit => self.quit(&ctx),
+            }
+        }
+        if snap.window_show_request != self.last_show_request {
+            self.last_show_request = snap.window_show_request;
+            if self.hidden {
+                self.reveal_window(&ctx, true, &snap.config.ui);
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+        if self.shot.is_none() {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                if self.quitting || !self.tray.active || !snap.config.ui.close_to_tray {
+                    if !self.quitting {
+                        self.quitting = true;
+                        let _ = self.tx.send(BackendMsg::Shutdown);
+                        self.tray.shutdown();
+                    }
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.hide_to_tray(&ctx);
+                }
+            }
+            if self.tray.active && snap.config.ui.minimize_to_tray && !self.hidden {
+                let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+                if minimized && !self.minimized_prev {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    self.hide_to_tray(&ctx);
+                }
+                self.minimized_prev = minimized;
+            } else {
+                self.minimized_prev = false;
+            }
+        }
+
         // Smooth the audio level so the orb reacts fluidly.
         let target = snap.level.clamp(0.0, 1.0);
         self.smoothed_level += (target - self.smoothed_level) * 0.22;
@@ -581,12 +715,19 @@ impl eframe::App for App {
         overlay::toasts(&ctx, &c, self.expanded);
         overlay::confirm_modal(&ctx, &c, &mut self.overlay);
 
-        // ── Screenshot hook + animation ──────────────────────────────────
+        // ── Artifact windows + screenshot hook + animation ───────────────
         drop(c);
+        self.artifacts
+            .show(&ctx, &self.shared, &snap.artifacts, &theme);
         drop(theme);
         drop(snap);
         self.handle_screenshot(&ctx);
-        ctx.request_repaint_after(Duration::from_millis(16));
+        if self.hidden {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

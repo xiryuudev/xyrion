@@ -2,7 +2,8 @@
 #
 # Xyrion installer — builds and installs Xyrion (holographic, local-first voice
 # assistant for Linux) from this repository, then sets up the local speech
-# models, the Piper TTS engine + Indonesian voice, and desktop integration.
+# models (Whisper STT + tiny wake-word model, Piper TTS + Indonesian voices),
+# the optional online edge-tts provider, and desktop integration.
 #
 # Usage:
 #   ./install.sh                 Build + install (asks before optional extras)
@@ -20,9 +21,16 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 WHISPER_MODEL_FILE="ggml-small-q5_1.bin"
 WHISPER_MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${WHISPER_MODEL_FILE}"
+# Tiny Whisper model used for VAD-gated wake-word spotting (fallback: STT model).
+WAKE_MODEL_FILE="ggml-tiny-q5_1.bin"
+WAKE_MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${WAKE_MODEL_FILE}"
+# Indonesian Piper voices: News TTS (female, rhasspy) + Indo Goreng (male, community).
 PIPER_VOICE_BASE="https://huggingface.co/rhasspy/piper-voices/resolve/main/id/id_ID/news_tts/medium"
 PIPER_VOICE_ONNX="id_ID-news_tts-medium.onnx"
 PIPER_VOICE_JSON="id_ID-news_tts-medium.onnx.json"
+INDO_GORENG_BASE="https://huggingface.co/psilab/piper-tts-finetune/resolve/main/tts-model/id"
+INDO_GORENG_ONNX="indo_goreng.onnx"
+INDO_GORENG_JSON="indo_goreng.onnx.json"
 
 INSTALL_AUTOSTART=0
 INSTALL_DEPS=1
@@ -65,15 +73,21 @@ WHAT IT DOES:
      Wayland, X11, xkbcommon headers) unless --no-deps is given
   3. Installs Rust via rustup if cargo is missing
   4. Builds Xyrion in release mode and installs the binary to ~/.local/bin/xyrion
-  5. Downloads the Whisper STT model (~181 MB) to ~/.local/share/xyrion/models/
-  6. Installs Piper TTS (uv tool preferred, else Python venv) and the Indonesian
-     voice id_ID-news_tts-medium to ~/.local/share/xyrion/models/piper/
-  7. Optionally installs helper tools: grim, wl-clipboard, playerctl,
-     pipewire (pw-cli), libnotify (notify-send)
-  8. Installs the desktop entry and icon; --autostart adds the autostart entry
+  5. Downloads the Whisper STT model ggml-small-q5_1.bin (~181 MB) and the
+     wake-word model ggml-tiny-q5_1.bin (~31 MB) to ~/.local/share/xyrion/models/
+  6. Installs Piper TTS (uv tool preferred, else Python venv) and two Indonesian
+     voices to ~/.local/share/xyrion/models/piper/:
+       id_ID-news_tts-medium (female) and indo_goreng (male)
+  7. Installs the optional online TTS provider edge-tts (uv tool preferred,
+     else Python venv) and links it on PATH as ~/.local/bin/edge-tts
+  8. Optionally installs helper tools: ffmpeg (needed by edge-tts voices),
+     grim, wl-clipboard, playerctl, pipewire (pw-cli), libnotify (notify-send)
+  9. Installs the desktop entry and icon; --autostart adds the autostart entry
 
 The script is idempotent and never deletes user data. Network downloads use
-curl (or wget); TTS/voice/model failures are warnings, not fatal errors.
+curl (or wget); model, voice, Piper and edge-tts failures are warnings, not
+fatal errors. edge-tts voices are online (text is sent to Microsoft); local
+Piper voices work without network or ffmpeg.
 
 After installing, see the "Next steps" printed at the end.
 EOF
@@ -115,8 +129,11 @@ BIN_DIR="$HOME/.local/bin"
 MODELS_DIR="$DATA_DIR/models"
 PIPER_DIR="$MODELS_DIR/piper"
 WHISPER_PATH="$MODELS_DIR/$WHISPER_MODEL_FILE"
+WAKE_MODEL_PATH="$MODELS_DIR/$WAKE_MODEL_FILE"
 PIPER_ONNX_PATH="$PIPER_DIR/$PIPER_VOICE_ONNX"
 PIPER_JSON_PATH="$PIPER_DIR/$PIPER_VOICE_JSON"
+INDO_GORENG_ONNX_PATH="$PIPER_DIR/$INDO_GORENG_ONNX"
+INDO_GORENG_JSON_PATH="$PIPER_DIR/$INDO_GORENG_JSON"
 
 PM=""
 declare -a BUILD_PKGS=()
@@ -153,19 +170,20 @@ setup_pm_lists() {
     case "$PM" in
         pacman)
             BUILD_PKGS=(base-devel clang cmake pkgconf alsa-lib libxkbcommon wayland libx11)
-            OPT_PKGS=(grim wl-clipboard playerctl pipewire libnotify)
+            OPT_PKGS=(grim wl-clipboard playerctl pipewire libnotify ffmpeg)
             ;;
         apt-get)
             BUILD_PKGS=(build-essential clang cmake pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev)
-            OPT_PKGS=(grim wl-clipboard playerctl pipewire libnotify-bin)
+            OPT_PKGS=(grim wl-clipboard playerctl pipewire libnotify-bin ffmpeg)
             ;;
         dnf)
             BUILD_PKGS=(gcc clang cmake make pkgconf-pkg-config alsa-lib-devel libxkbcommon-devel wayland-devel libX11-devel)
-            OPT_PKGS=(grim wl-clipboard playerctl pipewire libnotify)
+            # Fedora ships ffmpeg-free in its default repos; RPM Fusion's ffmpeg also works.
+            OPT_PKGS=(grim wl-clipboard playerctl pipewire libnotify ffmpeg-free)
             ;;
         zypper)
             BUILD_PKGS=(gcc clang cmake make pkg-config alsa-devel libxkbcommon-devel wayland-devel libX11-devel)
-            OPT_PKGS=(grim wl-clipboard playerctl pipewire libnotify-tools)
+            OPT_PKGS=(grim wl-clipboard playerctl pipewire libnotify-tools ffmpeg)
             ;;
     esac
 }
@@ -238,6 +256,53 @@ fetch_file() {
         return 1
     fi
     mv -f -- "$part" "$dest"
+}
+
+# Ensure both files of a Piper voice exist under $PIPER_DIR (idempotent; best effort).
+# Usage: install_piper_voice <label> <base_url> <onnx_name> <json_name> [onnx_min_bytes] [json_min_bytes]
+install_piper_voice() {
+    local label="$1"
+    local base="$2"
+    local onnx_name="$3"
+    local json_name="$4"
+    local onnx_min="${5:-10000000}"
+    local json_min="${6:-500}"
+    local onnx_path="$PIPER_DIR/$onnx_name"
+    local json_path="$PIPER_DIR/$json_name"
+
+    if [ -s "$onnx_path" ] && [ -s "$json_path" ]; then
+        ok "Piper voice already present: $onnx_path"
+        return 0
+    fi
+
+    if [ -s "$onnx_path" ]; then
+        info "Downloading the missing config for $label ($json_name)..."
+    else
+        info "Downloading $label voice $onnx_name from Hugging Face..."
+    fi
+
+    local voice_ok=1
+    if [ ! -s "$onnx_path" ]; then
+        if ! fetch_file "$base/$onnx_name" "$onnx_path" "$onnx_min"; then
+            voice_ok=0
+            warn "Could not download $onnx_name."
+        fi
+    fi
+    if [ ! -s "$json_path" ]; then
+        if ! fetch_file "$base/$json_name" "$json_path" "$json_min"; then
+            voice_ok=0
+            warn "Could not download $json_name."
+        fi
+    fi
+
+    if [ "$voice_ok" -eq 1 ]; then
+        ok "Piper voice installed: $label ($onnx_path)"
+        return 0
+    fi
+    warn "Voice files for $label are incomplete; TTS with this voice may not work until both files are present:"
+    warn "  curl -L --fail -o \"$onnx_path\" \"$base/$onnx_name\""
+    warn "  curl -L --fail -o \"$json_path\" \"$base/$json_name\""
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -351,7 +416,7 @@ mv -f "$BIN_DIR/.xyrion.new" "$BIN_DIR/xyrion"
 ok "Installed binary: $BIN_DIR/xyrion ($("$BIN_DIR/xyrion" --version 2>/dev/null | head -1))"
 
 # ---------------------------------------------------------------------------
-# 5. Config & data directories + Whisper STT model
+# 5. Config & data directories + Whisper STT & wake models
 # ---------------------------------------------------------------------------
 log "Preparing config and data directories"
 
@@ -373,8 +438,22 @@ else
     fi
 fi
 
+log "Checking Whisper wake-word model (tiny)"
+if [ -s "$WAKE_MODEL_PATH" ]; then
+    ok "Wake model already present: $WAKE_MODEL_PATH ($(du -h "$WAKE_MODEL_PATH" 2>/dev/null | cut -f1 || echo 'unknown size'))"
+else
+    info "Downloading $WAKE_MODEL_FILE (~31 MB) from Hugging Face..."
+    if fetch_file "$WAKE_MODEL_URL" "$WAKE_MODEL_PATH" 20000000; then
+        ok "Wake model downloaded: $WAKE_MODEL_PATH ($(du -h "$WAKE_MODEL_PATH" 2>/dev/null | cut -f1 || echo 'unknown size'))"
+    else
+        warn "Could not download the wake-word model; wake-word spotting falls back to the STT model (slower) or stays off if no model is available."
+        warn "Push-to-talk (xyrion trigger) still works. Manual download:"
+        warn "  curl -L --fail -o \"$WAKE_MODEL_PATH\" \"$WAKE_MODEL_URL\""
+    fi
+fi
+
 # ---------------------------------------------------------------------------
-# 6. Piper TTS + Indonesian voice (best effort; the app also runs without TTS)
+# 6. Piper TTS + Indonesian voices (best effort; the app also runs without TTS)
 # ---------------------------------------------------------------------------
 log "Checking Piper TTS"
 
@@ -447,39 +526,83 @@ if [ "$piper_ready" -eq 0 ]; then
     fi
 fi
 
-log "Checking Indonesian Piper voice"
-if [ -s "$PIPER_ONNX_PATH" ] && [ -s "$PIPER_JSON_PATH" ]; then
-    ok "Piper voice already present: $PIPER_ONNX_PATH"
-else
-    if [ -s "$PIPER_ONNX_PATH" ]; then
-        info "Downloading the missing Indonesian Piper voice config ($PIPER_VOICE_JSON)..."
-    else
-        info "Downloading Indonesian voice $PIPER_VOICE_ONNX (~60 MB) from Hugging Face..."
-    fi
-    voice_ok=1
-    if [ ! -s "$PIPER_ONNX_PATH" ]; then
-        if ! fetch_file "$PIPER_VOICE_BASE/$PIPER_VOICE_ONNX" "$PIPER_ONNX_PATH" 10000000; then
-            voice_ok=0
-            warn "Could not download $PIPER_VOICE_ONNX."
+log "Checking Indonesian Piper voices"
+install_piper_voice "News TTS — Indonesian (female)" "$PIPER_VOICE_BASE" "$PIPER_VOICE_ONNX" "$PIPER_VOICE_JSON" 10000000 500
+install_piper_voice "Indo Goreng — Indonesian (male)" "$INDO_GORENG_BASE" "$INDO_GORENG_ONNX" "$INDO_GORENG_JSON" 10000000 500
+
+# ---------------------------------------------------------------------------
+# 7. edge-tts — optional online TTS provider (best effort; Piper alone is enough)
+# ---------------------------------------------------------------------------
+log "Checking edge-tts (optional online TTS)"
+
+edge_tts_ready=0
+if command -v edge-tts >/dev/null 2>&1 && edge-tts --version >/dev/null 2>&1; then
+    ok "edge-tts already available on PATH: $(command -v edge-tts) ($(edge-tts --version 2>/dev/null | head -1))"
+    edge_tts_ready=1
+fi
+
+if [ "$edge_tts_ready" -eq 0 ]; then
+    edge_tts_src=""
+
+    # Preferred: uv tool install (same mechanism as Piper).
+    if command -v uv >/dev/null 2>&1; then
+        info "Installing edge-tts with 'uv tool install edge-tts'..."
+        if uv tool install edge-tts >/dev/null 2>&1 || uv tool install edge-tts; then
+            uv_bin_dir="$(uv tool dir --bin 2>/dev/null || true)"
+            [ -n "$uv_bin_dir" ] || uv_bin_dir="$BIN_DIR"
+            if [ -x "$uv_bin_dir/edge-tts" ]; then
+                edge_tts_src="$uv_bin_dir/edge-tts"
+            fi
         fi
     fi
-    if [ ! -s "$PIPER_JSON_PATH" ]; then
-        if ! fetch_file "$PIPER_VOICE_BASE/$PIPER_VOICE_JSON" "$PIPER_JSON_PATH" 500; then
-            voice_ok=0
-            warn "Could not download $PIPER_VOICE_JSON."
+
+    # Fallback: isolated Python venv + pip.
+    if [ -z "$edge_tts_src" ] && command -v python3 >/dev/null 2>&1; then
+        edge_venv_dir="$DATA_DIR/edge-tts-venv"
+        info "Trying pip fallback in a virtualenv at $edge_venv_dir ..."
+        if [ ! -x "$edge_venv_dir/bin/python" ]; then
+            python3 -m venv "$edge_venv_dir" >/dev/null 2>&1 || true
+        fi
+        if [ -x "$edge_venv_dir/bin/python" ] && [ -x "$edge_venv_dir/bin/pip" ]; then
+            "$edge_venv_dir/bin/pip" install --quiet --upgrade pip >/dev/null 2>&1 || true
+            if "$edge_venv_dir/bin/pip" install --quiet edge-tts; then
+                if [ -x "$edge_venv_dir/bin/edge-tts" ]; then
+                    edge_tts_src="$edge_venv_dir/bin/edge-tts"
+                fi
+            fi
         fi
     fi
-    if [ "$voice_ok" -eq 1 ]; then
-        ok "Indonesian Piper voice installed: $PIPER_ONNX_PATH"
+
+    if [ -z "$edge_tts_src" ]; then
+        warn "Could not install edge-tts automatically (online TTS is optional; local Piper voices still work)."
+        warn "Install it later with one of:"
+        warn "  uv tool install edge-tts"
+        warn "  python3 -m venv \"$DATA_DIR/edge-tts-venv\" && \"$DATA_DIR/edge-tts-venv/bin/pip\" install edge-tts && ln -s \"$DATA_DIR/edge-tts-venv/bin/edge-tts\" \"$BIN_DIR/edge-tts\""
     else
-        warn "Voice files are incomplete; TTS may not work until both files are present:"
-        warn "  curl -L --fail -o \"$PIPER_ONNX_PATH\" \"$PIPER_VOICE_BASE/$PIPER_VOICE_ONNX\""
-        warn "  curl -L --fail -o \"$PIPER_JSON_PATH\" \"$PIPER_VOICE_BASE/$PIPER_VOICE_JSON\""
+        mkdir -p "$BIN_DIR"
+        if [ "$edge_tts_src" = "$BIN_DIR/edge-tts" ]; then
+            ok "edge-tts installed: $BIN_DIR/edge-tts"
+        elif [ -L "$BIN_DIR/edge-tts" ] && [ ! -e "$BIN_DIR/edge-tts" ]; then
+            # Stale/broken symlink owned by a previous install: replace it.
+            rm -f -- "$BIN_DIR/edge-tts"
+            ln -s "$edge_tts_src" "$BIN_DIR/edge-tts"
+            ok "edge-tts installed (replaced stale symlink): $BIN_DIR/edge-tts -> $edge_tts_src"
+        elif [ -e "$BIN_DIR/edge-tts" ] || [ -L "$BIN_DIR/edge-tts" ]; then
+            if [ -L "$BIN_DIR/edge-tts" ] && [ "$(readlink -f "$BIN_DIR/edge-tts" 2>/dev/null || true)" = "$(readlink -f "$edge_tts_src" 2>/dev/null || true)" ]; then
+                ok "edge-tts ready: $BIN_DIR/edge-tts -> $edge_tts_src"
+            else
+                warn "$BIN_DIR/edge-tts already exists and was left untouched; edge-tts is available at $edge_tts_src"
+            fi
+        else
+            ln -s "$edge_tts_src" "$BIN_DIR/edge-tts"
+            ok "edge-tts installed: $BIN_DIR/edge-tts -> $edge_tts_src"
+        fi
+        warn "edge-tts voices are online: the spoken text is sent to Microsoft's Edge TTS service."
     fi
 fi
 
 # ---------------------------------------------------------------------------
-# 7. Optional helper tools (best effort, never fatal)
+# 8. Optional helper tools (best effort, never fatal)
 # ---------------------------------------------------------------------------
 log "Checking optional helper tools"
 
@@ -487,9 +610,10 @@ if [ "$INSTALL_DEPS" -eq 0 ]; then
     info "--no-deps given: skipping optional helper tools."
 elif [ -z "$PM" ]; then
     info "No supported package manager: skipping optional helper tools."
-    info "Optional helpers: grim (screenshot), wl-clipboard (wl-copy/wl-paste), playerctl, pipewire (pw-cli), libnotify (notify-send)."
+    info "Optional helpers: ffmpeg (needed by edge-tts voices), grim (screenshot), wl-clipboard (wl-copy/wl-paste), playerctl, pipewire (pw-cli), libnotify (notify-send)."
 else
     declare -a missing_opt=()
+    command -v ffmpeg >/dev/null 2>&1 || missing_opt+=("${OPT_PKGS[5]}")
     command -v grim >/dev/null 2>&1 || missing_opt+=("${OPT_PKGS[0]}")
     { command -v wl-copy >/dev/null 2>&1 || command -v wl-paste >/dev/null 2>&1; } || missing_opt+=("${OPT_PKGS[1]}")
     command -v playerctl >/dev/null 2>&1 || missing_opt+=("${OPT_PKGS[2]}")
@@ -523,8 +647,14 @@ else
     fi
 fi
 
+if command -v ffmpeg >/dev/null 2>&1; then
+    ok "ffmpeg available: $(command -v ffmpeg)"
+else
+    warn "ffmpeg not found: online edge-tts voices need it to decode audio. Local Piper voices work without ffmpeg."
+fi
+
 # ---------------------------------------------------------------------------
-# 8. Desktop entry, icon, optional autostart
+# 9. Desktop entry, icon, optional autostart
 # ---------------------------------------------------------------------------
 log "Installing desktop integration"
 
@@ -567,7 +697,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 9. PATH notice + next steps
+# 10. PATH notice + next steps
 # ---------------------------------------------------------------------------
 case ":$ORIGINAL_PATH:" in
     *":$BIN_DIR:"*) ;;
@@ -585,16 +715,31 @@ ${C_GREEN}${C_RESET}Xyrion is installed. Next steps:
   1. API key: launch Xyrion and paste your DeepSeek API key in Settings -> AI,
      or export it in your shell environment (used when the profile key is empty):
        export DEEPSEEK_API_KEY="sk-..."
+     Tip: after entering Base URL and the key, use "Fetch models" in the same
+     settings card to pick a model and auto-fill its context window/limits.
      Config file: $CONFIG_DIR/config.toml
   2. Launch the app:
        xyrion
+     By default Xyrion starts hidden in the system tray and listens for the wake
+     phrase "hey xiryuu" (VAD-gated Whisper tiny model: $WAKE_MODEL_PATH).
+     Show the window with the tray menu ("Tampilkan"), the wake phrase, or
+     `xyrion trigger`. To open the window at launch instead, turn off "Start
+     hidden" in Settings -> Appearance (ui.start_hidden = false).
+     The tray needs a StatusNotifier host (e.g. a desktop panel or waybar's
+     tray module); if no tray is available, Xyrion opens normally and closing
+     the window quits.
   3. Run the backend self-test (no API key or network required):
        xyrion selftest
   4. Bind a hotkey for push-to-talk (niri example, in ~/.config/niri/config.kdl):
        Mod+Space { spawn "xyrion" "trigger"; }
      Other CLI commands: xyrion toggle | xyrion ask "..." | xyrion stop
-  5. Optional speech-to-text check: record with the mic (xyrion trigger) and watch
-     the Activity panel. If the STT/TTS model paths differ, set them in Settings.
+  5. Voices: Settings -> Voice lists local Piper voices (News TTS female,
+     Indo Goreng male, and any other .onnx voices in $PIPER_DIR) plus online
+     edge-tts voices. The default is the local Indonesian voice
+     piper:id_ID-news_tts-medium. Edge voices need edge-tts + ffmpeg and send
+     the spoken text to Microsoft; local Piper voices work offline.
+  6. Speech check: say "hey xiryuu" while idle or run `xyrion trigger` and watch
+     the Activity panel. If STT/TTS model paths differ, set them in Settings.
 
 Docs: $SCRIPT_DIR/README.md
 EOF

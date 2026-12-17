@@ -2,6 +2,7 @@
 //! writes `config.toml` through `Config::save`. Nothing is overwritten while
 //! editing; the draft is only refreshed by "Reload from disk" or "Reset".
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use eframe::egui::{
@@ -10,7 +11,7 @@ use eframe::egui::{
 };
 
 use crate::config::{Config, LlmProfile, McpServerConfig, PermissionMode};
-use crate::state::{with_shared, BackendMsg};
+use crate::state::{with_shared, BackendMsg, VoiceOption};
 
 use super::{theme, widgets, Ctx};
 
@@ -23,6 +24,8 @@ pub struct SettingsUi {
     pub mcp_args: Vec<String>,
     /// Text buffers mirroring `draft.mcp.servers[i].allowlist` (comma-separated).
     pub mcp_allow: Vec<String>,
+    /// Rows mirroring `draft.voice.language_voices` as (language code, voice id).
+    pub language_voices: Vec<(String, String)>,
     /// Text buffer mirroring `draft.workspace.sensitive_paths` (one per line).
     pub sensitive_paths: String,
     pub error: Option<String>,
@@ -39,6 +42,7 @@ impl SettingsUi {
             show_key: vec![false; cfg.llm.profiles.len()],
             mcp_args: Vec::new(),
             mcp_allow: Vec::new(),
+            language_voices: Vec::new(),
             sensitive_paths: String::new(),
             error: None,
             notice: None,
@@ -64,6 +68,13 @@ impl SettingsUi {
             .servers
             .iter()
             .map(|s| s.allowlist.join(", "))
+            .collect();
+        self.language_voices = self
+            .draft
+            .voice
+            .language_voices
+            .iter()
+            .map(|(lang, voice)| (lang.clone(), voice.clone()))
             .collect();
         self.show_key = vec![false; self.draft.llm.profiles.len()];
     }
@@ -113,6 +124,14 @@ impl SettingsUi {
                 })
                 .unwrap_or_default();
         }
+        let mut lang_voices: BTreeMap<String, String> = BTreeMap::new();
+        for (lang, voice) in &self.language_voices {
+            let code = lang.trim();
+            if !code.is_empty() {
+                lang_voices.insert(code.to_string(), voice.trim().to_string());
+            }
+        }
+        self.draft.voice.language_voices = lang_voices;
     }
 
     /// Clamp and repair the draft so what gets saved is always sane.
@@ -175,9 +194,22 @@ impl SettingsUi {
         for p in d.llm.profiles.iter_mut() {
             p.temperature = p.temperature.clamp(0.0, 2.0);
             p.max_tokens = p.max_tokens.clamp(1, 131_072);
+            p.context_window = p.context_window.min(10_000_000);
+            p.reasoning_effort = p.reasoning_effort.trim().to_ascii_lowercase();
+            if p.reasoning_effort == "auto" {
+                p.reasoning_effort.clear();
+            }
         }
         d.voice.tts_speed = d.voice.tts_speed.clamp(0.25, 4.0);
         d.voice.volume = d.voice.volume.clamp(0.0, 1.0);
+        d.voice.default_voice = d.voice.default_voice.trim().to_string();
+        d.updates.check_interval_hours = d.updates.check_interval_hours.clamp(1, 720);
+        if !matches!(
+            d.updates.channel.as_str(),
+            "stable" | "rc" | "beta" | "alpha" | "nightly"
+        ) {
+            d.updates.channel = "stable".into();
+        }
         d.voice.stt_language = match d.voice.stt_language.as_str() {
             "id" | "en" => d.voice.stt_language.clone(),
             _ => "auto".into(),
@@ -252,6 +284,74 @@ fn hint_text(ui: &mut Ui, theme: &theme::Theme, text: &str) {
     ui.add(
         Label::new(RichText::new(text).size(10.5).color(theme.faint)).wrap_mode(TextWrapMode::Wrap),
     );
+}
+
+/// Checkbox with a small muted hint stacked underneath (used in tight grids).
+fn check_with_hint(
+    ui: &mut Ui,
+    theme: &theme::Theme,
+    value: &mut bool,
+    label: &str,
+    hint: &str,
+) -> egui::Response {
+    ui.vertical(|ui| {
+        ui.set_max_width(560.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let resp = check(ui, theme, value, label);
+        hint_text(ui, theme, hint);
+        resp
+    })
+    .inner
+}
+
+fn model_option_label(id: &str, name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() || name == id {
+        id.to_string()
+    } else {
+        format!("{id} — {name}")
+    }
+}
+
+fn effort_label(ctx: &Ctx, effort: &str) -> String {
+    match effort {
+        "" | "auto" => ctx.t("set_profile_reasoning_auto").to_string(),
+        "low" => ctx.t("set_effort_low").to_string(),
+        "medium" => ctx.t("set_effort_medium").to_string(),
+        "high" => ctx.t("set_effort_high").to_string(),
+        "max" => ctx.t("set_effort_max").to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn voice_status_label(ctx: &Ctx, v: &VoiceOption) -> &'static str {
+    if v.provider == "edge" {
+        if v.installed {
+            ctx.t("set_voice_status_edge_ready")
+        } else {
+            ctx.t("set_voice_status_edge_missing")
+        }
+    } else if v.installed {
+        if v.downloadable {
+            ctx.t("set_voice_status_installed")
+        } else {
+            ctx.t("set_voice_status_local")
+        }
+    } else if v.downloadable {
+        ctx.t("set_voice_status_available")
+    } else {
+        ctx.t("set_voice_status_missing")
+    }
+}
+
+fn voice_option_label(ctx: &Ctx, v: &VoiceOption) -> String {
+    format!(
+        "{} · {} · {} · {}",
+        v.label,
+        v.language,
+        v.provider,
+        voice_status_label(ctx, v)
+    )
 }
 
 fn grid(id: &str) -> egui::Grid {
@@ -405,6 +505,7 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             workspace_section(ui, ctx, state);
             skills_memory_jobs_section(ui, ctx, state);
             mcp_section(ui, ctx, state);
+            updates_section(ui, ctx, state);
             footer_section(ui, ctx, state);
         });
 
@@ -637,6 +738,67 @@ fn appearance_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             );
             ui.end_row();
 
+            // Tray behavior.
+            widgets::form_label(
+                ui,
+                theme,
+                ctx.t("set_tray_enabled"),
+                ctx.t("set_tray_enabled_hint"),
+            );
+            check_with_hint(
+                ui,
+                theme,
+                &mut state.draft.ui.tray_enabled,
+                ctx.t("enabled"),
+                ctx.t("set_tray_enabled_hint"),
+            );
+            ui.end_row();
+
+            widgets::form_label(
+                ui,
+                theme,
+                ctx.t("set_close_to_tray"),
+                ctx.t("set_close_to_tray_hint"),
+            );
+            check_with_hint(
+                ui,
+                theme,
+                &mut state.draft.ui.close_to_tray,
+                ctx.t("enabled"),
+                ctx.t("set_close_to_tray_hint"),
+            );
+            ui.end_row();
+
+            widgets::form_label(
+                ui,
+                theme,
+                ctx.t("set_minimize_to_tray"),
+                ctx.t("set_minimize_to_tray_hint"),
+            );
+            check_with_hint(
+                ui,
+                theme,
+                &mut state.draft.ui.minimize_to_tray,
+                ctx.t("enabled"),
+                ctx.t("set_minimize_to_tray_hint"),
+            );
+            ui.end_row();
+
+            widgets::form_label(
+                ui,
+                theme,
+                ctx.t("set_start_hidden"),
+                ctx.t("set_start_hidden_hint"),
+            );
+            check_with_hint(
+                ui,
+                theme,
+                &mut state.draft.ui.start_hidden,
+                ctx.t("enabled"),
+                ctx.t("set_start_hidden_hint"),
+            );
+            ui.end_row();
+
             // Compact size.
             widgets::form_label(
                 ui,
@@ -657,6 +819,7 @@ fn appearance_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
         ui.add_space(4.0);
         hint_text(ui, theme, ctx.t("set_window_mode_hint"));
         hint_text(ui, theme, ctx.t("settings_apply_window"));
+        hint_text(ui, theme, ctx.t("set_tray_note"));
     });
 }
 
@@ -713,6 +876,30 @@ fn ai_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             );
         }
         ui.add_space(8.0);
+
+        // Model catalog fetch status (shared across every profile card).
+        if ctx.snap.model_catalog_loading {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0));
+                ui.label(
+                    RichText::new(ctx.t("set_profile_fetching"))
+                        .size(11.5)
+                        .color(theme.muted),
+                );
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+            ui.add_space(6.0);
+        }
+        if let Some(err) = ctx.snap.model_catalog_error.as_deref() {
+            widgets::banner(
+                ui,
+                theme,
+                &format!("{}: {err}", ctx.t("set_profile_fetch_error")),
+                widgets::BannerKind::Error,
+            );
+            ui.add_space(6.0);
+        }
 
         // Profile cards.
         let mut remove_idx: Option<usize> = None;
@@ -785,15 +972,14 @@ fn ai_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                     let show = state.show_key.get(i).copied().unwrap_or(false);
                     let mut show_now = show;
                     grid(&format!("set_profile_grid_{i}")).show(ui, |ui| {
+                        let profile = &mut state.draft.llm.profiles[i];
+                        let catalog = &ctx.snap.model_catalog;
+                        let catalog_for_me =
+                            ctx.snap.model_catalog_for.as_deref() == Some(profile.name.as_str());
+
                         // Name.
                         widgets::form_label(ui, theme, ctx.t("set_profile_name"), "");
-                        text_field(
-                            ui,
-                            theme,
-                            &mut state.draft.llm.profiles[i].name,
-                            "deepseek",
-                            260.0,
-                        );
+                        text_field(ui, theme, &mut profile.name, "deepseek", 260.0);
                         ui.end_row();
 
                         // Base URL.
@@ -801,7 +987,7 @@ fn ai_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                         text_field(
                             ui,
                             theme,
-                            &mut state.draft.llm.profiles[i].base_url,
+                            &mut profile.base_url,
                             "https://api.deepseek.com/v1",
                             420.0,
                         );
@@ -817,18 +1003,12 @@ fn ai_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             if show_now {
-                                text_field(
-                                    ui,
-                                    theme,
-                                    &mut state.draft.llm.profiles[i].api_key,
-                                    "sk-…",
-                                    300.0,
-                                );
+                                text_field(ui, theme, &mut profile.api_key, "sk-…", 300.0);
                             } else {
                                 widgets::password_input(
                                     ui,
                                     theme,
-                                    &mut state.draft.llm.profiles[i].api_key,
+                                    &mut profile.api_key,
                                     "sk-…",
                                     300.0,
                                 );
@@ -846,15 +1026,269 @@ fn ai_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                         });
                         ui.end_row();
 
-                        // Model.
+                        // Model: dropdown from the fetched catalog when available,
+                        // editable text fallback otherwise.
                         widgets::form_label(ui, theme, ctx.t("set_profile_model"), "");
-                        text_field(
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if catalog_for_me && !catalog.is_empty() {
+                                let mut options: Vec<(String, String)> = catalog
+                                    .iter()
+                                    .map(|e| (e.id.clone(), model_option_label(&e.id, &e.name)))
+                                    .collect();
+                                if !profile.model.trim().is_empty()
+                                    && !options.iter().any(|(id, _)| id == &profile.model)
+                                {
+                                    options.insert(
+                                        0,
+                                        (
+                                            profile.model.clone(),
+                                            format!(
+                                                "{} {}",
+                                                profile.model.trim(),
+                                                ctx.t("set_profile_model_current")
+                                            ),
+                                        ),
+                                    );
+                                }
+                                let selected_label = options
+                                    .iter()
+                                    .find(|(id, _)| id == &profile.model)
+                                    .map(|(_, label)| label.clone())
+                                    .unwrap_or_else(|| {
+                                        if profile.model.trim().is_empty() {
+                                            ctx.t("set_profile_model_none").to_string()
+                                        } else {
+                                            profile.model.clone()
+                                        }
+                                    });
+                                let combo_id = format!("set_profile_model_{i}");
+                                widgets::combo(
+                                    ui,
+                                    theme,
+                                    &combo_id,
+                                    340.0,
+                                    &selected_label,
+                                    |ui| {
+                                        for (id, label) in &options {
+                                            let selected = id == &profile.model;
+                                            let resp = ui.selectable_label(
+                                                selected,
+                                                RichText::new(label).size(12.5).color(theme.text),
+                                            );
+                                            if resp.clicked() {
+                                                profile.model = id.clone();
+                                                if let Some(entry) =
+                                                    catalog.iter().find(|e| &e.id == id)
+                                                {
+                                                    if let Some(cw) = entry.context_window {
+                                                        if cw > 0 {
+                                                            profile.context_window = cw;
+                                                        }
+                                                    }
+                                                    if let Some(mt) = entry.max_output_tokens {
+                                                        if mt > 0 {
+                                                            profile.max_tokens =
+                                                                mt.clamp(1, 131_072);
+                                                        }
+                                                    }
+                                                    if !entry.reasoning_efforts.is_empty() {
+                                                        let current = profile
+                                                            .reasoning_effort
+                                                            .trim()
+                                                            .to_ascii_lowercase();
+                                                        let picked = entry
+                                                            .reasoning_efforts
+                                                            .iter()
+                                                            .map(|e| e.trim().to_ascii_lowercase())
+                                                            .find(|e| {
+                                                                !e.is_empty() && *e == current
+                                                            })
+                                                            .or_else(|| {
+                                                                entry
+                                                                    .reasoning_efforts
+                                                                    .iter()
+                                                                    .map(|e| {
+                                                                        e.trim()
+                                                                            .to_ascii_lowercase()
+                                                                    })
+                                                                    .find(|e| !e.is_empty())
+                                                            });
+                                                        if let Some(effort) = picked {
+                                                            profile.reasoning_effort = effort;
+                                                        }
+                                                    }
+                                                    if !entry.input_modalities.is_empty() {
+                                                        profile.vision =
+                                                            entry.input_modalities.iter().any(
+                                                                |m| m.eq_ignore_ascii_case("image"),
+                                                            );
+                                                    }
+                                                    if let Some(tools) = entry.supports_tools {
+                                                        profile.supports_tools = tools;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                );
+                            } else {
+                                text_field(ui, theme, &mut profile.model, "deepseek-chat", 320.0);
+                            }
+                            let fetch = widgets::ghost_button(
+                                ui,
+                                theme,
+                                ctx.t("set_profile_fetch_models"),
+                                !ctx.snap.model_catalog_loading,
+                            );
+                            if fetch.clicked() {
+                                let _ = ctx.tx.send(BackendMsg::FetchModels {
+                                    profile_name: profile.name.clone(),
+                                    base_url: profile.base_url.clone(),
+                                    api_key: profile.api_key.clone(),
+                                });
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(150));
+                            }
+                        });
+                        hint_text(ui, theme, ctx.t("set_profile_fetch_hint"));
+                        ui.end_row();
+
+                        // Context window.
+                        widgets::form_label(
                             ui,
                             theme,
-                            &mut state.draft.llm.profiles[i].model,
-                            "deepseek-chat",
-                            320.0,
+                            ctx.t("set_profile_context_window"),
+                            ctx.t("set_profile_context_window_hint"),
                         );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            ui.add(
+                                egui::DragValue::new(&mut profile.context_window)
+                                    .range(0..=10_000_000)
+                                    .speed(64.0),
+                            );
+                            if profile.context_window == 0 {
+                                ui.label(
+                                    RichText::new(ctx.t("set_profile_context_unknown"))
+                                        .size(10.5)
+                                        .color(theme.faint),
+                                );
+                            }
+                            ui.label(
+                                RichText::new(ctx.t("unit_tokens"))
+                                    .size(10.5)
+                                    .color(theme.faint),
+                            );
+                        });
+                        ui.end_row();
+
+                        // Max output tokens.
+                        widgets::form_label(
+                            ui,
+                            theme,
+                            ctx.t("set_profile_max_tokens"),
+                            ctx.t("set_profile_max_output_hint"),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut profile.max_tokens)
+                                .range(1..=131_072)
+                                .speed(16.0),
+                        );
+                        ui.end_row();
+
+                        // Derived max input (read-only).
+                        widgets::form_label(
+                            ui,
+                            theme,
+                            ctx.t("set_profile_max_input"),
+                            ctx.t("set_profile_max_input_hint"),
+                        );
+                        if profile.context_window == 0 {
+                            ui.label(
+                                RichText::new(ctx.t("set_profile_max_input_unknown"))
+                                    .size(12.0)
+                                    .color(theme.faint),
+                            );
+                        } else {
+                            let max_input =
+                                profile.context_window.saturating_sub(profile.max_tokens);
+                            ui.label(
+                                RichText::new(format!(
+                                    "≈ {} {}",
+                                    widgets::format_int(max_input as u64),
+                                    ctx.t("unit_tokens")
+                                ))
+                                .size(12.5)
+                                .monospace()
+                                .color(theme.muted),
+                            );
+                        }
+                        ui.end_row();
+
+                        // Reasoning effort.
+                        widgets::form_label(
+                            ui,
+                            theme,
+                            ctx.t("set_profile_reasoning"),
+                            ctx.t("set_profile_reasoning_hint"),
+                        );
+                        let mut efforts: Vec<String> = vec![
+                            "low".to_string(),
+                            "medium".to_string(),
+                            "high".to_string(),
+                            "max".to_string(),
+                        ];
+                        if catalog_for_me {
+                            for entry in catalog {
+                                for effort in &entry.reasoning_efforts {
+                                    let norm = effort.trim().to_ascii_lowercase();
+                                    if !norm.is_empty()
+                                        && norm != "auto"
+                                        && !efforts.contains(&norm)
+                                    {
+                                        efforts.push(norm);
+                                    }
+                                }
+                            }
+                        }
+                        let current_effort = profile.reasoning_effort.trim().to_ascii_lowercase();
+                        if !current_effort.is_empty()
+                            && current_effort != "auto"
+                            && !efforts.contains(&current_effort)
+                        {
+                            efforts.push(current_effort.clone());
+                        }
+                        let selected_effort = effort_label(ctx, &current_effort);
+                        let effort_id = format!("set_profile_reasoning_{i}");
+                        widgets::combo(ui, theme, &effort_id, 220.0, &selected_effort, |ui| {
+                            let is_auto = current_effort.is_empty() || current_effort == "auto";
+                            if ui
+                                .selectable_label(
+                                    is_auto,
+                                    RichText::new(ctx.t("set_profile_reasoning_auto"))
+                                        .size(12.5)
+                                        .color(theme.text),
+                                )
+                                .clicked()
+                            {
+                                profile.reasoning_effort.clear();
+                            }
+                            for effort in &efforts {
+                                let selected = current_effort == *effort;
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        RichText::new(effort_label(ctx, effort))
+                                            .size(12.5)
+                                            .color(theme.text),
+                                    )
+                                    .clicked()
+                                {
+                                    profile.reasoning_effort = effort.clone();
+                                }
+                            }
+                        });
                         ui.end_row();
 
                         // Temperature.
@@ -866,23 +1300,11 @@ fn ai_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                         );
                         ui.horizontal(|ui| {
                             ui.add(
-                                egui::Slider::new(
-                                    &mut state.draft.llm.profiles[i].temperature,
-                                    0.0..=2.0,
-                                )
-                                .fixed_decimals(2)
-                                .show_value(true),
+                                egui::Slider::new(&mut profile.temperature, 0.0..=2.0)
+                                    .fixed_decimals(2)
+                                    .show_value(true),
                             );
                         });
-                        ui.end_row();
-
-                        // Max tokens.
-                        widgets::form_label(ui, theme, ctx.t("set_profile_max_tokens"), "");
-                        ui.add(
-                            egui::DragValue::new(&mut state.draft.llm.profiles[i].max_tokens)
-                                .range(1..=131_072)
-                                .speed(16.0),
-                        );
                         ui.end_row();
 
                         // Capabilities.
@@ -892,15 +1314,10 @@ fn ai_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                             check(
                                 ui,
                                 theme,
-                                &mut state.draft.llm.profiles[i].supports_tools,
+                                &mut profile.supports_tools,
                                 ctx.t("set_profile_tools"),
                             );
-                            check(
-                                ui,
-                                theme,
-                                &mut state.draft.llm.profiles[i].vision,
-                                ctx.t("set_profile_vision"),
-                            );
+                            check(ui, theme, &mut profile.vision, ctx.t("set_profile_vision"));
                         });
                         ui.end_row();
                     });
@@ -989,8 +1406,331 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
         ctx.t("set_voice_hint"),
         |ui| {
             check(ui, theme, &mut state.draft.voice.enabled, ctx.t("enabled"));
+            ui.add_space(6.0);
+            let catalog = &ctx.snap.voice_catalog;
+
+            // ── Default voice ────────────────────────────────────────────
+            subhead(ui, theme, ctx.t("set_voice_tts_section"));
+            grid("set_voice_default_grid").show(ui, |ui| {
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_voice_default"),
+                    ctx.t("set_voice_default_hint"),
+                );
+                let current = state.draft.voice.default_voice.trim().to_string();
+                let selected_label = if current.is_empty() {
+                    ctx.t("set_voice_none").to_string()
+                } else if let Some(v) = catalog.iter().find(|v| v.id == current) {
+                    voice_option_label(ctx, v)
+                } else {
+                    format!("{} {}", current, ctx.t("set_voice_current_missing"))
+                };
+                widgets::combo(
+                    ui,
+                    theme,
+                    "set_voice_default",
+                    430.0,
+                    &selected_label,
+                    |ui| {
+                        if !current.is_empty() && !catalog.iter().any(|v| v.id == current) {
+                            ui.selectable_value(
+                                &mut state.draft.voice.default_voice,
+                                current.clone(),
+                                RichText::new(format!(
+                                    "{} {}",
+                                    current,
+                                    ctx.t("set_voice_current_missing")
+                                ))
+                                .size(12.5)
+                                .color(theme.muted),
+                            );
+                        }
+                        ui.selectable_value(
+                            &mut state.draft.voice.default_voice,
+                            String::new(),
+                            RichText::new(ctx.t("set_voice_none"))
+                                .size(12.5)
+                                .color(theme.text),
+                        );
+                        for v in catalog {
+                            ui.selectable_value(
+                                &mut state.draft.voice.default_voice,
+                                v.id.clone(),
+                                RichText::new(voice_option_label(ctx, v))
+                                    .size(12.5)
+                                    .color(theme.text),
+                            );
+                        }
+                    },
+                );
+                ui.end_row();
+            });
             ui.add_space(4.0);
 
+            let current = state.draft.voice.default_voice.trim().to_string();
+            let provider_key = if current.is_empty() {
+                "set_voice_provider_legacy"
+            } else if current.starts_with("edge:") {
+                "set_voice_provider_edge"
+            } else {
+                "set_voice_provider_piper"
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(ctx.t("set_voice_provider_info"))
+                        .size(10.5)
+                        .color(theme.faint),
+                );
+                ui.label(
+                    RichText::new(ctx.t(provider_key))
+                        .size(11.0)
+                        .color(theme.muted),
+                );
+            });
+            if current.is_empty() {
+                // Legacy Piper model path is selected; nothing to warn about.
+            } else if catalog.is_empty() {
+                hint_text(ui, theme, ctx.t("set_voice_catalog_missing"));
+            } else {
+                match catalog.iter().find(|v| v.id == current) {
+                    Some(v) if !v.installed => {
+                        let msg = if v.provider == "edge" {
+                            ctx.t("set_voice_not_installed_edge")
+                        } else {
+                            ctx.t("set_voice_not_installed_warn")
+                        };
+                        widgets::banner(ui, theme, msg, widgets::BannerKind::Warn);
+                    }
+                    None => {
+                        widgets::banner(
+                            ui,
+                            theme,
+                            ctx.t("set_voice_unknown_warn"),
+                            widgets::BannerKind::Warn,
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
+
+            // ── Per-language voice mappings ──────────────────────────────
+            ui.add_space(10.0);
+            subhead(ui, theme, ctx.t("set_voice_lang_voices"));
+            hint_text(ui, theme, ctx.t("set_voice_lang_hint"));
+            ui.add_space(4.0);
+            if state.language_voices.is_empty() {
+                ui.label(
+                    RichText::new(ctx.t("set_voice_lang_empty"))
+                        .size(11.5)
+                        .italics()
+                        .color(theme.faint),
+                );
+            }
+            let mut remove_row: Option<usize> = None;
+            let rows = state.language_voices.len();
+            for r in 0..rows {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    ui.add(
+                        TextEdit::singleline(&mut state.language_voices[r].0)
+                            .hint_text(
+                                RichText::new(ctx.t("set_voice_lang_code_hint"))
+                                    .size(11.0)
+                                    .color(theme.faint),
+                            )
+                            .desired_width(90.0)
+                            .font(egui::FontId::new(12.5, egui::FontFamily::Monospace))
+                            .margin(Margin::symmetric(8, 5))
+                            .text_color(theme.text),
+                    );
+                    let current_id = state.language_voices[r].1.trim().to_string();
+                    let selected_label = if current_id.is_empty() {
+                        ctx.t("set_voice_none").to_string()
+                    } else if let Some(v) = catalog.iter().find(|v| v.id == current_id) {
+                        voice_option_label(ctx, v)
+                    } else {
+                        format!("{} {}", current_id, ctx.t("set_voice_current_missing"))
+                    };
+                    let combo_id = format!("set_voice_lang_voice_{r}");
+                    widgets::combo(ui, theme, &combo_id, 380.0, &selected_label, |ui| {
+                        if !current_id.is_empty() && !catalog.iter().any(|v| v.id == current_id) {
+                            ui.selectable_value(
+                                &mut state.language_voices[r].1,
+                                current_id.clone(),
+                                RichText::new(format!(
+                                    "{} {}",
+                                    current_id,
+                                    ctx.t("set_voice_current_missing")
+                                ))
+                                .size(12.5)
+                                .color(theme.muted),
+                            );
+                        }
+                        ui.selectable_value(
+                            &mut state.language_voices[r].1,
+                            String::new(),
+                            RichText::new(ctx.t("set_voice_none"))
+                                .size(12.5)
+                                .color(theme.text),
+                        );
+                        for v in catalog {
+                            ui.selectable_value(
+                                &mut state.language_voices[r].1,
+                                v.id.clone(),
+                                RichText::new(voice_option_label(ctx, v))
+                                    .size(12.5)
+                                    .color(theme.text),
+                            );
+                        }
+                    });
+                    let del =
+                        widgets::icon_button(ui, theme, "✕", ctx.t("set_voice_remove_mapping"));
+                    if del.clicked() {
+                        remove_row = Some(r);
+                    }
+                });
+            }
+            if let Some(r) = remove_row {
+                if r < state.language_voices.len() {
+                    state.language_voices.remove(r);
+                }
+            }
+            let add = widgets::ghost_button(
+                ui,
+                theme,
+                &format!("+ {}", ctx.t("set_voice_add_mapping")),
+                true,
+            );
+            if add.clicked() {
+                let default_id = state.draft.voice.default_voice.trim().to_string();
+                state.language_voices.push((String::new(), default_id));
+            }
+
+            // ── Voice catalog ────────────────────────────────────────────
+            ui.add_space(10.0);
+            subhead(ui, theme, ctx.t("set_voice_catalog"));
+            hint_text(ui, theme, ctx.t("set_voice_catalog_hint"));
+            hint_text(ui, theme, ctx.t("set_voice_edge_hint"));
+            ui.add_space(5.0);
+            if catalog.is_empty() {
+                ui.label(
+                    RichText::new(ctx.t("set_voice_catalog_missing"))
+                        .size(11.5)
+                        .italics()
+                        .color(theme.faint),
+                );
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("set_voice_catalog_scroll")
+                    .max_height(230.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for v in catalog {
+                            Frame::new()
+                                .fill(theme.card)
+                                .stroke(Stroke::new(1.0, theme.border))
+                                .corner_radius(CornerRadius::same(9))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let dot_color = if v.installed {
+                                            theme.success
+                                        } else {
+                                            theme.faint
+                                        };
+                                        widgets::dot(ui, dot_color, 9.0);
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.label(
+                                                RichText::new(&v.label)
+                                                    .size(12.5)
+                                                    .color(theme.text),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} · {} · {}",
+                                                    v.id, v.language, v.provider
+                                                ))
+                                                .size(10.0)
+                                                .monospace()
+                                                .color(theme.faint),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                if v.provider == "edge" {
+                                                    let (text, color) = if v.installed {
+                                                        (
+                                                            ctx.t("set_voice_status_edge_ready"),
+                                                            theme.success,
+                                                        )
+                                                    } else {
+                                                        (
+                                                            ctx.t("set_voice_status_edge_missing"),
+                                                            theme.warn,
+                                                        )
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(text).size(10.0).color(color),
+                                                    );
+                                                } else if v.installed {
+                                                    let text = if v.downloadable {
+                                                        ctx.t("set_voice_status_installed")
+                                                    } else {
+                                                        ctx.t("set_voice_status_local")
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(text)
+                                                            .size(10.0)
+                                                            .color(theme.success),
+                                                    );
+                                                } else {
+                                                    if v.downloadable {
+                                                        let dl = widgets::ghost_button(
+                                                            ui,
+                                                            theme,
+                                                            ctx.t("set_voice_download"),
+                                                            true,
+                                                        );
+                                                        if dl.clicked() {
+                                                            let _ = ctx.tx.send(
+                                                                BackendMsg::DownloadVoice {
+                                                                    voice_id: v.id.clone(),
+                                                                },
+                                                            );
+                                                            ui.ctx().request_repaint_after(
+                                                                std::time::Duration::from_millis(
+                                                                    150,
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(
+                                                            ctx.t("set_voice_status_available"),
+                                                        )
+                                                        .size(10.0)
+                                                        .color(theme.muted),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(5.0);
+                        }
+                    });
+            }
+
+            // ── Speech recognition (STT) ─────────────────────────────────
+            ui.add_space(10.0);
+            subhead(ui, theme, ctx.t("set_voice_stt_section"));
             grid("set_voice_grid").show(ui, |ui| {
                 widgets::form_label(ui, theme, ctx.t("set_stt_model"), "");
                 text_field(
@@ -1032,21 +1772,11 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                     480.0,
                 );
                 ui.end_row();
+            });
 
-                widgets::form_label(ui, theme, ctx.t("set_tts_binary"), "");
-                text_field(ui, theme, &mut state.draft.voice.tts_binary, "piper", 240.0);
-                ui.end_row();
-
-                widgets::form_label(ui, theme, ctx.t("set_tts_model"), "");
-                text_field(
-                    ui,
-                    theme,
-                    &mut state.draft.voice.tts_model,
-                    "~/.local/share/xyrion/models/piper/id_ID-news_tts-medium.onnx",
-                    430.0,
-                );
-                ui.end_row();
-
+            // ── Speech output tuning (TTS) ───────────────────────────────
+            ui.add_space(8.0);
+            grid("set_voice_tts_grid").show(ui, |ui| {
                 widgets::form_label(ui, theme, ctx.t("set_tts_speed"), "");
                 ui.add(
                     egui::Slider::new(&mut state.draft.voice.tts_speed, 0.5..=2.0)
@@ -1062,6 +1792,51 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                         .show_value(true),
                 );
                 ui.end_row();
+
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_voice_edge_binary"),
+                    ctx.t("set_voice_edge_binary_hint"),
+                );
+                text_field(
+                    ui,
+                    theme,
+                    &mut state.draft.voice.edge_binary,
+                    "edge-tts",
+                    240.0,
+                );
+                ui.end_row();
+            });
+
+            // ── Legacy Piper settings ────────────────────────────────────
+            ui.add_space(8.0);
+            egui::CollapsingHeader::new(
+                RichText::new(ctx.t("set_voice_legacy"))
+                    .size(12.0)
+                    .strong()
+                    .color(theme.muted),
+            )
+            .id_salt("set_voice_legacy_header")
+            .default_open(false)
+            .show_background(false)
+            .show(ui, |ui| {
+                hint_text(ui, theme, ctx.t("set_voice_legacy_hint"));
+                grid("set_voice_legacy_grid").show(ui, |ui| {
+                    widgets::form_label(ui, theme, ctx.t("set_tts_binary"), "");
+                    text_field(ui, theme, &mut state.draft.voice.tts_binary, "piper", 240.0);
+                    ui.end_row();
+
+                    widgets::form_label(ui, theme, ctx.t("set_tts_model"), "");
+                    text_field(
+                        ui,
+                        theme,
+                        &mut state.draft.voice.tts_model,
+                        "~/.local/share/xyrion/models/piper/id_ID-news_tts-medium.onnx",
+                        430.0,
+                    );
+                    ui.end_row();
+                });
             });
 
             ui.add_space(10.0);
@@ -1129,8 +1904,6 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
 
             ui.add_space(10.0);
             subhead(ui, theme, ctx.t("set_wake_section"));
-            widgets::banner(ui, theme, ctx.t("set_wake_note"), widgets::BannerKind::Warn);
-            ui.add_space(8.0);
             grid("set_wake_grid").show(ui, |ui| {
                 widgets::form_label(ui, theme, ctx.t("set_wake_enabled"), "");
                 check(
@@ -1156,7 +1929,7 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                     ui,
                     theme,
                     &mut state.draft.audio.wake_model,
-                    "~/.local/share/xyrion/models/wake/hey_xiryuu.onnx",
+                    "~/.local/share/xyrion/models/ggml-tiny-q5_1.bin",
                     430.0,
                 );
                 ui.end_row();
@@ -1169,6 +1942,7 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 );
                 ui.end_row();
             });
+            hint_text(ui, theme, ctx.t("set_wake_note"));
         },
     );
 }
@@ -1517,6 +2291,333 @@ fn mcp_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             state.sync_aux();
         }
     });
+}
+
+// ─────────────────────────────── updates ────────────────────────────────────
+
+fn updates_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
+    let theme = ctx.theme;
+    let update = &ctx.snap.update;
+    widgets::section_card(
+        ui,
+        theme,
+        ctx.t("sec_updates"),
+        ctx.t("set_updates_hint"),
+        |ui| {
+            let version = crate::version();
+            let sha = crate::git_sha().trim();
+            let short_sha: String = sha.chars().take(7).collect();
+            let version_line = if short_sha.is_empty() {
+                format!("v{} · {}", version, ctx.t("set_updates_local_build"))
+            } else {
+                format!("v{} · {}", version, short_sha)
+            };
+            grid("set_updates_grid").show(ui, |ui| {
+                widgets::form_label(ui, theme, ctx.t("set_updates_current"), "");
+                ui.label(
+                    RichText::new(&version_line)
+                        .size(12.5)
+                        .monospace()
+                        .color(theme.text),
+                );
+                ui.end_row();
+
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_updates_channel"),
+                    ctx.t("set_updates_channel_hint"),
+                );
+                let channels: [(&str, &str); 5] = [
+                    ("stable", "update_channel_stable"),
+                    ("rc", "update_channel_rc"),
+                    ("beta", "update_channel_beta"),
+                    ("alpha", "update_channel_alpha"),
+                    ("nightly", "update_channel_nightly"),
+                ];
+                let current_channel = state.draft.updates.channel.trim().to_string();
+                let channel_label = channels
+                    .iter()
+                    .find(|(value, _)| *value == current_channel.as_str())
+                    .map(|(_, key)| ctx.t(*key))
+                    .unwrap_or_else(|| ctx.t("update_channel_stable"));
+                widgets::combo(
+                    ui,
+                    theme,
+                    "set_updates_channel",
+                    230.0,
+                    channel_label,
+                    |ui| {
+                        for (value, key) in channels {
+                            ui.selectable_value(
+                                &mut state.draft.updates.channel,
+                                value.to_string(),
+                                RichText::new(ctx.t(key)).size(12.5).color(theme.text),
+                            );
+                        }
+                    },
+                );
+                ui.end_row();
+
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_updates_auto_check"),
+                    ctx.t("set_updates_auto_check_hint"),
+                );
+                check(
+                    ui,
+                    theme,
+                    &mut state.draft.updates.auto_check,
+                    ctx.t("enabled"),
+                );
+                ui.end_row();
+
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_updates_interval"),
+                    ctx.t("set_updates_interval_hint"),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut state.draft.updates.check_interval_hours)
+                        .range(1..=720)
+                        .speed(1.0)
+                        .suffix(" h"),
+                );
+                ui.end_row();
+
+                widgets::form_label(ui, theme, ctx.t("set_updates_last_checked"), "");
+                let last = update
+                    .last_checked
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                ui.label(
+                    RichText::new(last.unwrap_or_else(|| ctx.t("set_updates_never")))
+                        .size(12.0)
+                        .color(if last.is_some() {
+                            theme.muted
+                        } else {
+                            theme.faint
+                        }),
+                );
+                ui.end_row();
+            });
+            ui.add_space(8.0);
+
+            // Status lines.
+            if update.checking {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.label(
+                        RichText::new(ctx.t("set_updates_checking"))
+                            .size(12.0)
+                            .color(theme.muted),
+                    );
+                });
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+                ui.add_space(4.0);
+            }
+            if update.installing && update.available.is_none() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.label(
+                        RichText::new(ctx.t("set_updates_installing"))
+                            .size(12.0)
+                            .color(theme.warn),
+                    );
+                });
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+                ui.add_space(4.0);
+            }
+            if let Some(err) = update
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+            {
+                widgets::banner(
+                    ui,
+                    theme,
+                    &format!("{}: {err}", ctx.t("set_updates_error")),
+                    widgets::BannerKind::Error,
+                );
+                ui.add_space(6.0);
+            }
+            if let Some(msg) = update
+                .message
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                widgets::banner(ui, theme, msg, widgets::BannerKind::Info);
+                ui.add_space(6.0);
+            }
+
+            // Available update details + install action.
+            if let Some(info) = &update.available {
+                Frame::new()
+                    .fill(theme.card)
+                    .stroke(Stroke::new(1.0, theme.accent_border))
+                    .corner_radius(CornerRadius::same(11))
+                    .inner_margin(Margin::symmetric(13, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                RichText::new(ctx.t("set_updates_available"))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(theme.accent_bright),
+                            );
+                            if info.prerelease {
+                                widgets::pill(
+                                    ui,
+                                    ctx.t("set_updates_prerelease"),
+                                    theme.warn,
+                                    theme::mix(theme.warn, theme.bg, 0.84),
+                                );
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let version = info.version.trim().trim_start_matches('v');
+                        let tag = info.tag.trim();
+                        let details = if tag.is_empty() || tag == version {
+                            format!("v{version}")
+                        } else {
+                            format!("v{version} · {tag}")
+                        };
+                        ui.label(
+                            RichText::new(details)
+                                .size(12.5)
+                                .monospace()
+                                .color(theme.text),
+                        );
+                        if !info.published_at.trim().is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {}",
+                                    ctx.t("set_updates_published"),
+                                    info.published_at.trim()
+                                ))
+                                .size(10.5)
+                                .color(theme.faint),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(ctx.t("set_updates_notes"))
+                                .size(11.5)
+                                .strong()
+                                .color(theme.muted),
+                        );
+                        ui.add_space(2.0);
+                        let notes = info.notes.trim();
+                        if notes.is_empty() {
+                            ui.label(
+                                RichText::new(ctx.t("set_updates_no_notes"))
+                                    .size(11.5)
+                                    .italics()
+                                    .color(theme.faint),
+                            );
+                        } else {
+                            Frame::new()
+                                .fill(theme.panel)
+                                .stroke(Stroke::new(1.0, theme.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ScrollArea::vertical()
+                                        .id_salt("set_updates_notes_scroll")
+                                        .max_height(150.0)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(notes)
+                                                        .size(11.5)
+                                                        .color(theme.muted),
+                                                )
+                                                .wrap_mode(TextWrapMode::Wrap)
+                                                .selectable(true),
+                                            );
+                                        });
+                                });
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let install = widgets::accent_button(
+                                ui,
+                                theme,
+                                ctx.t("set_updates_install"),
+                                !update.installing,
+                            );
+                            if install.clicked() && !update.installing {
+                                let _ = ctx.tx.send(BackendMsg::InstallUpdate);
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(150));
+                            }
+                            if update.installing {
+                                ui.add(egui::Spinner::new().size(14.0));
+                                ui.label(
+                                    RichText::new(ctx.t("set_updates_installing"))
+                                        .size(11.5)
+                                        .color(theme.warn),
+                                );
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(100));
+                            }
+                        });
+                        ui.add_space(4.0);
+                        hint_text(ui, theme, ctx.t("set_updates_install_hint"));
+                    });
+                ui.add_space(8.0);
+            }
+
+            // Actions.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let check_now = widgets::ghost_button(
+                    ui,
+                    theme,
+                    ctx.t("set_updates_check_now"),
+                    !update.checking && !update.installing,
+                );
+                if check_now.clicked() {
+                    let _ = ctx.tx.send(BackendMsg::CheckUpdate);
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(150));
+                }
+                if update.checking {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.label(
+                        RichText::new(ctx.t("set_updates_checking"))
+                            .size(11.5)
+                            .color(theme.muted),
+                    );
+                }
+            });
+            ui.add_space(4.0);
+            if update.available.is_none()
+                && !update.checking
+                && !update.installing
+                && update.error.is_none()
+                && update.message.is_none()
+                && update.last_checked.is_some()
+            {
+                hint_text(ui, theme, ctx.t("set_updates_up_to_date"));
+            }
+            hint_text(ui, theme, ctx.t("set_updates_check_hint"));
+        },
+    );
 }
 
 fn footer_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {

@@ -46,6 +46,8 @@ fn test_config(port: u16) -> Config {
         max_tokens: 512,
         supports_tools: true,
         vision: false,
+        context_window: 0,
+        reasoning_effort: String::new(),
     }];
     cfg.llm.active_profile = "mock".into();
     cfg.llm.request_timeout_s = 20;
@@ -54,6 +56,8 @@ fn test_config(port: u16) -> Config {
     cfg.memory.auto_extract = false;
     cfg.mcp.servers = vec![];
     cfg.jobs.poll_interval_ms = 100;
+    // Keep tests offline: no GitHub update check on worker startup.
+    cfg.updates.auto_check = false;
     cfg
 }
 
@@ -1683,5 +1687,225 @@ fn worker_catatan_ingat_lupa_clipboard_tools() {
     );
     eprintln!("clipboard get -> ok={} summary={}", clip.ok, clip.summary);
 
+    shutdown(&tx, &root);
+}
+
+// ── v0.2: structured final answer, artifacts, thinking, context budget ──────
+
+fn mock_final_with_reasoning(content: &str, reasoning: &str) -> Value {
+    json!({
+        "model": "mock-model",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": content,
+                "reasoning_content": reasoning
+            },
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 20, "completion_tokens": 9 }
+    })
+}
+
+#[test]
+fn parse_final_answer_json_fences_and_fallbacks() {
+    use crate::backend::worker::{artifact_title, parse_final_answer};
+
+    // Plain text (mock tests / non-compliant models): falls back to raw text.
+    let plain = parse_final_answer("Halo dunia, apa kabar?");
+    assert_eq!(plain.display, "Halo dunia, apa kabar?");
+    assert_eq!(
+        plain.speech,
+        crate::voice::sanitize_for_tts("Halo dunia, apa kabar?")
+    );
+    assert_eq!(plain.lang, "");
+    assert!(!plain.show);
+
+    // Fenced JSON (```json ... ```) with all fields.
+    let fenced = parse_final_answer(
+        "```json\n{\"speech\":\"Hai!\",\"display\":\"# Halo\\n\\nIsi **tebal**\",\"lang\":\"id\",\"show\":true}\n```",
+    );
+    assert_eq!(fenced.speech, "Hai!");
+    assert_eq!(fenced.display, "# Halo\n\nIsi **tebal**");
+    assert_eq!(fenced.lang, "id");
+    assert!(fenced.show);
+
+    // Prose before/after the JSON object, plus braces inside a string.
+    let prose = parse_final_answer(
+        "Berikut jawabannya:\n{\"speech\":\"Ada {kurung} di sini.\",\"display\":\"Isi {x} dan **y**.\",\"lang\":\"id\"}\nSemoga membantu.",
+    );
+    assert_eq!(prose.speech, "Ada {kurung} di sini.");
+    assert_eq!(prose.display, "Isi {x} dan **y**.");
+    assert_eq!(prose.lang, "id");
+    assert!(!prose.show);
+
+    // Empty display is filled from speech.
+    let filled_display = parse_final_answer("{\"speech\":\"Halo dari suara\",\"display\":\"\"}");
+    assert_eq!(filled_display.speech, "Halo dari suara");
+    assert_eq!(filled_display.display, "Halo dari suara");
+    assert!(!filled_display.show);
+
+    // Empty speech is filled from the sanitized display.
+    let filled_speech = parse_final_answer(
+        "{\"speech\":\"\",\"display\":\"## Halo\\n\\nIni **penting**.\",\"lang\":\"id\"}",
+    );
+    assert_eq!(filled_speech.display, "## Halo\n\nIni **penting**.");
+    assert!(!filled_speech.speech.is_empty());
+    assert_eq!(
+        filled_speech.speech,
+        crate::voice::sanitize_for_tts("## Halo\n\nIni **penting**.")
+    );
+
+    // String "true" for show is accepted.
+    let show_str = parse_final_answer("{\"speech\":\"A\",\"display\":\"B\",\"show\":\"true\"}");
+    assert!(show_str.show);
+
+    // Invalid JSON falls back to raw text.
+    let broken = parse_final_answer("{rusak sekali");
+    assert_eq!(broken.display, "{rusak sekali");
+    assert_eq!(
+        broken.speech,
+        crate::voice::sanitize_for_tts("{rusak sekali")
+    );
+    assert_eq!(broken.lang, "");
+    assert!(!broken.show);
+
+    // Foreign JSON (not a final-answer object) must not be swallowed.
+    let foreign = parse_final_answer("{\"foo\":\"bar\"}");
+    assert_eq!(foreign.display, "{\"foo\":\"bar\"}");
+
+    // Artifact window title: first heading, else first line, capped at 40 chars.
+    assert_eq!(
+        artifact_title("# Laporan Mingguan\n\nIsi"),
+        "Laporan Mingguan"
+    );
+    assert_eq!(
+        artifact_title("```mermaid\ngraph TD\n```\n# Judul"),
+        "Judul"
+    );
+    let long = "x".repeat(80);
+    assert_eq!(artifact_title(&long).chars().count(), 40);
+}
+
+#[test]
+fn history_trimming_respects_context_window() {
+    use crate::backend::llm::OutgoingMessage;
+    use crate::backend::worker::trim_history_msgs;
+
+    let make_history = || -> Vec<OutgoingMessage> {
+        (0..5)
+            .map(|i| OutgoingMessage::user(format!("{}{}", i, "a".repeat(79))))
+            .collect()
+    };
+    let history = make_history();
+    let system = "s".repeat(40); // estimate: 40/4 + 4 = 14
+    let user = "u".repeat(40); // 14
+    let output_tokens = 50usize;
+
+    // Unknown context window: history is untouched.
+    let all = trim_history_msgs(&history, &system, &user, &[], output_tokens, 0);
+    assert_eq!(all.len(), 5);
+
+    // 150 - 50 (output) - 14 (system) - 14 (current user) = 72 → three 24-token messages.
+    let trimmed = trim_history_msgs(&history, &system, &user, &[], output_tokens, 150);
+    assert_eq!(trimmed.len(), 3, "harus menyisakan 3 pesan terbaru");
+    assert_eq!(trimmed[0].content, history[2].content.clone());
+    assert_eq!(trimmed[2].content, history[4].content.clone());
+
+    // Tool/assistant turn messages count against the budget too:
+    // 150 - 50 - 14 - 14 - 24 = 48 → two messages.
+    let turn = vec![OutgoingMessage::assistant("t".repeat(80), None)];
+    let trimmed_turn = trim_history_msgs(&history, &system, &user, &turn, output_tokens, 150);
+    assert_eq!(trimmed_turn.len(), 2);
+    assert_eq!(trimmed_turn[0].content, history[3].content.clone());
+    assert_eq!(trimmed_turn[1].content, history[4].content.clone());
+
+    // Window smaller than the fixed part: history is dropped, never system/user/output.
+    let none = trim_history_msgs(&history, &system, &user, &[], output_tokens, 50);
+    assert!(none.is_empty());
+}
+
+#[test]
+fn worker_structured_answer_artifacts_thinking_and_tampilkan() {
+    let server = MockServer::start(|req| {
+        if has_tool_result(req) {
+            let tr = tool_results(req).join("\n");
+            if tr.contains("Ditampilkan di jendela: Diagram") {
+                return mock_final(
+                    "{\"speech\":\"Diagramnya sudah kubuka ya.\",\"display\":\"### Diagram\\n\\nSudah ditampilkan.\",\"lang\":\"id\",\"show\":false}",
+                );
+            }
+            return mock_final("(hasil tampilkan tidak sesuai)");
+        }
+        let text = last_user_text(req);
+        if text.contains("diagram") {
+            return mock_tool(
+                "t1",
+                "tampilkan",
+                &json!({
+                    "title": "Diagram",
+                    "content": "graph TD\n  A[Start] --> B[Selesai]",
+                    "format": "mermaid"
+                }),
+            );
+        }
+        mock_final_with_reasoning(
+            "{\"speech\":\"Halo dari Xyrion.\",\"display\":\"# Halo\\n\\nIni **jawaban** lengkap.\",\"lang\":\"id\",\"show\":true}",
+            "Mikir sebentar lalu menjawab.",
+        )
+    });
+    let (paths, root) = temp_paths("structured");
+    let cfg = test_config(server.port);
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+
+    // Turn 1: tampilkan tool opens an artifact window (mermaid wrapped in fence).
+    assert!(
+        send_and_wait(&shared, &tx, "tolong buat diagram", 2),
+        "turn tampilkan gagal"
+    );
+    let (conv, artifacts) = with_shared(&shared, |s| (s.conversation.clone(), s.artifacts.clone()));
+    assert_eq!(
+        conv.last().unwrap().text,
+        "### Diagram\n\nSudah ditampilkan."
+    );
+    assert_eq!(conv.last().unwrap().steps, vec!["tampilkan".to_string()]);
+    assert_eq!(artifacts.len(), 1, "artifact dari tampilkan tidak ada");
+    assert_eq!(artifacts[0].title, "Diagram");
+    assert!(
+        artifacts[0].content.starts_with("```mermaid\ngraph TD"),
+        "format mermaid harus dibungkus fence: {}",
+        artifacts[0].content
+    );
+    assert!(artifacts[0].content.trim_end().ends_with("```"));
+
+    // Turn 2: structured JSON final + reasoning + show=true auto artifact.
+    assert!(
+        send_and_wait(&shared, &tx, "jawab dengan json", 4),
+        "turn structured gagal"
+    );
+    let (conv, artifacts, thinking) = with_shared(&shared, |s| {
+        (
+            s.conversation.clone(),
+            s.artifacts.clone(),
+            s.thinking.clone(),
+        )
+    });
+    let last = conv.last().unwrap();
+    assert_eq!(last.text, "# Halo\n\nIni **jawaban** lengkap.");
+    assert_eq!(
+        last.thinking.as_deref(),
+        Some("Mikir sebentar lalu menjawab.")
+    );
+    assert!(!thinking.active, "thinking.active harus false setelah turn");
+    assert_eq!(artifacts.len(), 2, "show=true harus menambah artifact");
+    assert_eq!(artifacts[1].title, "Halo");
+    assert_eq!(artifacts[1].content, "# Halo\n\nIni **jawaban** lengkap.");
     shutdown(&tx, &root);
 }

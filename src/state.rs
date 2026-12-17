@@ -122,6 +122,8 @@ pub struct ChatMessage {
     /// Short tool step titles, e.g. ["web_search", "buat_skill", "waktu_salat"].
     pub steps: Vec<String>,
     pub error: bool,
+    /// Model thinking/reasoning for this turn (in-memory only, never persisted).
+    pub thinking: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -209,15 +211,86 @@ pub struct UsageStats {
     pub completion_tokens: u64,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ModelEntry {
+    pub id: String,
+    pub name: String,
+    pub owned_by: String,
+    pub context_window: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+    pub max_input_tokens: Option<u32>,
+    pub reasoning_efforts: Vec<String>,
+    pub input_modalities: Vec<String>,
+    pub supports_tools: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VoiceOption {
+    /// e.g. "piper:id_ID-news_tts-medium" or "edge:id-ID-GadisNeural"
+    pub id: String,
+    pub label: String,
+    pub language: String,
+    pub provider: String,
+    pub installed: bool,
+    pub downloadable: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Artifact {
+    pub id: u64,
+    pub title: String,
+    /// Markdown content; fenced ```mermaid blocks are rendered as diagrams.
+    pub content: String,
+    pub created: String,
+    pub closed: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub tag: String,
+    pub notes: String,
+    pub html_url: String,
+    pub published_at: String,
+    pub prerelease: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UpdateState {
+    pub checking: bool,
+    pub installing: bool,
+    pub available: Option<UpdateInfo>,
+    pub error: Option<String>,
+    pub message: Option<String>,
+    pub last_checked: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ThinkingState {
+    /// Live reasoning text for the current turn.
+    pub text: String,
+    pub active: bool,
+    pub started: Option<Instant>,
+}
+
 #[derive(Debug)]
 pub enum BackendMsg {
-    UserText { text: String, speak: bool },
+    UserText {
+        text: String,
+        speak: bool,
+    },
     StartListening,
     Stop,
-    Confirm { id: u64, approved: bool },
+    Confirm {
+        id: u64,
+        approved: bool,
+    },
     SettingsChanged,
     ReloadSkills,
-    RunSkillTest { slug: String, args_json: String },
+    RunSkillTest {
+        slug: String,
+        args_json: String,
+    },
     DeleteFact(i64),
     AddFact(String),
     DeleteNote(i64),
@@ -227,6 +300,18 @@ pub enum BackendMsg {
     RollbackDiff(u64),
     NewSession,
     RunJob(i64),
+    FetchModels {
+        profile_name: String,
+        base_url: String,
+        api_key: String,
+    },
+    DownloadVoice {
+        voice_id: String,
+    },
+    CheckUpdate,
+    InstallUpdate,
+    /// Sent by the wake-word listener thread.
+    WakeDetected,
     Shutdown,
 }
 
@@ -254,6 +339,17 @@ pub struct SharedState {
     pub cancel: Arc<AtomicBool>,
     pub repaint: Option<egui::Context>,
     pub active_session: String,
+    pub thinking: ThinkingState,
+    pub model_catalog: Vec<ModelEntry>,
+    pub model_catalog_for: Option<String>,
+    pub model_catalog_loading: bool,
+    pub model_catalog_error: Option<String>,
+    pub voice_catalog: Vec<VoiceOption>,
+    pub artifacts: Vec<Artifact>,
+    pub update: UpdateState,
+    /// Incremented when the UI should surface (and focus) the main window.
+    pub window_show_request: u64,
+    pub last_prompt_tokens: Option<u64>,
 }
 
 impl SharedState {
@@ -279,6 +375,16 @@ impl SharedState {
             cancel: Arc::new(AtomicBool::new(false)),
             repaint: None,
             active_session: String::new(),
+            thinking: ThinkingState::default(),
+            model_catalog: Vec::new(),
+            model_catalog_for: None,
+            model_catalog_loading: false,
+            model_catalog_error: None,
+            voice_catalog: Vec::new(),
+            artifacts: Vec::new(),
+            update: UpdateState::default(),
+            window_show_request: 0,
+            last_prompt_tokens: None,
         }
     }
 
@@ -332,6 +438,7 @@ impl SharedState {
             time: Self::now_time(),
             steps,
             error: false,
+            thinking: None,
         });
         id
     }
@@ -364,6 +471,31 @@ impl SharedState {
 
     pub fn clear_confirm(&mut self) {
         self.confirm = None;
+    }
+
+    pub fn add_artifact(&mut self, title: impl Into<String>, content: impl Into<String>) -> u64 {
+        let id = self.next_id();
+        self.artifacts.push(Artifact {
+            id,
+            title: title.into(),
+            content: content.into(),
+            created: Self::now_time(),
+            closed: false,
+        });
+        // Keep the last 50 artifacts in memory.
+        if self.artifacts.len() > 50 {
+            let excess = self.artifacts.len() - 50;
+            self.artifacts.drain(0..excess);
+        }
+        id
+    }
+
+    pub fn last_assistant_thinking_mut(&mut self) -> Option<&mut String> {
+        self.conversation
+            .iter_mut()
+            .rev()
+            .find(|m| m.role == ChatRole::Assistant)
+            .and_then(|m| m.thinking.as_mut())
     }
 }
 

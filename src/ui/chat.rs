@@ -12,9 +12,18 @@ use crate::state::{AssistantState, BackendMsg, ChatMessage, ChatRole};
 use super::theme;
 use super::{widgets, Ctx};
 
-#[derive(Default)]
 pub struct ChatUi {
     pub input: String,
+    pub markdown: crate::ui::markdown::MarkdownCache,
+}
+
+impl Default for ChatUi {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            markdown: crate::ui::markdown::MarkdownCache::new(),
+        }
+    }
 }
 
 fn parse_hms(s: &str) -> Option<i64> {
@@ -58,6 +67,8 @@ fn bubble(
     border: Color32,
     text_color: Color32,
     extra: Option<String>,
+    render_markdown: bool,
+    md_cache: &mut crate::ui::markdown::MarkdownCache,
 ) {
     let theme = ctx.theme;
     let max_w = (ui.available_width() * 0.70).clamp(180.0, 600.0);
@@ -104,16 +115,26 @@ fn bubble(
                     }
                 });
                 ui.add_space(3.0);
-                ui.add(
-                    Label::new(RichText::new(&msg.text).size(13.5).color(text_color))
-                        .wrap_mode(TextWrapMode::Wrap)
-                        .selectable(true),
-                );
+                if render_markdown {
+                    crate::ui::markdown::render(ui, &msg.text, md_cache, theme.accent_bright);
+                } else {
+                    ui.add(
+                        Label::new(RichText::new(&msg.text).size(13.5).color(text_color))
+                            .wrap_mode(TextWrapMode::Wrap)
+                            .selectable(true),
+                    );
+                }
             });
         });
 }
 
-fn message(ui: &mut Ui, ctx: &Ctx, idx: usize, msgs: &[ChatMessage]) {
+fn message(
+    ui: &mut Ui,
+    ctx: &Ctx,
+    idx: usize,
+    msgs: &[ChatMessage],
+    md_cache: &mut crate::ui::markdown::MarkdownCache,
+) {
     let theme = ctx.theme;
     let msg = &msgs[idx];
     let prev = if idx > 0 { Some(&msgs[idx - 1]) } else { None };
@@ -146,6 +167,8 @@ fn message(ui: &mut Ui, ctx: &Ctx, idx: usize, msgs: &[ChatMessage]) {
                     theme.accent_border,
                     theme.text,
                     None,
+                    false,
+                    md_cache,
                 );
             });
             ui.add_space(6.0);
@@ -176,6 +199,8 @@ fn message(ui: &mut Ui, ctx: &Ctx, idx: usize, msgs: &[ChatMessage]) {
                         border,
                         text,
                         extra,
+                        true,
+                        md_cache,
                     );
                 });
             } else {
@@ -190,7 +215,44 @@ fn message(ui: &mut Ui, ctx: &Ctx, idx: usize, msgs: &[ChatMessage]) {
                         theme.border,
                         theme.text,
                         extra,
+                        true,
+                        md_cache,
                     );
+                });
+            }
+
+            // Model thinking/reasoning (in-memory only, collapsed by default).
+            if let Some(thinking) = msg.thinking.as_deref().filter(|t| !t.trim().is_empty()) {
+                ui.add_space(2.0);
+                let max_w = (ui.available_width() * 0.82).clamp(200.0, 720.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(max_w);
+                    egui::CollapsingHeader::new(
+                        RichText::new("Thinking")
+                            .size(11.0)
+                            .italics()
+                            .color(theme.muted),
+                    )
+                    .id_salt(("chat_thinking", msg.id))
+                    .default_open(false)
+                    .show_background(false)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("chat_thinking_scroll", msg.id))
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(thinking)
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(theme.muted),
+                                    )
+                                    .wrap_mode(TextWrapMode::Wrap)
+                                    .selectable(true),
+                                );
+                            });
+                    });
                 });
             }
 
@@ -294,7 +356,57 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut ChatUi) {
                 );
             } else {
                 for idx in 0..msgs.len() {
-                    message(ui, ctx, idx, msgs);
+                    message(ui, ctx, idx, msgs, &mut state.markdown);
+                }
+                // Live thinking preview while the model reasons.
+                if snap.thinking.active {
+                    let elapsed = snap
+                        .thinking
+                        .started
+                        .map(|s| s.elapsed().as_secs())
+                        .unwrap_or(0);
+                    let title = format!("Thinking · {elapsed}s");
+                    egui::CollapsingHeader::new(
+                        RichText::new(title)
+                            .size(11.5)
+                            .monospace()
+                            .color(theme.muted),
+                    )
+                    .id_salt("chat_live_thinking")
+                    .default_open(true)
+                    .show_background(false)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("chat_live_thinking_scroll")
+                            .max_height(220.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                let text = snap.thinking.text.trim();
+                                if text.is_empty() {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new("…")
+                                                .size(11.0)
+                                                .monospace()
+                                                .color(theme.faint),
+                                        )
+                                        .selectable(false),
+                                    );
+                                } else {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(text)
+                                                .size(11.0)
+                                                .monospace()
+                                                .color(theme.muted),
+                                        )
+                                        .wrap_mode(TextWrapMode::Wrap)
+                                        .selectable(true),
+                                    );
+                                }
+                            });
+                    });
+                    ui.add_space(6.0);
                 }
             }
         });

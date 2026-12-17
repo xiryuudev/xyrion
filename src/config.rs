@@ -17,6 +17,7 @@ pub struct Config {
     pub memory: MemoryConfig,
     pub jobs: JobsConfig,
     pub mcp: McpConfig,
+    pub updates: UpdatesConfig,
 }
 
 impl Default for Config {
@@ -32,6 +33,7 @@ impl Default for Config {
             memory: MemoryConfig::default(),
             jobs: JobsConfig::default(),
             mcp: McpConfig::default(),
+            updates: UpdatesConfig::default(),
         }
     }
 }
@@ -101,6 +103,14 @@ pub struct UiConfig {
     pub window_mode: String,
     pub always_on_top: bool,
     pub compact_size: f32,
+    /// Keep a system tray (StatusNotifierItem) icon while running.
+    pub tray_enabled: bool,
+    /// Closing the window hides it to the tray instead of quitting.
+    pub close_to_tray: bool,
+    /// Minimizing the window hides it to the tray.
+    pub minimize_to_tray: bool,
+    /// Start the app hidden in the tray; wake word / `xyrion trigger` opens it.
+    pub start_hidden: bool,
 }
 
 impl Default for UiConfig {
@@ -113,6 +123,10 @@ impl Default for UiConfig {
             window_mode: "compact".into(),
             always_on_top: true,
             compact_size: 420.0,
+            tray_enabled: true,
+            close_to_tray: true,
+            minimize_to_tray: true,
+            start_hidden: true,
         }
     }
 }
@@ -150,6 +164,10 @@ pub struct LlmProfile {
     pub max_tokens: u32,
     pub supports_tools: bool,
     pub vision: bool,
+    /// Total context window in tokens (input + output). 0 = unknown.
+    pub context_window: u32,
+    /// Reasoning effort: "" (auto/default), "low", "medium", "high", "max".
+    pub reasoning_effort: String,
 }
 
 impl Default for LlmProfile {
@@ -163,6 +181,8 @@ impl Default for LlmProfile {
             max_tokens: 2048,
             supports_tools: true,
             vision: false,
+            context_window: 0,
+            reasoning_effort: String::new(),
         }
     }
 }
@@ -215,7 +235,7 @@ impl Default for AudioConfig {
             silence_ms: 800,
             max_record_ms: 15_000,
             follow_up_ms: 6_000,
-            wake_enabled: false,
+            wake_enabled: true,
             wake_phrase: "hey xiryuu".into(),
             wake_model: String::new(),
             wake_threshold: 0.5,
@@ -239,7 +259,12 @@ pub struct VoiceConfig {
     pub tts_model: String,
     pub tts_speed: f32,
     pub volume: f32,
-    /// Optional per-language voice overrides, e.g. en = "/path/voice.onnx"
+    /// Default voice id, e.g. "piper:id_ID-news_tts-medium" or "edge:id-ID-GadisNeural".
+    /// Empty = legacy Piper `tts_model`.
+    pub default_voice: String,
+    /// edge-tts executable (only used when an edge:* voice is selected).
+    pub edge_binary: String,
+    /// Optional per-language voice overrides, e.g. id = "piper:id_ID-news_tts-medium".
     pub language_voices: BTreeMap<String, String>,
 }
 
@@ -254,6 +279,8 @@ impl Default for VoiceConfig {
             tts_model: String::new(),
             tts_speed: 1.0,
             volume: 1.0,
+            default_voice: "piper:id_ID-news_tts-medium".into(),
+            edge_binary: "edge-tts".into(),
             language_voices: BTreeMap::new(),
         }
     }
@@ -456,6 +483,25 @@ impl McpConfig {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    /// "stable" | "rc" | "beta" | "alpha" | "nightly"
+    pub channel: String,
+    pub auto_check: bool,
+    pub check_interval_hours: u64,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            channel: "stable".into(),
+            auto_check: true,
+            check_interval_hours: 6,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AppPaths {
     pub config_dir: PathBuf,
@@ -540,6 +586,16 @@ impl AppPaths {
         self.models_dir()
             .join("piper")
             .join("id_ID-news_tts-medium.onnx")
+    }
+
+    /// Default Whisper tiny model used for wake-word spotting.
+    pub fn default_wake_model(&self) -> PathBuf {
+        self.models_dir().join("ggml-tiny-q5_1.bin")
+    }
+
+    /// Directory holding Piper voices.
+    pub fn piper_voices_dir(&self) -> PathBuf {
+        self.models_dir().join("piper")
     }
 }
 

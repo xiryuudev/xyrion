@@ -1,14 +1,22 @@
 //! Minimal OpenAI-compatible Chat Completions client (blocking reqwest).
 //!
-//! No streaming: each call returns the full assistant message plus any tool
-//! calls and token usage.
+//! Supports SSE streaming (with live reasoning deltas, incremental tool calls and
+//! usage) plus the classic non-stream call. Streaming failures gracefully fall
+//! back to the non-stream path so simple/mock providers keep working.
 
 use crate::config::LlmProfile;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const MAX_ERROR_BODY: usize = 900;
+
+/// Error marker returned when a streaming call was cancelled through `cancel`.
+/// The worker treats this string specially and maps it to `TurnError::Cancelled`.
+pub const CANCEL_MARKER: &str = "__cancelled__";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FunctionCall {
@@ -110,12 +118,17 @@ impl OutgoingMessage {
 #[derive(Clone, Debug, Default)]
 pub struct LlmResponse {
     pub content: String,
+    /// Reasoning / thinking text (from `reasoning_content` / `reasoning`).
+    pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub model: String,
     pub finish_reason: String,
 }
+
+/// Alias used by the streaming entry point.
+pub type ChatResponse = LlmResponse;
 
 fn truncate_body(body: &str, max: usize) -> String {
     let s = body.trim();
@@ -144,6 +157,17 @@ pub fn endpoint_url(base_url: &str) -> Result<String, String> {
     }
 }
 
+/// `reasoning_effort` is only sent when explicitly configured (never for
+/// `""` or `"auto"`).
+fn reasoning_effort_value(profile: &LlmProfile) -> Option<&str> {
+    let effort = profile.reasoning_effort.trim();
+    if effort.is_empty() || effort.eq_ignore_ascii_case("auto") {
+        None
+    } else {
+        Some(effort)
+    }
+}
+
 /// Convert tool definitions (already OpenAI-shaped) into the request body.
 pub fn build_request_body(
     profile: &LlmProfile,
@@ -160,6 +184,26 @@ pub fn build_request_body(
     if profile.supports_tools && !tools.is_empty() {
         body["tools"] = Value::Array(tools.to_vec());
         body["tool_choice"] = json!("auto");
+    }
+    if let Some(effort) = reasoning_effort_value(profile) {
+        body["reasoning_effort"] = json!(effort);
+    }
+    body
+}
+
+/// Request body for an SSE streaming call. `include_stream_options` adds
+/// `stream_options.include_usage` (retried without it when a provider rejects
+/// the field).
+pub fn build_stream_request_body(
+    profile: &LlmProfile,
+    messages: &[OutgoingMessage],
+    tools: &[Value],
+    include_stream_options: bool,
+) -> Value {
+    let mut body = build_request_body(profile, messages, tools);
+    body["stream"] = json!(true);
+    if include_stream_options {
+        body["stream_options"] = json!({ "include_usage": true });
     }
     body
 }
@@ -187,6 +231,20 @@ fn parse_content(content: Option<&Value>) -> String {
         }
         Some(other) => other.to_string(),
     }
+}
+
+/// Extract reasoning text from a message/delta object (`reasoning_content` or
+/// `reasoning`; some providers use `thinking`).
+fn reasoning_from_message(message: &Value) -> String {
+    for key in ["reasoning_content", "reasoning", "thinking"] {
+        if let Some(v) = message.get(key) {
+            let text = parse_content(Some(v));
+            if !text.is_empty() {
+                return text;
+            }
+        }
+    }
+    String::new()
 }
 
 fn parse_tool_calls(value: Option<&Value>) -> Vec<ToolCall> {
@@ -276,6 +334,7 @@ pub fn parse_response(body: &Value) -> Result<LlmResponse, String> {
     };
     let message = first.get("message").cloned().unwrap_or(Value::Null);
     let content = parse_content(message.get("content"));
+    let reasoning = reasoning_from_message(&message);
     let tool_calls = parse_tool_calls(message.get("tool_calls"));
     let usage = body.get("usage").cloned().unwrap_or(Value::Null);
     let prompt_tokens = usage_u64(&usage, &["prompt_tokens", "input_tokens"]);
@@ -292,12 +351,89 @@ pub fn parse_response(body: &Value) -> Result<LlmResponse, String> {
         .to_string();
     Ok(LlmResponse {
         content,
+        reasoning,
         tool_calls,
         prompt_tokens,
         completion_tokens,
         model,
         finish_reason,
     })
+}
+
+fn build_client(timeout_s: u64) -> Result<reqwest::blocking::Client, String> {
+    let timeout = timeout_s.clamp(5, 600);
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(timeout))
+        .connect_timeout(Duration::from_secs(20.min(timeout)))
+        .user_agent(format!("xyrion/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("gagal membuat HTTP client: {e}"))
+}
+
+fn request_error(url: &str, timeout_s: u64, e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        format!("Permintaan LLM timeout setelah {timeout_s} dtk ke {url}")
+    } else if e.is_connect() {
+        format!("Gagal terhubung ke {url}: {e}")
+    } else {
+        format!("Permintaan LLM gagal: {e}")
+    }
+}
+
+/// Extract a human-readable error detail from a non-2xx body.
+fn error_detail_from_body(text: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        if let Some(msg) = v
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+        {
+            return msg.to_string();
+        }
+        if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
+            return msg.to_string();
+        }
+    }
+    truncate_body(text, MAX_ERROR_BODY)
+}
+
+fn http_error_message(status: reqwest::StatusCode, text: &str) -> String {
+    let detail = error_detail_from_body(text);
+    let hint = match status.as_u16() {
+        401 | 403 => " (periksa API key di Settings → AI)",
+        404 => " (periksa Base URL dan nama model di Settings → AI)",
+        429 => " (rate limit / kuota habis)",
+        _ => "",
+    };
+    format!(
+        "LLM HTTP {}: {}{}",
+        status.as_u16(),
+        truncate_body(&detail, MAX_ERROR_BODY),
+        hint
+    )
+}
+
+fn finalize_response(mut parsed: LlmResponse, profile: &LlmProfile) -> LlmResponse {
+    if parsed.model.trim().is_empty() {
+        parsed.model = profile.model.clone();
+    }
+    parsed
+}
+
+fn missing_key_error(profile: &LlmProfile) -> Option<String> {
+    if profile.resolved_api_key().trim().is_empty() {
+        return Some(format!(
+            "API key belum diatur untuk profil '{}'. Buka Settings → AI dan isi API key-nya.",
+            profile.name
+        ));
+    }
+    if profile.model.trim().is_empty() {
+        return Some(format!(
+            "Model belum diatur untuk profil '{}'. Buka Settings → AI dan isi model.",
+            profile.name
+        ));
+    }
+    None
 }
 
 /// Call the Chat Completions endpoint once (blocking). `tools` must already be
@@ -308,28 +444,14 @@ pub fn chat_completion(
     messages: &[OutgoingMessage],
     tools: &[Value],
 ) -> Result<LlmResponse, String> {
+    if let Some(err) = missing_key_error(profile) {
+        return Err(err);
+    }
     let api_key = profile.resolved_api_key();
-    if api_key.trim().is_empty() {
-        return Err(format!(
-            "API key belum diatur untuk profil '{}'. Buka Settings → AI dan isi API key-nya.",
-            profile.name
-        ));
-    }
-    if profile.model.trim().is_empty() {
-        return Err(format!(
-            "Model belum diatur untuk profil '{}'. Buka Settings → AI dan isi model.",
-            profile.name
-        ));
-    }
     let url = endpoint_url(&profile.base_url)?;
     let body = build_request_body(profile, messages, tools);
     let timeout = timeout_s.clamp(5, 600);
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(timeout))
-        .connect_timeout(Duration::from_secs(20.min(timeout)))
-        .user_agent(format!("xyrion/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("gagal membuat HTTP client: {e}"))?;
+    let client = build_client(timeout_s)?;
 
     let response = client
         .post(&url)
@@ -337,15 +459,7 @@ pub fn chat_completion(
         .header("Content-Type", "application/json")
         .json(&body)
         .send()
-        .map_err(|e| {
-            if e.is_timeout() {
-                format!("Permintaan LLM timeout setelah {timeout} dtk ke {url}")
-            } else if e.is_connect() {
-                format!("Gagal terhubung ke {url}: {e}")
-            } else {
-                format!("Permintaan LLM gagal: {e}")
-            }
-        })?;
+        .map_err(|e| request_error(&url, timeout, &e))?;
 
     let status = response.status();
     let bytes = response
@@ -354,34 +468,7 @@ pub fn chat_completion(
     let text = String::from_utf8_lossy(&bytes).to_string();
 
     if !status.is_success() {
-        // Prefer the structured error message when the provider returns JSON.
-        let mut detail = String::new();
-        if let Ok(v) = serde_json::from_str::<Value>(&text) {
-            if let Some(msg) = v
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|m| m.as_str())
-            {
-                detail = msg.to_string();
-            } else if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
-                detail = msg.to_string();
-            }
-        }
-        if detail.trim().is_empty() {
-            detail = truncate_body(&text, MAX_ERROR_BODY);
-        }
-        let hint = match status.as_u16() {
-            401 | 403 => " (periksa API key di Settings → AI)",
-            404 => " (periksa Base URL dan nama model di Settings → AI)",
-            429 => " (rate limit / kuota habis)",
-            _ => "",
-        };
-        return Err(format!(
-            "LLM HTTP {}: {}{}",
-            status.as_u16(),
-            truncate_body(&detail, MAX_ERROR_BODY),
-            hint
-        ));
+        return Err(http_error_message(status, &text));
     }
 
     let json: Value = serde_json::from_str(&text).map_err(|e| {
@@ -390,11 +477,367 @@ pub fn chat_completion(
             truncate_body(&text, MAX_ERROR_BODY)
         )
     })?;
-    let mut parsed = parse_response(&json)?;
-    if parsed.model.is_empty() {
-        parsed.model = profile.model.clone();
+    let parsed = parse_response(&json)?;
+    Ok(finalize_response(parsed, profile))
+}
+
+#[derive(Default)]
+struct PartialToolCall {
+    id: String,
+    kind: String,
+    name: String,
+    arguments: String,
+}
+
+fn apply_usage(usage: &Value, prompt_tokens: &mut u64, completion_tokens: &mut u64) {
+    let p = usage_u64(usage, &["prompt_tokens", "input_tokens"]);
+    let c = usage_u64(usage, &["completion_tokens", "output_tokens"]);
+    if p > 0 {
+        *prompt_tokens = p;
     }
-    Ok(parsed)
+    if c > 0 {
+        *completion_tokens = c;
+    }
+}
+
+/// Parse an SSE stream (or a plain body containing `data:` lines). Reasoning
+/// chunks are forwarded to `on_reasoning` immediately. Returns
+/// `CANCEL_MARKER` when `cancel` is set.
+fn parse_sse_stream<R: Read>(
+    reader: R,
+    cancel: &AtomicBool,
+    on_reasoning: &mut dyn FnMut(&str),
+) -> Result<LlmResponse, String> {
+    let mut lines = BufReader::new(reader).lines();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
+    let mut prompt_tokens = 0u64;
+    let mut completion_tokens = 0u64;
+    let mut model = String::new();
+    let mut finish_reason = String::new();
+    let mut saw_choice = false;
+
+    while let Some(line) = lines.next() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CANCEL_MARKER.into());
+        }
+        let line = line.map_err(|e| format!("Gagal membaca stream LLM: {e}"))?;
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        let data = if let Some(rest) = line.strip_prefix("data:") {
+            rest.trim()
+        } else if line.starts_with('{') {
+            // Tolerate servers that send raw JSON lines without the SSE prefix.
+            line
+        } else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        if data == "[DONE]" {
+            break;
+        }
+        let chunk: Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            // Ignore keep-alives / non-JSON comment lines.
+            Err(_) => continue,
+        };
+        if let Some(err) = chunk.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .or_else(|| err.as_str())
+                .unwrap_or("");
+            if !msg.is_empty() {
+                return Err(format!("Streaming LLM error: {}", truncate_body(msg, 300)));
+            }
+        }
+        if let Some(usage) = chunk.get("usage") {
+            if usage.is_object() {
+                apply_usage(usage, &mut prompt_tokens, &mut completion_tokens);
+            }
+        }
+        if model.is_empty() {
+            if let Some(m) = chunk.get("model").and_then(|v| v.as_str()) {
+                model = m.to_string();
+            }
+        }
+        let Some(choices) = chunk.get("choices").and_then(|c| c.as_array()) else {
+            continue;
+        };
+        for choice in choices {
+            let delta = choice
+                .get("delta")
+                .filter(|v| v.is_object())
+                .or_else(|| choice.get("message"))
+                .unwrap_or(&Value::Null);
+            let text = parse_content(delta.get("content"));
+            if !text.is_empty() {
+                content.push_str(&text);
+                saw_choice = true;
+            }
+            let think = reasoning_from_message(delta);
+            if !think.is_empty() {
+                reasoning.push_str(&think);
+                on_reasoning(&think);
+                saw_choice = true;
+            }
+            if let Some(calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                for (pos, tc) in calls.iter().enumerate() {
+                    let idx = tc
+                        .get("index")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize)
+                        .unwrap_or(pos);
+                    let entry = tool_calls.entry(idx).or_default();
+                    if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                        if !id.is_empty() {
+                            entry.id = id.to_string();
+                        }
+                    }
+                    if let Some(kind) = tc.get("type").and_then(|v| v.as_str()) {
+                        if !kind.is_empty() {
+                            entry.kind = kind.to_string();
+                        }
+                    }
+                    if let Some(func) = tc.get("function") {
+                        if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                            if !name.is_empty() && entry.name != name {
+                                entry.name.push_str(name);
+                            }
+                        }
+                        match func.get("arguments") {
+                            Some(Value::String(s)) => entry.arguments.push_str(s),
+                            Some(Value::Null) | None => {}
+                            Some(other) => entry.arguments.push_str(&other.to_string()),
+                        }
+                    }
+                    saw_choice = true;
+                }
+            }
+            if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+                if !fr.is_empty() {
+                    finish_reason = fr.to_string();
+                }
+            }
+        }
+    }
+    if !saw_choice
+        && content.is_empty()
+        && reasoning.is_empty()
+        && tool_calls.is_empty()
+        && finish_reason.is_empty()
+    {
+        return Err("Streaming LLM selesai tanpa konten.".into());
+    }
+    let calls: Vec<ToolCall> = tool_calls
+        .into_values()
+        .filter_map(|p| {
+            let name = p.name.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let id = if p.id.trim().is_empty() {
+                format!("call_{}", uuid::Uuid::new_v4().simple())
+            } else {
+                p.id
+            };
+            Some(ToolCall {
+                id,
+                kind: if p.kind.is_empty() {
+                    "function".into()
+                } else {
+                    p.kind
+                },
+                function: FunctionCall {
+                    name,
+                    arguments: p.arguments,
+                },
+            })
+        })
+        .collect();
+    Ok(LlmResponse {
+        content,
+        reasoning,
+        tool_calls: calls,
+        prompt_tokens,
+        completion_tokens,
+        model,
+        finish_reason,
+    })
+}
+
+fn stream_options_rejected(status: u16, text: &str) -> bool {
+    if !matches!(status, 400 | 404 | 422) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("stream_options")
+        || lower.contains("include_usage")
+        || lower.contains("stream options")
+}
+
+/// Stream a Chat Completions call over SSE (with live reasoning deltas,
+/// incremental tool calls and usage). Retries without `stream_options` when the
+/// provider rejects it, then falls back to the non-streaming endpoint. Returns
+/// `CANCEL_MARKER` when cancelled.
+pub fn chat_stream(
+    profile: &LlmProfile,
+    messages: &[OutgoingMessage],
+    tools: &[Value],
+    timeout_s: u64,
+    cancel: &AtomicBool,
+    on_reasoning: &mut dyn FnMut(&str),
+) -> Result<ChatResponse, String> {
+    if let Some(err) = missing_key_error(profile) {
+        return Err(err);
+    }
+    let api_key = profile.resolved_api_key();
+    let url = endpoint_url(&profile.base_url)?;
+    let timeout = timeout_s.clamp(5, 600);
+    let client = build_client(timeout_s)?;
+    let mut stream_error: Option<String> = None;
+
+    'stream: for include_options in [true, false] {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CANCEL_MARKER.into());
+        }
+        let body = build_stream_request_body(profile, messages, tools, include_options);
+        let response = match client
+            .post(&url)
+            .header("Authorization", format!("Bearer {api_key}"))
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .json(&body)
+            .send()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(CANCEL_MARKER.into());
+                }
+                stream_error = Some(request_error(&url, timeout, &e));
+                break 'stream;
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().unwrap_or_default();
+            if cancel.load(Ordering::SeqCst) {
+                return Err(CANCEL_MARKER.into());
+            }
+            let msg = http_error_message(status, &text);
+            if include_options && stream_options_rejected(status.as_u16(), &text) {
+                stream_error = Some(msg);
+                continue 'stream;
+            }
+            stream_error = Some(msg);
+            break 'stream;
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if content_type.contains("text/event-stream") {
+            match parse_sse_stream(response, cancel, on_reasoning) {
+                Ok(parsed) => return Ok(finalize_response(parsed, profile)),
+                Err(e) if e == CANCEL_MARKER => return Err(CANCEL_MARKER.into()),
+                Err(e) => {
+                    stream_error = Some(e);
+                    break 'stream;
+                }
+            }
+        }
+        // Providers (and the test mock server) may ignore `stream:true` and
+        // return a regular JSON response instead.
+        let text = match response.text() {
+            Ok(t) => t,
+            Err(e) => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(CANCEL_MARKER.into());
+                }
+                stream_error = Some(format!("Gagal membaca respons LLM: {e}"));
+                break 'stream;
+            }
+        };
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CANCEL_MARKER.into());
+        }
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            match serde_json::from_str::<Value>(&text) {
+                Ok(json) => match parse_response(&json) {
+                    Ok(mut parsed) => {
+                        if parsed.model.trim().is_empty() {
+                            parsed.model = profile.model.clone();
+                        }
+                        if !parsed.reasoning.is_empty() {
+                            on_reasoning(&parsed.reasoning);
+                        }
+                        return Ok(parsed);
+                    }
+                    Err(e) => {
+                        stream_error = Some(e);
+                        break 'stream;
+                    }
+                },
+                Err(e) => {
+                    stream_error = Some(format!(
+                        "Respons LLM bukan JSON valid ({e}): {}",
+                        truncate_body(&text, MAX_ERROR_BODY)
+                    ));
+                    break 'stream;
+                }
+            }
+        }
+        if text.contains("data:") {
+            match parse_sse_stream(text.as_bytes(), cancel, on_reasoning) {
+                Ok(parsed) => return Ok(finalize_response(parsed, profile)),
+                Err(e) if e == CANCEL_MARKER => return Err(CANCEL_MARKER.into()),
+                Err(e) => {
+                    stream_error = Some(e);
+                    break 'stream;
+                }
+            }
+        }
+        stream_error = Some(format!(
+            "Respons LLM tidak dikenali: {}",
+            truncate_body(&text, MAX_ERROR_BODY)
+        ));
+        break 'stream;
+    }
+
+    if cancel.load(Ordering::SeqCst) {
+        return Err(CANCEL_MARKER.into());
+    }
+    // Fallback: classic non-streaming request.
+    match chat_completion(profile, timeout_s, messages, tools) {
+        Ok(resp) => {
+            if !resp.reasoning.is_empty() {
+                on_reasoning(&resp.reasoning);
+            }
+            Ok(resp)
+        }
+        Err(e) => {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(CANCEL_MARKER.into());
+            }
+            if (e.starts_with("Gagal terhubung") || e.starts_with("Permintaan LLM timeout"))
+                && stream_error.is_some()
+            {
+                if let Some(se) = stream_error {
+                    return Err(se);
+                }
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Extract a JSON array of fact strings from an LLM reply (tolerates code

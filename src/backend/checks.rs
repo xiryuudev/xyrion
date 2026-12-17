@@ -545,6 +545,7 @@ pub fn run(paths: &AppPaths) -> Result<(), String> {
         "buat_skill",
         "update_skill",
         "test_skill",
+        "tampilkan",
     ];
     let tool_names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
     for t in expected_tools {
@@ -595,6 +596,39 @@ pub fn run(paths: &AppPaths) -> Result<(), String> {
             "body LLM: tools tetap dikirim walau supports_tools=false",
         ));
     }
+    // reasoning_effort is only sent when explicitly configured (not "" / "auto").
+    let mut effort_profile = profile.clone();
+    effort_profile.reasoning_effort = "high".into();
+    let body3 = llm::build_request_body(&effort_profile, &msgs, &openai_tools);
+    if body3.get("reasoning_effort").and_then(|v| v.as_str()) != Some("high") {
+        return Err(fail("body LLM: reasoning_effort 'high' tidak dikirim"));
+    }
+    effort_profile.reasoning_effort = "auto".into();
+    let body4 = llm::build_request_body(&effort_profile, &msgs, &openai_tools);
+    if body4.get("reasoning_effort").is_some() {
+        return Err(fail(
+            "body LLM: reasoning_effort 'auto' tidak boleh dikirim",
+        ));
+    }
+    // Streaming body: stream=true + stream_options.include_usage (retry variant without it).
+    let stream_body = llm::build_stream_request_body(&profile, &msgs, &openai_tools, true);
+    if stream_body.get("stream").and_then(|v| v.as_bool()) != Some(true)
+        || stream_body
+            .get("stream_options")
+            .and_then(|v| v.get("include_usage"))
+            .and_then(|v| v.as_bool())
+            != Some(true)
+    {
+        return Err(fail("body stream: stream/stream_options tidak sesuai"));
+    }
+    let stream_body_retry = llm::build_stream_request_body(&profile, &msgs, &openai_tools, false);
+    if stream_body_retry.get("stream_options").is_some()
+        || stream_body_retry.get("stream").and_then(|v| v.as_bool()) != Some(true)
+    {
+        return Err(fail(
+            "body stream retry: stream_options seharusnya tidak dikirim",
+        ));
+    }
     // Mock response parsing: content parts + tool_calls + usage.
     let mock = json!({
         "model": "mock-model",
@@ -621,6 +655,68 @@ pub fn run(paths: &AppPaths) -> Result<(), String> {
         || parsed.completion_tokens != 7
     {
         return Err(fail("parse_response salah untuk respons mock"));
+    }
+    // Non-stream reasoning (`reasoning_content` / `reasoning`) is parsed too.
+    let mock_reasoning = json!({
+        "model": "mock-model",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "Halo",
+                "reasoning_content": "Mikir dulu."
+            },
+            "finish_reason": "stop"
+        }]
+    });
+    let parsed_reasoning = llm::parse_response(&mock_reasoning)?;
+    if parsed_reasoning.reasoning != "Mikir dulu." {
+        return Err(fail("parse_response: reasoning_content tidak terbaca"));
+    }
+    // Final answer parser: structured JSON + plain-text fallback.
+    let ans = crate::backend::worker::parse_final_answer(
+        "```json\n{\"speech\":\"Halo!\",\"display\":\"# Halo\\n\\nIsi\",\"lang\":\"id\",\"show\":true}\n```",
+    );
+    if ans.speech != "Halo!" || ans.display != "# Halo\n\nIsi" || ans.lang != "id" || !ans.show {
+        return Err(fail("parse_final_answer salah untuk JSON terstruktur"));
+    }
+    let plain = crate::backend::worker::parse_final_answer("Halo biasa saja.");
+    if plain.display != "Halo biasa saja."
+        || plain.speech.is_empty()
+        || plain.lang != ""
+        || plain.show
+    {
+        return Err(fail("parse_final_answer fallback teks biasa salah"));
+    }
+    // Context-budget helper: unknown window keeps history, tiny window drops it.
+    let hist = vec![
+        llm::OutgoingMessage::user("a".repeat(80)),
+        llm::OutgoingMessage::user("b".repeat(80)),
+    ];
+    let kept = crate::backend::worker::trim_history_msgs(
+        &hist,
+        &"s".repeat(40),
+        &"u".repeat(40),
+        &[],
+        50,
+        0,
+    );
+    if kept.len() != 2 {
+        return Err(fail(
+            "trim_history: context_window=0 harus mempertahankan riwayat",
+        ));
+    }
+    let dropped = crate::backend::worker::trim_history_msgs(
+        &hist,
+        &"s".repeat(40),
+        &"u".repeat(40),
+        &[],
+        50,
+        50,
+    );
+    if !dropped.is_empty() {
+        return Err(fail(
+            "trim_history: jendela terlalu kecil seharusnya mengosongkan riwayat",
+        ));
     }
     // Tool-call message formatting: assistant content null + tool message fields.
     let assistant_msg = llm::OutgoingMessage::assistant("", Some(parsed.tool_calls.clone()));

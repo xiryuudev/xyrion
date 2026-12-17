@@ -733,6 +733,99 @@ impl Worker {
         }
     }
 
+    // ── tampilkan (extra artifact window) ───────────────────────────────────
+
+    /// Show rich content (Markdown / code / mermaid diagram / text) in an extra
+    /// artifact window. `format=mermaid` wraps the content in a ```mermaid fence.
+    pub(crate) fn tool_tampilkan(&mut self, cfg: &Config, args: &Value) -> ToolOutcome {
+        let kind = ActivityKind::System;
+        let title = value_as_string(args.get("title"));
+        let raw_content = args
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                args.get("konten")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_default();
+        let content = raw_content.trim();
+        if content.is_empty() {
+            return ToolOutcome::err(
+                kind,
+                "Argumen 'content' wajib diisi (Markdown/teks/diagram yang mau ditampilkan).",
+            );
+        }
+        let format = value_as_string(args.get("format")).to_ascii_lowercase();
+        let format = if format.is_empty() {
+            "auto".to_string()
+        } else {
+            format
+        };
+        if let Err(e) = self.require_permission(
+            cfg,
+            "system",
+            &format!(
+                "Tampilkan jendela: {}",
+                truncate_exact(
+                    if title.is_empty() {
+                        content
+                    } else {
+                        title.as_str()
+                    },
+                    60
+                )
+            ),
+            &format!(
+                "Format: {}\nJudul: {}\nUkuran konten: {} karakter",
+                format,
+                if title.is_empty() {
+                    "(otomatis)"
+                } else {
+                    title.as_str()
+                },
+                content.chars().count()
+            ),
+        ) {
+            return ToolOutcome::err(kind, e);
+        }
+        let title = if title.is_empty() {
+            let first_line = content
+                .lines()
+                .map(|l| l.trim().trim_start_matches('#').trim())
+                .find(|l| !l.is_empty())
+                .unwrap_or("Jendela");
+            truncate_exact(first_line, 60)
+        } else {
+            truncate_exact(&title, 120)
+        };
+        let body = match format.as_str() {
+            "mermaid" => {
+                if content.starts_with("```") {
+                    content.to_string()
+                } else {
+                    format!("```mermaid\n{content}\n```")
+                }
+            }
+            // auto / markdown / text (and unknown formats) are shown as-is.
+            _ => content.to_string(),
+        };
+        {
+            let title_clone = title.clone();
+            let body_clone = body.clone();
+            crate::state::with_shared(&self.shared, |s| {
+                s.add_artifact(title_clone, body_clone);
+            });
+        }
+        let chars = body.chars().count();
+        ToolOutcome::ok(
+            kind,
+            format!("Ditampilkan di jendela: {}", title),
+            format!("jendela: {} ({} karakter, {})", title, chars, format),
+        )
+    }
+
     // ── ingat / lupa ────────────────────────────────────────────────────────
 
     pub(crate) fn tool_ingat(&mut self, cfg: &Config, args: &Value) -> ToolOutcome {

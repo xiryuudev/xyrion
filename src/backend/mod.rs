@@ -6,8 +6,10 @@
 
 pub mod llm;
 pub mod mcp;
+pub mod models;
 pub mod prompt;
 pub mod skills;
+pub mod update;
 
 mod builtin_skills;
 mod checks;
@@ -99,8 +101,17 @@ pub(crate) enum TurnMode {
 /// Result of a successful turn (assistant reply + tool step names).
 #[derive(Clone, Debug)]
 pub(crate) struct TurnOutcome {
+    /// Full Markdown answer for the chat (`display`).
     pub text: String,
     pub steps: Vec<String>,
+    /// Speakable plain-text answer (`speech`).
+    pub speech: String,
+    /// BCP-47 primary language (`lang`); empty when unknown.
+    pub lang: String,
+    /// Whether the answer should also open its own artifact window.
+    pub show: bool,
+    /// Accumulated model reasoning/thinking for this turn (in-memory only).
+    pub thinking: Option<String>,
 }
 
 /// Why a turn did not produce a reply.
@@ -108,6 +119,18 @@ pub(crate) struct TurnOutcome {
 pub(crate) enum TurnError {
     Cancelled { steps: Vec<String> },
     Failed { message: String, steps: Vec<String> },
+}
+
+/// Result sent back from the background update check/install thread.
+pub(crate) enum UpdateTaskResult {
+    Check {
+        manual: bool,
+        result: Result<Option<crate::backend::update::UpdatePlan>, String>,
+    },
+    Install {
+        plan: crate::backend::update::UpdatePlan,
+        result: Result<(), String>,
+    },
 }
 
 /// State owned by the backend worker thread.
@@ -130,4 +153,14 @@ pub(crate) struct Worker {
     pub(crate) background: bool,
     /// Last time each skill was used, kept in memory and merged into `SkillInfo`.
     pub(crate) last_used: HashMap<String, String>,
+    /// Update selected by the last check; used by `InstallUpdate`.
+    pub(crate) pending_update: Option<update::UpdatePlan>,
+    /// Channel for results from background update check/install threads.
+    pub(crate) update_tx: mpsc::Sender<UpdateTaskResult>,
+    pub(crate) update_rx: Receiver<UpdateTaskResult>,
+    pub(crate) update_checking: bool,
+    pub(crate) update_installing: bool,
+    pub(crate) last_update_check: Option<std::time::Instant>,
+    /// Channel used by the most recent update check (detects channel changes).
+    pub(crate) last_update_channel: String,
 }

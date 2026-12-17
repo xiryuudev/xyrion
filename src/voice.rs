@@ -16,7 +16,7 @@
 //! touched here is `shared.level` (the orb amplitude), together with reading `cancel`.
 
 use crate::config::{AppPaths, AudioConfig, VoiceConfig};
-use crate::state::{with_shared, Shared};
+use crate::state::{with_shared, AssistantState, BackendMsg, BackendTx, Shared, VoiceOption};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, FromSample, Host, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
@@ -119,8 +119,9 @@ pub fn speak(
     voice: &VoiceConfig,
     audio: &AudioConfig,
     text: &str,
+    language: &str,
 ) -> Result<(), String> {
-    let result = speak_inner(shared, paths, voice, audio, text);
+    let result = speak_inner(shared, paths, voice, audio, text, language);
     // Always leave the orb at rest, including on errors and cancellation.
     set_level(shared, 0.0);
     result
@@ -1088,9 +1089,10 @@ fn speak_inner(
     voice: &VoiceConfig,
     audio: &AudioConfig,
     text: &str,
+    language: &str,
 ) -> Result<(), String> {
-    // NUL bytes cannot go through Piper's stdin text handling safely; other control
-    // characters are left to Piper's text normalizer.
+    // NUL bytes cannot go through TTS text handling safely; other control
+    // characters are left to the engine's text normalizer.
     let clean_text = text.replace('\0', " ");
     let clean_text = clean_text.trim();
     if clean_text.is_empty() {
@@ -1099,13 +1101,24 @@ fn speak_inner(
     if is_cancelled(shared) {
         return Ok(());
     }
+    match resolve_voice(voice, paths, language) {
+        ResolvedVoice::Piper(model) => speak_piper(shared, voice, audio, clean_text, &model),
+        ResolvedVoice::Edge(name) => speak_edge(shared, paths, voice, audio, clean_text, &name),
+    }
+}
 
+fn speak_piper(
+    shared: &Shared,
+    voice: &VoiceConfig,
+    audio: &AudioConfig,
+    clean_text: &str,
+    model: &Path,
+) -> Result<(), String> {
     // --- Resolve the pipeline -------------------------------------------------
     let piper =
         find_piper(&voice.tts_binary).ok_or_else(|| piper_missing_message(&voice.tts_binary))?;
-    let model = tts_model_path(paths, voice);
     if !model.is_file() {
-        return Err(tts_model_missing_message(&model));
+        return Err(tts_model_missing_message(model));
     }
 
     // `tts_speed` is a speed multiplier (2.0 = twice as fast). Piper's `--length_scale`
@@ -1124,7 +1137,7 @@ fn speak_inner(
     // --- Synthesise to a temporary WAV ---------------------------------------
     // The guard removes the WAV on every exit path below (including `?` returns).
     let wav = TempPath::new("xyrion-tts", "wav");
-    let attempts = piper_attempt_commands(&model, wav.path(), length_scale);
+    let attempts = piper_attempt_commands(model, wav.path(), length_scale);
     let mut produced = false;
     let mut failure: Option<String> = None;
 
@@ -1166,7 +1179,7 @@ fn speak_inner(
             "TTS synthesis failed: {}.",
             failure.unwrap_or_else(|| "Piper exited without producing audio".to_string())
         );
-        if let Some(hint) = piper_missing_config_hint(&model) {
+        if let Some(hint) = piper_missing_config_hint(model) {
             message.push(' ');
             message.push_str(&hint);
         }
@@ -1190,17 +1203,35 @@ fn speak_inner(
     if is_cancelled(shared) {
         return Ok(());
     }
-    let volume = normalize_volume(voice.volume);
+    play_mono_with_fallback(
+        shared,
+        audio,
+        wav.path(),
+        &mono,
+        wav_rate,
+        normalize_volume(voice.volume),
+    )
+}
 
-    match play_samples_via_cpal(shared, audio, &mono, wav_rate, volume) {
-        Ok(PlaybackOutcome::Completed) | Ok(PlaybackOutcome::Cancelled) => return Ok(()),
+/// Play already-decoded mono audio through cpal, falling back to an external
+/// player (`pw-play`/`paplay`/`aplay`) pointing at `wav_path` when cpal fails.
+fn play_mono_with_fallback(
+    shared: &Shared,
+    audio: &AudioConfig,
+    wav_path: &Path,
+    mono: &[f32],
+    sample_rate: u32,
+    volume: f32,
+) -> Result<(), String> {
+    match play_samples_via_cpal(shared, audio, mono, sample_rate, volume) {
+        Ok(PlaybackOutcome::Completed) | Ok(PlaybackOutcome::Cancelled) => Ok(()),
         Err(error) => {
             if !error.allow_fallback {
                 return Err(format!("TTS audio playback failed: {}", error.message));
             }
             // cpal could not play (no usable ALSA output stream, busy device, stall, ...):
             // try the external players, which route through PipeWire/PulseAudio directly.
-            match play_via_external(shared, wav.path(), &mono, wav_rate, volume) {
+            match play_via_external(shared, wav_path, mono, sample_rate, volume) {
                 Ok(()) => Ok(()),
                 Err(fallback_error) => Err(format!(
                     "TTS audio playback failed: {} External player fallback also failed: {fallback_error}.",
@@ -1209,6 +1240,268 @@ fn speak_inner(
             }
         }
     }
+}
+
+// ===========================================================================
+// Multi-provider voice resolution (Piper local / edge-tts online)
+// ===========================================================================
+
+enum ResolvedVoice {
+    Piper(PathBuf),
+    Edge(String),
+}
+
+fn resolve_voice(voice: &VoiceConfig, paths: &AppPaths, language: &str) -> ResolvedVoice {
+    let lang = language.trim().to_ascii_lowercase();
+    let short = lang.split(['-', '_']).next().unwrap_or("");
+    let mut id = String::new();
+    if !lang.is_empty() {
+        if let Some(v) = voice.language_voices.get(&lang) {
+            id = v.trim().to_string();
+        }
+    }
+    if id.is_empty() && !short.is_empty() {
+        if let Some(v) = voice.language_voices.get(short) {
+            id = v.trim().to_string();
+        }
+    }
+    if id.is_empty() {
+        if let Some(v) = voice.language_voices.get("*") {
+            id = v.trim().to_string();
+        }
+    }
+    if id.is_empty() {
+        id = voice.default_voice.trim().to_string();
+    }
+    if id.is_empty() {
+        return ResolvedVoice::Piper(tts_model_path(paths, voice));
+    }
+    parse_voice_id(&id, paths)
+}
+
+fn parse_voice_id(id: &str, paths: &AppPaths) -> ResolvedVoice {
+    let id = id.trim();
+    if let Some(name) = id.strip_prefix("edge:") {
+        return ResolvedVoice::Edge(name.trim().to_string());
+    }
+    if let Some(name) = id.strip_prefix("piper:") {
+        return ResolvedVoice::Piper(piper_voice_path(paths, name));
+    }
+    // A bare id (absolute/relative path, `~/...`, `*.onnx` or a known voice name)
+    // is treated as a Piper voice.
+    ResolvedVoice::Piper(piper_voice_path(paths, id))
+}
+
+/// True when `name` should be used verbatim as a path instead of being looked up
+/// inside [`AppPaths::piper_voices_dir`].
+fn voice_name_is_path(name: &str) -> bool {
+    name.starts_with('~') || name.contains('/') || Path::new(name).is_absolute()
+}
+
+fn piper_voice_path(paths: &AppPaths, name: &str) -> PathBuf {
+    let name = name.trim();
+    if voice_name_is_path(name) {
+        return crate::config::expand_tilde(name);
+    }
+    if name.to_ascii_lowercase().ends_with(".onnx") {
+        return paths.piper_voices_dir().join(name);
+    }
+    paths.piper_voices_dir().join(format!("{name}.onnx"))
+}
+
+enum PolledCommandError {
+    Cancelled,
+    Failed(String),
+}
+
+/// Run a short-lived helper process (edge-tts / ffmpeg) with timeout and cancel polling.
+fn run_polled_command(
+    shared: &Shared,
+    program: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    label: &str,
+) -> Result<(), PolledCommandError> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| {
+        PolledCommandError::Failed(format!(
+            "could not start {label} ({}): {e}",
+            program.display()
+        ))
+    })?;
+
+    // Drain stderr on a helper thread so a chatty edge-tts/ffmpeg can never block on
+    // a full pipe while the wait loop polls for exit, timeout and cancellation.
+    let stderr_reader = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = stderr.read_to_end(&mut buffer);
+            String::from_utf8_lossy(&buffer).into_owned()
+        })
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PolledCommandError::Failed(format!(
+                    "{label} wait failed: {e}"
+                )));
+            }
+        }
+        if is_cancelled(shared) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(PolledCommandError::Cancelled);
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(PolledCommandError::Failed(format!(
+                "{label} timed out after {}s",
+                timeout.as_secs()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    let stderr = stderr_reader
+        .map(|handle| handle.join().unwrap_or_default())
+        .unwrap_or_default();
+    if !status.success() {
+        let detail: String = stderr
+            .lines()
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        return Err(PolledCommandError::Failed(format!(
+            "{label} exited with {status}{}",
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        )));
+    }
+    Ok(())
+}
+
+fn speak_edge(
+    shared: &Shared,
+    _paths: &AppPaths,
+    voice: &VoiceConfig,
+    audio: &AudioConfig,
+    clean_text: &str,
+    edge_voice: &str,
+) -> Result<(), String> {
+    if edge_voice.is_empty() {
+        return Err("No edge-tts voice name was configured (voice id must look like edge:id-ID-GadisNeural).".into());
+    }
+    let requested = if voice.edge_binary.trim().is_empty() {
+        "edge-tts"
+    } else {
+        voice.edge_binary.trim()
+    };
+    let edge_bin = find_piper(requested).ok_or_else(|| {
+        format!(
+            "edge-tts binary '{requested}' was not found. Run ./install.sh (it installs edge-tts via uv/pip) or set voice.edge_binary in ~/.config/xyrion/config.toml."
+        )
+    })?;
+    let ffmpeg = find_piper("ffmpeg").ok_or_else(|| {
+        "ffmpeg was not found; it is needed to decode edge-tts MP3 audio. Install ffmpeg (./install.sh can do it) and retry.".to_string()
+    })?;
+
+    let txt = TempPath::new("xyrion-edge", "txt");
+    let mp3 = TempPath::new("xyrion-edge", "mp3");
+    let wav = TempPath::new("xyrion-edge", "wav");
+    fs::write(txt.path(), clean_text)
+        .map_err(|e| format!("Could not write edge-tts text file: {e}"))?;
+
+    let edge_args: Vec<OsString> = vec![
+        "-v".into(),
+        edge_voice.into(),
+        "-f".into(),
+        txt.path().as_os_str().to_os_string(),
+        "--write-media".into(),
+        mp3.path().as_os_str().to_os_string(),
+        "--no-progress".into(),
+    ];
+    match run_polled_command(
+        shared,
+        &edge_bin,
+        &edge_args,
+        PIPER_SYNTHESIS_TIMEOUT,
+        "edge-tts",
+    ) {
+        Ok(()) => {}
+        Err(PolledCommandError::Cancelled) => return Ok(()),
+        Err(PolledCommandError::Failed(e)) => {
+            return Err(format!(
+                "edge-tts synthesis failed: {e}. Check the internet connection and the voice name '{edge_voice}'."
+            ));
+        }
+    }
+    if !mp3.path().is_file() {
+        return Err(format!(
+            "edge-tts exited without producing audio for voice '{edge_voice}'."
+        ));
+    }
+    if is_cancelled(shared) {
+        return Ok(());
+    }
+
+    let ff_args: Vec<OsString> = vec![
+        "-v".into(),
+        "error".into(),
+        "-y".into(),
+        "-i".into(),
+        mp3.path().as_os_str().to_os_string(),
+        "-ac".into(),
+        "1".into(),
+        "-ar".into(),
+        "22050".into(),
+        "-f".into(),
+        "wav".into(),
+        wav.path().as_os_str().to_os_string(),
+    ];
+    match run_polled_command(shared, &ffmpeg, &ff_args, PIPER_SYNTHESIS_TIMEOUT, "ffmpeg") {
+        Ok(()) => {}
+        Err(PolledCommandError::Cancelled) => return Ok(()),
+        Err(PolledCommandError::Failed(e)) => {
+            return Err(format!(
+                "Could not decode edge-tts audio with ffmpeg: {e}. Run ./install.sh to install ffmpeg."
+            ));
+        }
+    }
+    if is_cancelled(shared) {
+        return Ok(());
+    }
+    let (mono, rate) = decode_wav_mono(wav.path())
+        .map_err(|e| format!("edge-tts audio could not be decoded after ffmpeg: {e}"))?;
+    if mono.is_empty() || rate == 0 {
+        return Ok(());
+    }
+    play_mono_with_fallback(
+        shared,
+        audio,
+        wav.path(),
+        &mono,
+        rate,
+        normalize_volume(voice.volume),
+    )
 }
 
 /// Build the ordered Piper command lines to try:
@@ -2253,5 +2546,810 @@ mod tests {
         let cfg = Config::default();
         assert!(cfg.voice.enabled);
         assert_eq!(cfg.voice.stt_language, "auto");
+    }
+}
+
+// ===========================================================================
+// Voice catalog, downloads, speech sanitizer and wake-word listener (v0.2)
+// ===========================================================================
+
+struct PiperCatalogEntry {
+    id: &'static str,
+    label: &'static str,
+    language: &'static str,
+    onnx_url: &'static str,
+    json_url: &'static str,
+    onnx_file: &'static str,
+    json_file: &'static str,
+}
+
+const PIPER_CATALOG: &[PiperCatalogEntry] = &[
+    PiperCatalogEntry {
+        id: "piper:id_ID-news_tts-medium",
+        label: "News TTS — Indonesian (female)",
+        language: "id",
+        onnx_url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/id/id_ID/news_tts/medium/id_ID-news_tts-medium.onnx",
+        json_url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/id/id_ID/news_tts/medium/id_ID-news_tts-medium.onnx.json",
+        onnx_file: "id_ID-news_tts-medium.onnx",
+        json_file: "id_ID-news_tts-medium.onnx.json",
+    },
+    PiperCatalogEntry {
+        id: "piper:indo_goreng",
+        label: "Indo Goreng — Indonesian (male)",
+        language: "id",
+        onnx_url: "https://huggingface.co/psilab/piper-tts-finetune/resolve/main/tts-model/id/indo_goreng.onnx",
+        json_url: "https://huggingface.co/psilab/piper-tts-finetune/resolve/main/tts-model/id/indo_goreng.onnx.json",
+        onnx_file: "indo_goreng.onnx",
+        json_file: "indo_goreng.onnx.json",
+    },
+    PiperCatalogEntry {
+        id: "piper:en_US-lessac-medium",
+        label: "Lessac — English (female)",
+        language: "en",
+        onnx_url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx",
+        json_url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json",
+        onnx_file: "en_US-lessac-medium.onnx",
+        json_file: "en_US-lessac-medium.onnx.json",
+    },
+    PiperCatalogEntry {
+        id: "piper:en_US-amy-medium",
+        label: "Amy — English (female)",
+        language: "en",
+        onnx_url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx",
+        json_url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx.json",
+        onnx_file: "en_US-amy-medium.onnx",
+        json_file: "en_US-amy-medium.onnx.json",
+    },
+];
+
+/// (voice name, label, language)
+const EDGE_VOICES: &[(&str, &str, &str)] = &[
+    ("id-ID-GadisNeural", "Gadis — Indonesian (female)", "id"),
+    ("id-ID-ArdiNeural", "Ardi — Indonesian (male)", "id"),
+    ("en-US-AriaNeural", "Aria — English US (female)", "en"),
+    ("en-US-GuyNeural", "Guy — English US (male)", "en"),
+    ("en-GB-SoniaNeural", "Sonia — English UK (female)", "en"),
+    ("ja-JP-NanamiNeural", "Nanami — Japanese (female)", "ja"),
+    ("zh-CN-XiaoxiaoNeural", "Xiaoxiao — Chinese (female)", "zh"),
+    ("ko-KR-SunHiNeural", "SunHi — Korean (female)", "ko"),
+    ("ms-MY-YasminNeural", "Yasmin — Malay (female)", "ms"),
+    ("fr-FR-DeniseNeural", "Denise — French (female)", "fr"),
+    ("de-DE-KatjaNeural", "Katja — German (female)", "de"),
+    ("es-ES-ElviraNeural", "Elvira — Spanish (female)", "es"),
+    ("ru-RU-SvetlanaNeural", "Svetlana — Russian (female)", "ru"),
+    (
+        "pt-BR-FranciscaNeural",
+        "Francisca — Portuguese BR (female)",
+        "pt",
+    ),
+    ("hi-IN-SwaraNeural", "Swara — Hindi (female)", "hi"),
+    ("th-TH-PremwadeeNeural", "Premwadee — Thai (female)", "th"),
+    ("vi-VN-HoaiMyNeural", "HoaiMy — Vietnamese (female)", "vi"),
+    ("ar-SA-ZariyahNeural", "Zariyah — Arabic (female)", "ar"),
+    ("tr-TR-EmelNeural", "Emel — Turkish (female)", "tr"),
+];
+
+fn edge_available(voice: &VoiceConfig) -> bool {
+    let wanted = voice.edge_binary.trim();
+    let wanted = if wanted.is_empty() {
+        "edge-tts"
+    } else {
+        wanted
+    };
+    find_piper(wanted).is_some()
+}
+
+fn guess_language_from_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    for prefix in ["id_id", "ind", "indonesia", "id-", "id_"] {
+        if lower.starts_with(prefix) {
+            return "id".into();
+        }
+    }
+    for prefix in ["en_us", "en_gb", "en-", "en_", "english"] {
+        if lower.starts_with(prefix) {
+            return "en".into();
+        }
+    }
+    for (prefix, lang) in [
+        ("ja", "ja"),
+        ("zh", "zh"),
+        ("ko", "ko"),
+        ("fr", "fr"),
+        ("de", "de"),
+        ("es", "es"),
+        ("ru", "ru"),
+        ("pt", "pt"),
+        ("ar", "ar"),
+        ("hi", "hi"),
+        ("th", "th"),
+        ("vi", "vi"),
+        ("ms", "ms"),
+        ("tr", "tr"),
+    ] {
+        if lower.starts_with(prefix) {
+            return lang.into();
+        }
+    }
+    "und".into()
+}
+
+/// List all selectable voices: curated downloadable Piper voices, any Piper voice
+/// files installed locally, and the curated edge-tts online voices.
+pub fn catalog(paths: &AppPaths, voice: &VoiceConfig) -> Vec<VoiceOption> {
+    let dir = paths.piper_voices_dir();
+    let mut out: Vec<VoiceOption> = Vec::new();
+    let mut known_files: Vec<String> = Vec::new();
+
+    for entry in PIPER_CATALOG {
+        let installed = dir.join(entry.onnx_file).is_file();
+        known_files.push(entry.onnx_file.to_string());
+        out.push(VoiceOption {
+            id: entry.id.to_string(),
+            label: entry.label.to_string(),
+            language: entry.language.to_string(),
+            provider: "piper".into(),
+            installed,
+            downloadable: true,
+        });
+    }
+
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("onnx") {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if known_files.iter().any(|k| k == file_name) {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("voice")
+                .to_string();
+            out.push(VoiceOption {
+                id: format!("piper:{stem}"),
+                label: format!("{stem} — Piper (local)"),
+                language: guess_language_from_name(&stem),
+                provider: "piper".into(),
+                installed: true,
+                downloadable: false,
+            });
+        }
+    }
+
+    let edge_ok = edge_available(voice);
+    for (name, label, lang) in EDGE_VOICES {
+        out.push(VoiceOption {
+            id: format!("edge:{name}"),
+            label: format!("{label} — Edge online"),
+            language: (*lang).to_string(),
+            provider: "edge".into(),
+            installed: edge_ok,
+            downloadable: false,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        let rank = |l: &str| {
+            if l == "id" {
+                0
+            } else if l == "en" {
+                1
+            } else {
+                2
+            }
+        };
+        rank(&a.language)
+            .cmp(&rank(&b.language))
+            .then_with(|| a.language.cmp(&b.language))
+            .then_with(|| a.provider.cmp(&b.provider))
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+    });
+    out
+}
+
+fn voice_download_urls(id: &str) -> Option<&'static PiperCatalogEntry> {
+    PIPER_CATALOG.iter().find(|e| e.id == id)
+}
+
+fn download_file(client: &reqwest::blocking::Client, url: &str, dest: &Path) -> Result<(), String> {
+    if dest.is_file() && dest.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    }
+    let response = client
+        .get(url)
+        .send()
+        .map_err(|e| format!("download {url}: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("download {url}: HTTP {}", response.status()));
+    }
+    let bytes = response
+        .bytes()
+        .map_err(|e| format!("download {url}: {e}"))?;
+    let tmp = dest.with_extension(format!(
+        "{}.download",
+        dest.extension().and_then(|e| e.to_str()).unwrap_or("tmp")
+    ));
+    fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, dest).map_err(|e| format!("rename {}: {e}", dest.display()))?;
+    Ok(())
+}
+
+/// Download a curated Piper voice (`.onnx` + `.onnx.json`) into the local voice
+/// directory. For edge voices this only checks that the `edge-tts` binary exists.
+pub fn download_voice(
+    _shared: &Shared,
+    paths: &AppPaths,
+    voice: &VoiceConfig,
+    voice_id: &str,
+) -> Result<(), String> {
+    let id = voice_id.trim();
+    if let Some(entry) = voice_download_urls(id) {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(180))
+            .user_agent(concat!("xyrion/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("HTTP client: {e}"))?;
+        let dir = paths.piper_voices_dir();
+        download_file(&client, entry.onnx_url, &dir.join(entry.onnx_file))?;
+        download_file(&client, entry.json_url, &dir.join(entry.json_file))?;
+        return Ok(());
+    }
+    if id.starts_with("edge:") {
+        if edge_available(voice) {
+            return Ok(());
+        }
+        return Err("edge-tts belum terpasang. Jalankan ./install.sh atau `uv tool install edge-tts` lalu simpan symlink edge-tts di ~/.local/bin.".into());
+    }
+    Err(format!(
+        "Voice '{id}' tidak dikenal atau tidak punya URL unduhan."
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Speech sanitizer (fallback when the model does not return clean `speech`)
+// ---------------------------------------------------------------------------
+
+fn parse_markdown_link(chars: &[char], open: usize) -> Option<(String, usize)> {
+    let close = chars.get(open)?;
+    if *close != '[' {
+        return None;
+    }
+    let label_end = chars[open + 1..].iter().position(|&c| c == ']')? + open + 1;
+    if chars.get(label_end + 1) != Some(&'(') {
+        return None;
+    }
+    let url_end = chars[label_end + 2..].iter().position(|&c| c == ')')? + label_end + 2;
+    let label: String = chars[open + 1..label_end].iter().collect();
+    Some((label, url_end + 1))
+}
+
+fn strip_inline_markdown(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '!' && chars.get(i + 1) == Some(&'[') {
+            if let Some((label, next)) = parse_markdown_link(&chars, i + 1) {
+                out.push_str(&label);
+                i = next;
+                continue;
+            }
+        }
+        if c == '[' {
+            if let Some((label, next)) = parse_markdown_link(&chars, i) {
+                out.push_str(&label);
+                i = next;
+                continue;
+            }
+        }
+        if c == '<' {
+            if let Some(end) = chars[i..].iter().position(|&x| x == '>') {
+                // HTML tag or autolink: drop it entirely (URLs are not read aloud).
+                i += end + 1;
+                continue;
+            }
+        }
+        if c == '`' || c == '*' || c == '~' || c == '_' {
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            if let Some(next) = chars.get(i + 1) {
+                out.push(*next);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Convert Markdown/rich text into clean, speakable plain text. Used only as a
+/// fallback (the primary speech text comes from the model's structured answer).
+pub fn sanitize_for_tts(text: &str) -> String {
+    let mut pieces: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    let mut in_table = false;
+    let mut code_noted = false;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            if in_fence {
+                in_fence = false;
+                if !code_noted {
+                    pieces.push("Kode sudah ditampilkan di layar.".into());
+                    code_noted = true;
+                }
+            } else {
+                in_fence = true;
+                code_noted = false;
+            }
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let is_separator = trimmed.contains('|')
+            && !trimmed.is_empty()
+            && trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '));
+        let is_table_row = trimmed.matches('|').count() >= 2
+            && (trimmed.starts_with('|') || trimmed.ends_with('|') || trimmed.contains(" | "));
+        if is_separator || is_table_row {
+            in_table = true;
+            continue;
+        }
+        if in_table {
+            in_table = false;
+            pieces.push("Tabel sudah ditampilkan di layar.".into());
+        }
+
+        let mut line = trimmed.to_string();
+        while line.starts_with('#') {
+            line.remove(0);
+        }
+        line = line.trim_start().to_string();
+        loop {
+            let before = line.clone();
+            for prefix in ["> ", "- ", "* ", "+ ", "• "] {
+                if let Some(rest) = line.strip_prefix(prefix) {
+                    line = rest.trim_start().to_string();
+                }
+            }
+            let digits: String = line.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                let rest = &line[digits.len()..];
+                if let Some(r) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+                    line = r.trim_start().to_string();
+                }
+            }
+            for prefix in ["[ ] ", "[x] ", "[X] "] {
+                if let Some(rest) = line.strip_prefix(prefix) {
+                    line = rest.to_string();
+                }
+            }
+            if line == before {
+                break;
+            }
+        }
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        if line.len() >= 3 && line.chars().all(|c| matches!(c, '-' | '*' | '_' | ' ')) {
+            continue;
+        }
+        pieces.push(line);
+    }
+    if in_table {
+        pieces.push("Tabel sudah ditampilkan di layar.".into());
+    }
+
+    let joined = pieces.join(" ");
+    let mut replaced = joined
+        .replace("->", " menjadi ")
+        .replace("=>", " menjadi ")
+        .replace('\u{2014}', ", ")
+        .replace('\u{2013}', ", ");
+    let stripped = strip_inline_markdown(&replaced);
+    replaced.clear();
+
+    let mut spoken = String::with_capacity(stripped.len());
+    for c in stripped.chars() {
+        match c {
+            '&' => spoken.push_str(" dan "),
+            '%' => spoken.push_str(" persen "),
+            '→' => spoken.push_str(" menjadi "),
+            '≈' => spoken.push_str(" sekitar "),
+            '±' => spoken.push_str(" kurang lebih "),
+            '×' => spoken.push_str(" kali "),
+            '°' => spoken.push_str(" derajat "),
+            '#' => spoken.push_str(" nomor "),
+            '+' => spoken.push_str(" plus "),
+            '=' => spoken.push_str(" sama dengan "),
+            '/' | '|' => spoken.push(' '),
+            '\n' | '\t' | '\r' => spoken.push(' '),
+            c if c.is_alphanumeric() || c.is_whitespace() => spoken.push(c),
+            c if ".,!?;:'\"()".contains(c) => spoken.push(c),
+            _ => spoken.push(' '),
+        }
+    }
+    let cleaned = spoken
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(" ,", ",")
+        .replace(" .", ".")
+        .replace(" !", "!")
+        .replace(" ?", "?")
+        .replace(" ;", ";")
+        .replace(" :", ":");
+    cleaned.trim().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Wake-word listener: VAD-gated Whisper tiny + fuzzy phrase match
+// ---------------------------------------------------------------------------
+
+fn wake_words(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_string())
+        .collect()
+}
+
+fn levenshtein_chars(a: &[char], b: &[char]) -> usize {
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+fn word_similarity(a: &str, b: &str) -> f32 {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let max_len = ac.len().max(bc.len());
+    if max_len == 0 {
+        return 1.0;
+    }
+    let dist = levenshtein_chars(&ac, &bc);
+    1.0 - (dist as f32 / max_len as f32)
+}
+
+/// Fuzzy wake-phrase matcher: normalises to lower-case alphanumeric words and
+/// compares candidate word windows against the configured phrase. Every phrase
+/// word must be reasonably similar (so "hey jarvis" does not match "hey xiryuu"
+/// at loose thresholds), and the combined similarity must reach `threshold`.
+pub fn matches_wake_phrase(transcript: &str, phrase: &str, threshold: f32) -> bool {
+    let p = wake_words(phrase);
+    let t = wake_words(transcript);
+    if p.is_empty() || t.is_empty() {
+        return false;
+    }
+    let threshold = if threshold.is_finite() {
+        threshold.clamp(0.05, 1.0)
+    } else {
+        0.5
+    };
+    let p_join = p.join("");
+    let t_join = t.join("");
+    if !p_join.is_empty() && t_join.contains(&p_join) {
+        return true;
+    }
+    let n = p.len();
+    let sizes = [n.saturating_sub(1).max(1), n, n + 1];
+    let mut best = 0.0f32;
+    for size in sizes {
+        if size == 0 || size > t.len() {
+            continue;
+        }
+        for win in t.windows(size) {
+            if size == p.len() {
+                let all_ok = p
+                    .iter()
+                    .zip(win.iter())
+                    .all(|(pw, tw)| word_similarity(tw, pw) >= 0.35);
+                if !all_ok {
+                    continue;
+                }
+            }
+            let candidate = win.join("");
+            let sim = word_similarity(&candidate, &p_join);
+            if sim > best {
+                best = sim;
+            }
+        }
+    }
+    best >= threshold
+}
+
+fn wake_model_for(paths: &AppPaths, audio: &AudioConfig, voice: &VoiceConfig) -> Option<PathBuf> {
+    let configured = audio.wake_model.trim();
+    if !configured.is_empty() {
+        let path = crate::config::expand_tilde(configured);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let default = paths.default_wake_model();
+    if default.is_file() {
+        return Some(default);
+    }
+    let stt = stt_model_path(paths, voice);
+    if stt.is_file() {
+        return Some(stt);
+    }
+    None
+}
+
+fn transcribe_wake_model(model_path: &Path, samples: &[f32]) -> Result<String, String> {
+    if samples.len() < 1_600 {
+        return Ok(String::new());
+    }
+    let audio: Vec<f32> = samples
+        .iter()
+        .map(|&s| {
+            if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let context = whisper_context_for(model_path)?;
+    let mut state = context
+        .create_state()
+        .map_err(|e| format!("wake: create whisper state: {e}"))?;
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    params.set_n_threads(whisper_threads());
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    params.set_no_context(true);
+    params.set_single_segment(true);
+    // Auto language; never call set_detect_language(true) (see transcribe_inner).
+    params.set_language(None);
+    state
+        .full(params, &audio)
+        .map_err(|e| format!("wake: whisper failed: {e}"))?;
+    let mut parts = Vec::new();
+    for i in 0..state.full_n_segments() {
+        if let Some(seg) = state.get_segment(i) {
+            if let Ok(text) = seg.to_str_lossy() {
+                let text = text.trim();
+                if !text.is_empty() {
+                    parts.push(text.to_string());
+                }
+            }
+        }
+    }
+    Ok(parts
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+fn capture_wake_segment(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f32>, String> {
+    let host = cpal::default_host();
+    let device = select_input_device(&host, &audio.input_device)?;
+    let supported = device
+        .default_input_config()
+        .map_err(|e| format!("wake: could not read input config: {e}"))?;
+    let sample_format = supported.sample_format();
+    let channels = supported.channels() as usize;
+    let input_rate = supported.sample_rate();
+    let stream_config = supported.config();
+    if channels == 0 || input_rate == 0 {
+        return Err("wake: input device reported zero channels/sample rate".into());
+    }
+    let interleaved: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    let stream_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let stream = build_input_stream_for_format(
+        &device,
+        &stream_config,
+        sample_format,
+        interleaved.clone(),
+        stream_error.clone(),
+    )?;
+    stream
+        .play()
+        .map_err(|e| format!("wake: could not start capture: {e}"))?;
+
+    let threshold = if audio.vad_threshold.is_finite() {
+        audio.vad_threshold.clamp(0.001, 1.0)
+    } else {
+        0.02
+    };
+    let silence_ms = audio.silence_ms;
+    let started = Instant::now();
+    let mut has_speech = false;
+    let mut last_speech = started;
+    let mut processed = 0usize;
+    let mut stop_reason: Option<bool> = None; // Some(true) = segment captured
+
+    while stop_reason.is_none() {
+        std::thread::sleep(Duration::from_millis(RECORD_POLL_MS));
+        let (idle, enabled) = {
+            let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+            (s.state == AssistantState::Idle, s.config.audio.wake_enabled)
+        };
+        if !idle || !enabled {
+            stop_reason = Some(false);
+            break;
+        }
+        let (rms, total) = {
+            let guard = interleaved.lock().unwrap_or_else(|p| p.into_inner());
+            let total = guard.len();
+            let start = processed.min(total);
+            (rms_interleaved(&guard[start..total], channels), total)
+        };
+        processed = total;
+        let now = Instant::now();
+        if rms > threshold {
+            has_speech = true;
+            last_speech = now;
+        }
+        if stream_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+        {
+            stop_reason = Some(false);
+            break;
+        }
+        let elapsed_ms = now.duration_since(started).as_millis() as u64;
+        if has_speech {
+            if now.duration_since(last_speech).as_millis() as u64 >= silence_ms
+                || elapsed_ms >= 4_000
+            {
+                stop_reason = Some(true);
+            }
+        } else if elapsed_ms >= NO_SPEECH_TIMEOUT_MS {
+            stop_reason = Some(false);
+        }
+    }
+    drop(stream);
+    if stop_reason != Some(true) || !has_speech {
+        return Ok(Vec::new());
+    }
+    let data = {
+        let mut guard = interleaved.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    let mono = downmix_interleaved(&data, channels);
+    if mono.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mono_16k = resample_audio(&mono, input_rate, TARGET_SAMPLE_RATE);
+    let trim_threshold = (threshold * 0.5).max(0.003);
+    let trimmed = trim_near_silence(&mono_16k, TARGET_SAMPLE_RATE, trim_threshold);
+    if trimmed.len() < MIN_UTTERANCE_SAMPLES {
+        return Ok(Vec::new());
+    }
+    Ok(trimmed)
+}
+
+fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
+    let mut warned = false;
+    loop {
+        let (enabled, idle, audio, voice) = {
+            let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                s.config.audio.wake_enabled,
+                s.state == AssistantState::Idle,
+                s.config.audio.clone(),
+                s.config.voice.clone(),
+            )
+        };
+        if !enabled || !idle {
+            std::thread::sleep(Duration::from_millis(120));
+            continue;
+        }
+        let Some(model) = wake_model_for(&paths, &audio, &voice) else {
+            if !warned {
+                eprintln!(
+                    "xyrion wake: model wake tidak ditemukan (unduh ggml-tiny-q5_1.bin via ./install.sh) — wake word nonaktif sampai model tersedia."
+                );
+                warned = true;
+            }
+            std::thread::sleep(Duration::from_secs(3));
+            continue;
+        };
+        warned = false;
+        match capture_wake_segment(&shared, &audio) {
+            Ok(samples) if !samples.is_empty() => {
+                if let Ok(text) = transcribe_wake_model(&model, &samples) {
+                    let phrase = audio.wake_phrase.as_str();
+                    let threshold = audio.wake_threshold;
+                    if matches_wake_phrase(&text, phrase, threshold) {
+                        let _ = tx.send(BackendMsg::WakeDetected);
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                // No device / transient capture error: avoid a busy loop.
+                std::thread::sleep(Duration::from_millis(800));
+            }
+        }
+    }
+}
+
+/// Spawn the background wake-word listener thread. It captures the microphone
+/// only while the app is idle and wake is enabled, uses a light RMS VAD to cut
+/// speech segments, transcribes them with Whisper tiny and fuzzy-matches the
+/// configured wake phrase. On a match it sends `BackendMsg::WakeDetected`.
+pub fn spawn_wake_listener(shared: Shared, paths: AppPaths, tx: BackendTx) {
+    let spawned = std::thread::Builder::new()
+        .name("xyrion-wake".into())
+        .spawn(move || wake_loop(shared, paths, tx));
+    if let Err(e) = spawned {
+        eprintln!("xyrion wake: failed to start listener thread: {e}");
+    }
+}
+
+#[cfg(test)]
+mod v02_tests {
+    use super::*;
+
+    #[test]
+    fn wake_phrase_matching_variants() {
+        assert!(matches_wake_phrase("hey xiryuu", "hey xiryuu", 0.5));
+        assert!(matches_wake_phrase("Hey Xiryuu!", "hey xiryuu", 0.5));
+        assert!(matches_wake_phrase("hei xiryu", "hey xiryuu", 0.5));
+        assert!(!matches_wake_phrase("halo apa kabar", "hey xiryuu", 0.5));
+        assert!(!matches_wake_phrase("hey jarvis", "hey xiryuu", 0.5));
+        assert!(!matches_wake_phrase("", "hey xiryuu", 0.5));
+        assert!(matches_wake_phrase(
+            "please hey xiryuu now",
+            "hey xiryuu",
+            0.5
+        ));
+    }
+
+    #[test]
+    fn sanitizer_strips_markdown_and_symbols() {
+        let input = "# Judul\n\n- **satu** poin\n- dua poin\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n[tautan](https://example.com) dan 50% & 2 -> 3\n\n```rust\nlet x = 1;\n```\n\n> kutipan";
+        let out = sanitize_for_tts(input);
+        assert!(out.contains("Judul"));
+        assert!(out.contains("satu poin"));
+        assert!(out.contains("Tabel sudah ditampilkan di layar."));
+        assert!(out.contains("Kode sudah ditampilkan di layar."));
+        assert!(out.contains("tautan"));
+        assert!(!out.contains("https://"));
+        assert!(out.contains("50 persen"));
+        assert!(out.contains(" dan "));
+        assert!(out.contains("menjadi"));
+        assert!(!out.contains("```"));
+        assert!(!out.contains('|'));
     }
 }

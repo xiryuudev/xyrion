@@ -106,6 +106,7 @@ pub(crate) fn is_builtin_name(name: &str) -> bool {
             | "buat_skill"
             | "update_skill"
             | "test_skill"
+            | "tampilkan"
     )
 }
 
@@ -379,6 +380,20 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
                 "args": { "type": "object", "description": "Argumen JSON untuk skill (default {})." }
             },
             "required": ["name"]
+        }),
+    ));
+
+    v.push(ToolDef::new(
+        "tampilkan",
+        "Tampilkan konten rich di jendela tambahan (panel artefak) di samping chat. Cocok untuk jawaban yang lebih kaya dari chat biasa: laporan Markdown, tabel, blok kode panjang, dokumen, atau diagram mermaid. Boleh dipanggil beberapa kali untuk beberapa jendela terpisah. Mengembalikan \"Ditampilkan di jendela: <title>\".",
+        json!({
+            "type": "object",
+            "properties": {
+                "title": { "type": "string", "description": "Judul jendela (singkat dan jelas)." },
+                "content": { "type": "string", "description": "Isi jendela: Markdown/teks bebas, atau kode diagram mermaid bila format='mermaid'." },
+                "format": { "type": "string", "enum": ["auto", "markdown", "mermaid", "text"], "description": "Format konten: auto/markdown/text (apa adanya), mermaid (dibungkus fence ```mermaid). Default auto." }
+            },
+            "required": ["title", "content"]
         }),
     ));
 
@@ -686,6 +701,7 @@ impl Worker {
             "buat_skill" => self.tool_buat_skill(&cfg, &args),
             "update_skill" => self.tool_update_skill(&cfg, &args),
             "test_skill" => self.tool_test_skill(&cfg, &args),
+            "tampilkan" => self.tool_tampilkan(&cfg, &args),
             _ if name.starts_with("skill_") => self.tool_run_skill(&cfg, name, &args),
             _ => self.tool_mcp(&cfg, name, &args),
         }

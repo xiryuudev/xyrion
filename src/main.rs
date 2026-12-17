@@ -84,6 +84,9 @@ fn run_gui(paths: &AppPaths) -> ExitCode {
     let shared = new_shared(config);
     let tx = xyrion::backend::spawn(shared.clone(), paths.clone());
     xyrion::ipc::spawn_server(shared.clone(), tx.clone(), paths.clone());
+    // Wake-word listener (VAD-gated Whisper tiny). It watches shared.config so
+    // toggling wake_enabled in Settings applies immediately.
+    xyrion::voice::spawn_wake_listener(shared.clone(), paths.clone(), tx.clone());
     match xyrion::ui::run(shared, tx, paths.clone()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

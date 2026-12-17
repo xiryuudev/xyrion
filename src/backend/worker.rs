@@ -5,16 +5,18 @@ use crate::backend::skills::{self, SkillRegistry};
 use crate::backend::tools::{self};
 use crate::backend::{
     diff, llm, mcp, prompt, truncate_chars, truncate_exact, TurnError, TurnMode, TurnOutcome,
-    Worker,
+    UpdateTaskResult, Worker,
 };
 use crate::config::AppPaths;
 use crate::db::Database;
-use crate::state::{ActivityKind, AssistantState, BackendMsg, ChatRole, Shared, SharedState};
+use crate::state::{
+    ActivityKind, AssistantState, BackendMsg, ChatRole, Shared, SharedState, UpdateInfo,
+};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -55,6 +57,7 @@ impl Worker {
             }
         };
         let cancel: Arc<AtomicBool> = crate::state::with_shared(&shared, |s| s.cancel.clone());
+        let (update_tx, update_rx) = mpsc::channel::<UpdateTaskResult>();
         Some(Self {
             shared,
             paths,
@@ -68,6 +71,13 @@ impl Worker {
             shutdown: false,
             background: false,
             last_used: std::collections::HashMap::new(),
+            pending_update: None,
+            update_tx,
+            update_rx,
+            update_checking: false,
+            update_installing: false,
+            last_update_check: None,
+            last_update_channel: String::new(),
         })
     }
 
@@ -123,6 +133,8 @@ impl Worker {
                     self.cancel.store(true, Ordering::SeqCst);
                     self.pending.push_back(msg);
                 }
+                // Wake events are ignored while a turn/operation is already busy.
+                BackendMsg::WakeDetected => {}
                 other => self.pending.push_back(other),
             }
         }
@@ -225,28 +237,37 @@ impl Worker {
         self.startup();
         let mut last_poll = Instant::now();
         loop {
+            self.poll_update_tasks();
             if self.shutdown {
                 break;
             }
             if let Some(msg) = self.pending.pop_front() {
                 self.handle_msg(msg);
                 self.maybe_poll_jobs(&mut last_poll);
+                self.maybe_auto_update_check();
                 continue;
             }
             let interval = self.poll_interval();
             let elapsed = last_poll.elapsed();
-            let wait = if elapsed >= interval {
+            let mut wait = if elapsed >= interval {
                 Duration::from_millis(10)
             } else {
                 (interval - elapsed).max(Duration::from_millis(10))
             };
+            if self.update_checking || self.update_installing {
+                // Poll the update task result channel more often while it runs.
+                wait = wait.min(Duration::from_millis(80));
+            }
             match self.rx.recv_timeout(wait) {
                 Ok(msg) => {
                     self.handle_msg(msg);
                     self.maybe_poll_jobs(&mut last_poll);
+                    self.maybe_auto_update_check();
                 }
                 Err(RecvTimeoutError::Timeout) => {
+                    self.poll_update_tasks();
                     self.maybe_poll_jobs(&mut last_poll);
+                    self.maybe_auto_update_check();
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     // The UI/owner dropped the sender; fire anything due and exit.
@@ -330,6 +351,9 @@ impl Worker {
             );
             s.add_activity(ActivityKind::System, "Xyrion siap", summary, None, true);
         });
+        self.refresh_voice_catalog();
+        // Auto update check on startup (non-blocking; result polled in the run loop).
+        self.maybe_auto_update_check();
     }
 
     /// Restore the most recent session + visible chat history from SQLite.
@@ -480,6 +504,22 @@ impl Worker {
             BackendMsg::RollbackDiff(id) => self.handle_rollback_diff(id),
             BackendMsg::NewSession => self.handle_new_session(),
             BackendMsg::RunJob(id) => self.handle_run_job(id),
+            BackendMsg::FetchModels {
+                profile_name,
+                base_url,
+                api_key,
+            } => {
+                crate::backend::models::spawn_fetch(
+                    self.shared.clone(),
+                    profile_name,
+                    base_url,
+                    api_key,
+                );
+            }
+            BackendMsg::DownloadVoice { voice_id } => self.handle_download_voice(&voice_id),
+            BackendMsg::CheckUpdate => self.start_update_check(true),
+            BackendMsg::InstallUpdate => self.handle_install_update(),
+            BackendMsg::WakeDetected => self.handle_wake_detected(),
             BackendMsg::Shutdown => {
                 self.cancel.store(true, Ordering::SeqCst);
                 self.shutdown = true;
@@ -495,6 +535,13 @@ impl Worker {
         // Drop MCP clients so they reconnect lazily with the new server config.
         self.mcp.reset();
         self.refresh_all();
+
+        self.refresh_voice_catalog();
+        // A changed update channel invalidates the previous auto-check schedule.
+        let channel = cfg.updates.channel.trim().to_ascii_lowercase();
+        if !channel.is_empty() && channel != self.last_update_channel {
+            self.last_update_check = None;
+        }
         let profile = cfg
             .active_profile()
             .map(|p| format!("{} / {}", p.name, p.model))
@@ -515,6 +562,355 @@ impl Worker {
             );
             s.toast("Pengaturan diterapkan", false);
         });
+    }
+
+    // ── voice catalog / download ────────────────────────────────────────────
+
+    pub(crate) fn refresh_voice_catalog(&mut self) {
+        let cfg = self.config();
+        let catalog = crate::voice::catalog(&self.paths, &cfg.voice);
+        crate::state::with_shared(&self.shared, |s| s.voice_catalog = catalog);
+    }
+
+    fn handle_download_voice(&mut self, voice_id: &str) {
+        let id = voice_id.trim().to_string();
+        if id.is_empty() {
+            crate::state::with_shared(&self.shared, |s| {
+                s.toast("ID suara kosong; tidak ada yang diunduh", true)
+            });
+            return;
+        }
+        let cfg = self.config();
+        let voice_cfg = cfg.voice.clone();
+        let shared = self.shared.clone();
+        let paths = self.paths.clone();
+        crate::state::with_shared(&self.shared, |s| {
+            s.add_activity(
+                ActivityKind::System,
+                "Unduh suara",
+                format!("Mengunduh voice {}", id),
+                None,
+                true,
+            );
+            s.toast(
+                format!("Mengunduh suara: {}", truncate_exact(&id, 50)),
+                false,
+            );
+        });
+        let id_for_thread = id.clone();
+        let shared_for_thread = shared.clone();
+        let paths_for_thread = paths.clone();
+        let voice_for_thread = voice_cfg.clone();
+        let spawned = thread::Builder::new()
+            .name("xyrion-voice-dl".into())
+            .spawn(move || {
+                download_voice_task(
+                    shared_for_thread,
+                    paths_for_thread,
+                    voice_for_thread,
+                    id_for_thread,
+                );
+            });
+        if let Err(e) = spawned {
+            eprintln!("xyrion: gagal membuat thread unduh suara: {e}");
+            // Fallback: run inline (rare: thread spawn failure).
+            download_voice_task(shared, paths, voice_cfg, id);
+        }
+    }
+
+    // ── updater ─────────────────────────────────────────────────────────────
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_checking || self.update_installing {
+            if manual {
+                crate::state::with_shared(&self.shared, |s| {
+                    s.toast("Pengecekan/pemasangan update sedang berjalan", false)
+                });
+            }
+            return;
+        }
+        let cfg = self.config();
+        let channel = cfg.updates.channel.clone();
+        let channel = if channel.trim().is_empty() {
+            "stable".to_string()
+        } else {
+            channel.trim().to_ascii_lowercase()
+        };
+        self.update_checking = true;
+        self.last_update_check = Some(Instant::now());
+        self.last_update_channel = channel.clone();
+        crate::state::with_shared(&self.shared, |s| {
+            s.update.checking = true;
+            s.update.error = None;
+            s.update.message = Some(if manual {
+                "Memeriksa update...".into()
+            } else {
+                "Memeriksa update di latar...".into()
+            });
+        });
+        let tx = self.update_tx.clone();
+        let shared = self.shared.clone();
+        let spawned = thread::Builder::new()
+            .name("xyrion-update-check".into())
+            .spawn(move || {
+                let result = crate::backend::update::check(&shared, &channel);
+                let _ = tx.send(UpdateTaskResult::Check { manual, result });
+            });
+        if let Err(e) = spawned {
+            self.update_checking = false;
+            let msg = format!("Gagal membuat thread cek update: {e}");
+            crate::state::with_shared(&self.shared, |s| {
+                s.update.checking = false;
+                s.update.error = Some(msg.clone());
+                s.update.message = None;
+                s.toast(
+                    format!("Cek update gagal: {}", truncate_exact(&msg, 100)),
+                    true,
+                );
+            });
+        }
+    }
+
+    fn maybe_auto_update_check(&mut self) {
+        if self.shutdown || self.update_checking || self.update_installing {
+            return;
+        }
+        let cfg = self.config();
+        if !cfg.updates.auto_check {
+            return;
+        }
+        let idle = crate::state::with_shared(&self.shared, |s| {
+            s.state == AssistantState::Idle && !s.update.installing
+        });
+        if !idle {
+            return;
+        }
+        let hours = cfg.updates.check_interval_hours.clamp(1, 24 * 30);
+        let interval = Duration::from_secs(hours * 3600);
+        let due = match self.last_update_check {
+            None => true,
+            Some(t) => t.elapsed() >= interval,
+        };
+        if due {
+            self.start_update_check(false);
+        }
+    }
+
+    fn poll_update_tasks(&mut self) {
+        loop {
+            match self.update_rx.try_recv() {
+                Ok(UpdateTaskResult::Check { manual, result }) => {
+                    self.finish_update_check(manual, result)
+                }
+                Ok(UpdateTaskResult::Install { plan, result }) => {
+                    self.finish_update_install(plan, result)
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn finish_update_check(
+        &mut self,
+        manual: bool,
+        result: Result<Option<crate::backend::update::UpdatePlan>, String>,
+    ) {
+        self.update_checking = false;
+        match result {
+            Ok(Some(plan)) => {
+                let version = plan.version.clone();
+                let tag = plan.tag.clone();
+                let notes = plan.notes.clone();
+                let prerelease = plan.prerelease;
+                self.pending_update = Some(plan);
+                let info = UpdateInfo {
+                    version: version.clone(),
+                    tag: tag.clone(),
+                    notes: notes.clone(),
+                    html_url: String::new(),
+                    published_at: String::new(),
+                    prerelease,
+                };
+                let detail = if notes.trim().is_empty() {
+                    format!(
+                        "Versi: {}\nTag: {}\nPrerelease: {}",
+                        version, tag, prerelease
+                    )
+                } else {
+                    format!(
+                        "Versi: {}\nTag: {}\nPrerelease: {}\n\n{}",
+                        version,
+                        tag,
+                        prerelease,
+                        truncate_chars(&notes, 3000)
+                    )
+                };
+                crate::state::with_shared(&self.shared, |s| {
+                    s.update.checking = false;
+                    s.update.error = None;
+                    s.update.available = Some(info);
+                    s.update.message = Some(format!("Update tersedia: {} ({})", version, tag));
+                    s.add_activity(
+                        ActivityKind::System,
+                        "Update tersedia",
+                        format!("{} ({})", version, tag),
+                        Some(detail),
+                        true,
+                    );
+                    s.toast(format!("Update tersedia: {}", version), false);
+                });
+            }
+            Ok(None) => {
+                self.pending_update = None;
+                let current = crate::version().to_string();
+                crate::state::with_shared(&self.shared, |s| {
+                    s.update.checking = false;
+                    s.update.error = None;
+                    s.update.available = None;
+                    s.update.message = Some(format!("Sudah memakai versi terbaru (v{})", current));
+                    if manual {
+                        s.add_activity(
+                            ActivityKind::System,
+                            "Cek update",
+                            format!("Sudah versi terbaru (v{})", current),
+                            None,
+                            true,
+                        );
+                        s.toast("Sudah memakai versi terbaru", false);
+                    }
+                });
+            }
+            Err(e) => {
+                let short = truncate_exact(&e, 160).to_string();
+                crate::state::with_shared(&self.shared, |s| {
+                    s.update.checking = false;
+                    s.update.error = Some(e.clone());
+                    s.update.message = None;
+                    if manual {
+                        s.add_activity(
+                            ActivityKind::Error,
+                            "Cek update gagal",
+                            short.clone(),
+                            Some(e.clone()),
+                            false,
+                        );
+                        s.toast(
+                            format!("Cek update gagal: {}", truncate_exact(&e, 100)),
+                            true,
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    fn handle_install_update(&mut self) {
+        if self.update_installing {
+            crate::state::with_shared(&self.shared, |s| {
+                s.toast("Pemasangan update sedang berjalan", false)
+            });
+            return;
+        }
+        let Some(plan) = self.pending_update.take() else {
+            let msg = "Belum ada update yang siap dipasang. Cek update dulu.".to_string();
+            crate::state::with_shared(&self.shared, |s| {
+                s.update.error = Some(msg.clone());
+                s.toast(msg, true);
+            });
+            return;
+        };
+        self.update_installing = true;
+        let version = plan.version.clone();
+        let tag = plan.tag.clone();
+        crate::state::with_shared(&self.shared, |s| {
+            s.update.installing = true;
+            s.update.error = None;
+            s.update.message = Some(format!("Memasang update {}...", version));
+            s.add_activity(
+                ActivityKind::System,
+                "Memasang update",
+                format!("{} ({})", version, tag),
+                Some(format!(
+                    "Versi: {}\nTag: {}\nMengunduh, memverifikasi SHA256, lalu memasang...",
+                    version, tag
+                )),
+                true,
+            );
+            s.toast(format!("Memasang update: {}", version), false);
+        });
+        let tx = self.update_tx.clone();
+        let shared = self.shared.clone();
+        let paths = self.paths.clone();
+        let spawned = thread::Builder::new()
+            .name("xyrion-update-install".into())
+            .spawn(move || {
+                let result = crate::backend::update::install(&shared, &paths, &plan);
+                let _ = tx.send(UpdateTaskResult::Install { plan, result });
+            });
+        if let Err(e) = spawned {
+            self.update_installing = false;
+            let msg = format!("Gagal membuat thread pemasangan update: {e}");
+            crate::state::with_shared(&self.shared, |s| {
+                s.update.installing = false;
+                s.update.error = Some(msg.clone());
+                s.update.message = None;
+                s.toast(format!("Update gagal: {}", truncate_exact(&msg, 100)), true);
+            });
+        }
+    }
+
+    fn finish_update_install(
+        &mut self,
+        plan: crate::backend::update::UpdatePlan,
+        result: Result<(), String>,
+    ) {
+        self.update_installing = false;
+        match result {
+            Ok(()) => {
+                let msg =
+                    "Update terpasang. Mulai ulang aplikasi untuk memakai versi baru.".to_string();
+                crate::state::with_shared(&self.shared, |s| {
+                    s.update.installing = false;
+                    s.update.error = None;
+                    s.update.message = Some(msg.clone());
+                    s.toast(msg, false);
+                });
+            }
+            Err(e) => {
+                // Keep the plan so the user can retry InstallUpdate without re-checking.
+                self.pending_update = Some(plan);
+                let short = truncate_exact(&e, 180).to_string();
+                crate::state::with_shared(&self.shared, |s| {
+                    s.update.installing = false;
+                    s.update.error = Some(e.clone());
+                    s.update.message = None;
+                    s.toast(format!("Update gagal: {}", truncate_exact(&e, 100)), true);
+                    s.add_activity(
+                        ActivityKind::Error,
+                        "Update gagal",
+                        short.clone(),
+                        Some(e.clone()),
+                        false,
+                    );
+                });
+            }
+        }
+    }
+
+    // ── wake ────────────────────────────────────────────────────────────────
+
+    fn bump_window_show_request(&mut self) {
+        crate::state::with_shared(&self.shared, |s| s.window_show_request += 1);
+    }
+
+    fn handle_wake_detected(&mut self) {
+        let idle = crate::state::with_shared(&self.shared, |s| s.state == AssistantState::Idle);
+        if !idle {
+            // Busy (thinking/executing/speaking/listening): ignore the wake event.
+            return;
+        }
+        self.handle_start_listening();
     }
 
     fn handle_reload_skills(&mut self) {
@@ -635,6 +1031,8 @@ impl Worker {
     fn handle_start_listening(&mut self) {
         self.background = false;
         self.cancel.store(false, Ordering::SeqCst);
+        // Surface/focus the main window when a listening turn starts (wake/hotkey/PTT).
+        self.bump_window_show_request();
         let cfg = self.config();
         crate::state::with_shared(&self.shared, |s| {
             s.set_state(AssistantState::Listening, "Mendengarkan...");
@@ -778,9 +1176,10 @@ impl Worker {
         self.handle_user_text(&text, true);
     }
 
-    fn speak_reply(&mut self, text: &str) {
+    fn speak_reply(&mut self, speech: &str, lang: &str) {
         let cfg = self.config();
-        if !cfg.voice.enabled {
+        let text = speech.trim();
+        if !cfg.voice.enabled || text.is_empty() {
             return;
         }
         let preview = truncate_exact(text, 100);
@@ -800,10 +1199,11 @@ impl Worker {
         let voice = cfg.voice.clone();
         let audio = cfg.audio.clone();
         let tts_text = text.to_string();
+        let tts_lang = lang.trim().to_string();
         let spawned = thread::Builder::new()
             .name("xyrion-tts".into())
             .spawn(move || {
-                let r = crate::voice::speak(&shared, &paths, &voice, &audio, &tts_text);
+                let r = crate::voice::speak(&shared, &paths, &voice, &audio, &tts_text, &tts_lang);
                 let _ = tx.send(r);
             });
         // Barge-in is configurable: when `audio.barge_in` is false, trigger/ask
@@ -865,8 +1265,23 @@ impl Worker {
             Ok(outcome) => {
                 let reply = outcome.text;
                 let steps = outcome.steps;
+                let speech = outcome.speech;
+                let lang = outcome.lang;
+                if outcome.show {
+                    let title = artifact_title(&reply);
+                    let body = reply.clone();
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.add_artifact(title, body);
+                    });
+                }
+                let thinking = outcome.thinking;
                 crate::state::with_shared(&self.shared, |s| {
-                    s.add_chat(ChatRole::Assistant, reply.clone(), steps);
+                    let id = s.add_chat(ChatRole::Assistant, reply.clone(), steps);
+                    if let Some(th) = thinking {
+                        if let Some(m) = s.conversation.iter_mut().find(|m| m.id == id) {
+                            m.thinking = Some(th);
+                        }
+                    }
                 });
                 if let Err(e) = self
                     .db
@@ -875,7 +1290,7 @@ impl Worker {
                     eprintln!("xyrion: gagal menyimpan balasan ke DB: {e}");
                 }
                 if speak && !self.shutdown {
-                    self.speak_reply(&reply);
+                    self.speak_reply(&speech, &lang);
                 }
                 if !self.shutdown {
                     self.maybe_extract_memory(&text, &reply);
@@ -943,9 +1358,29 @@ impl Worker {
         });
     }
 
-    /// The LLM + tools loop for one turn. Does not touch chat/DB messages; the
-    /// caller (or job runner) records the user/assistant exchange.
+    /// Run one turn while managing the live thinking state (cleared at turn
+    /// start, `active=true` during the turn, `active=false` on every exit).
     pub(crate) fn run_turn(
+        &mut self,
+        user_text: &str,
+        mode: TurnMode,
+    ) -> Result<TurnOutcome, TurnError> {
+        let background = mode == TurnMode::Background;
+        if !background {
+            crate::state::with_shared(&self.shared, |s| {
+                s.thinking.text.clear();
+                s.thinking.started = None;
+                s.thinking.active = true;
+            });
+        }
+        let result = self.run_turn_inner(user_text, mode);
+        if !background {
+            crate::state::with_shared(&self.shared, |s| s.thinking.active = false);
+        }
+        result
+    }
+
+    fn run_turn_inner(
         &mut self,
         user_text: &str,
         mode: TurnMode,
@@ -954,6 +1389,7 @@ impl Worker {
         self.background = background;
         self.cancel.store(false, Ordering::SeqCst);
         let mut steps: Vec<String> = Vec::new();
+        let mut turn_thinking = String::new();
         let cfg = self.config();
         let profile = match cfg.active_profile().cloned() {
             Ok(p) => p,
@@ -1020,10 +1456,20 @@ impl Worker {
                 &inbox_snapshot,
                 background,
             );
+            let context_window = profile.context_window as usize;
+            let output_tokens = profile.max_tokens as usize;
+            let history_for_call = trim_history_msgs(
+                &history_msgs,
+                &system,
+                user_text,
+                &turn_msgs,
+                output_tokens,
+                context_window,
+            );
             let mut messages: Vec<llm::OutgoingMessage> =
-                Vec::with_capacity(2 + history_msgs.len() + turn_msgs.len());
+                Vec::with_capacity(2 + history_for_call.len() + turn_msgs.len());
             messages.push(llm::OutgoingMessage::system(system));
-            messages.extend(history_msgs.iter().cloned());
+            messages.extend(history_for_call);
             messages.push(llm::OutgoingMessage::user(user_text.to_string()));
             messages.extend(turn_msgs.iter().cloned());
 
@@ -1039,11 +1485,41 @@ impl Worker {
             let profile2 = profile.clone();
             let msgs2 = messages.clone();
             let tools2 = openai_tools.clone();
+            let cancel2 = self.cancel.clone();
+            let background2 = background;
+            // Per-call gate so a cancelled/orphaned thread can never append stale
+            // reasoning into the shared thinking state of a later turn.
+            let accept_reasoning = Arc::new(AtomicBool::new(!background));
+            let accept2 = accept_reasoning.clone();
+            let acc: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+            let acc2 = acc.clone();
+            let shared2 = self.shared.clone();
             let (tx, rx) = mpsc::channel();
             let spawned = thread::Builder::new()
                 .name("xyrion-llm".into())
                 .spawn(move || {
-                    let r = llm::chat_completion(&profile2, request_timeout_s, &msgs2, &tools2);
+                    let mut on_reasoning = move |delta: &str| {
+                        if delta.is_empty() || background2 || !accept2.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if let Ok(mut guard) = acc2.lock() {
+                            guard.push_str(delta);
+                        }
+                        crate::state::with_shared(&shared2, |s| {
+                            if s.thinking.started.is_none() {
+                                s.thinking.started = Some(Instant::now());
+                            }
+                            s.thinking.text.push_str(delta);
+                        });
+                    };
+                    let r = llm::chat_stream(
+                        &profile2,
+                        &msgs2,
+                        &tools2,
+                        request_timeout_s,
+                        &cancel2,
+                        &mut on_reasoning,
+                    );
                     let _ = tx.send(r);
                 });
             if spawned.is_err() {
@@ -1052,7 +1528,10 @@ impl Worker {
                     steps,
                 });
             }
-            let resp = match self.wait_result(&rx, false) {
+            let wait_outcome = self.wait_result(&rx, false);
+            // The call is over (finished or cancelled): stop accepting live deltas.
+            accept_reasoning.store(false, Ordering::SeqCst);
+            let resp = match wait_outcome {
                 None => {
                     if self.cancelled() || self.shutdown {
                         return Err(TurnError::Cancelled { steps });
@@ -1064,7 +1543,7 @@ impl Worker {
                 }
                 Some(Ok(r)) => r,
                 Some(Err(e)) => {
-                    if self.cancelled() || self.shutdown {
+                    if e == llm::CANCEL_MARKER || self.cancelled() || self.shutdown {
                         return Err(TurnError::Cancelled { steps });
                     }
                     return Err(TurnError::Failed { message: e, steps });
@@ -1073,6 +1552,41 @@ impl Worker {
             if self.cancelled() || self.shutdown {
                 return Err(TurnError::Cancelled { steps });
             }
+            // Live reasoning: the callback already appended deltas to shared state;
+            // fall back to the response's reasoning when the callback never fired.
+            let acc_text = acc.lock().map(|g| g.clone()).unwrap_or_default();
+            let callback_fired = !acc_text.trim().is_empty();
+            let call_reasoning = if callback_fired {
+                acc_text
+            } else {
+                resp.reasoning.clone()
+            };
+            if !call_reasoning.trim().is_empty() {
+                let trimmed = call_reasoning.trim();
+                if !turn_thinking.is_empty() {
+                    turn_thinking.push_str("\n\n");
+                }
+                turn_thinking.push_str(trimmed);
+                if !background && !callback_fired {
+                    let text = trimmed.to_string();
+                    crate::state::with_shared(&self.shared, |s| {
+                        if s.thinking.started.is_none() {
+                            s.thinking.started = Some(Instant::now());
+                        }
+                        s.thinking.text.push_str(&text);
+                    });
+                }
+            }
+            // Track prompt-token load for the context meter (usage or estimate).
+            let prompt_estimate: u64 = messages.iter().map(message_tokens).sum::<usize>() as u64;
+            let prompt_tokens_now = if resp.prompt_tokens > 0 {
+                resp.prompt_tokens
+            } else {
+                prompt_estimate
+            };
+            crate::state::with_shared(&self.shared, |s| {
+                s.last_prompt_tokens = Some(prompt_tokens_now)
+            });
             // Activity log + usage accounting for every LLM call.
             let model = if resp.model.trim().is_empty() {
                 profile.model.clone()
@@ -1134,16 +1648,29 @@ impl Worker {
                 self.refresh_usage();
             }
             if resp.tool_calls.is_empty() {
-                let text = resp.content.trim().to_string();
-                let text = if text.is_empty() {
+                let raw = resp.content.trim().to_string();
+                let raw = if raw.is_empty() {
                     "(no reply)".to_string()
                 } else {
-                    text
+                    raw
                 };
+                let answer = parse_final_answer(&raw);
                 if steps.len() > 24 {
                     steps.truncate(24);
                 }
-                return Ok(TurnOutcome { text, steps });
+                let thinking = if turn_thinking.trim().is_empty() {
+                    None
+                } else {
+                    Some(turn_thinking.trim().to_string())
+                };
+                return Ok(TurnOutcome {
+                    text: answer.display,
+                    steps,
+                    speech: answer.speech,
+                    lang: answer.lang,
+                    show: answer.show,
+                    thinking,
+                });
             }
             // assistant tool-calls message (OpenAI format: content null/"" +
             // tool_calls array; arguments must be a JSON string).
@@ -1371,4 +1898,348 @@ impl Worker {
             eprintln!("xyrion memory: gagal membuat thread ekstraksi: {e}");
         }
     }
+}
+
+// ── helpers (final answer parsing, context budget, voice download) ──────────
+
+/// Parsed structured final answer (`{"speech","display","lang","show"}`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FinalAnswer {
+    pub speech: String,
+    pub display: String,
+    pub lang: String,
+    pub show: bool,
+}
+
+fn json_string_field(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(v) = obj.get(*key) {
+            match v {
+                Value::String(s) => return Some(s.clone()),
+                Value::Bool(b) => return Some(b.to_string()),
+                Value::Number(n) => return Some(n.to_string()),
+                Value::Null => {}
+                other => return Some(other.to_string()),
+            }
+        }
+    }
+    None
+}
+
+fn json_bool_field(obj: &serde_json::Map<String, Value>, key: &str) -> Option<bool> {
+    obj.get(key).map(|v| match v {
+        Value::Bool(b) => *b,
+        Value::String(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "ya" | "y"
+        ),
+        Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+        _ => false,
+    })
+}
+
+/// Extract top-level balanced `{...}` slices, respecting JSON strings/escapes.
+fn balanced_json_objects(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut j = i;
+        while j < bytes.len() {
+            let c = bytes[j];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if c == b'\\' {
+                    escaped = true;
+                } else if c == b'"' {
+                    in_string = false;
+                }
+            } else {
+                match c {
+                    b'"' => in_string = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            let end = j + 1;
+                            if let Some(s) = text.get(start..end) {
+                                out.push(s);
+                            }
+                            i = end;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            j += 1;
+        }
+        if j >= bytes.len() {
+            // Unbalanced: try the remainder once (handles truncated/odd prose).
+            if let Some(s) = text.get(start..) {
+                if !s.is_empty() {
+                    out.push(s);
+                }
+            }
+            break;
+        }
+    }
+    out
+}
+
+/// Parse the assistant's final message into `{speech, display, lang, show}`.
+///
+/// Tolerates code fences and surrounding prose: it tries fenced blocks, the
+/// first `{`..last `}` slice and balanced JSON objects. When nothing parses as
+/// a final-answer object, falls back to `display = raw`,
+/// `speech = voice::sanitize_for_tts(raw)`, `lang = ""`, `show = false`.
+/// Empty fields are filled (display ← speech, speech ← sanitized display).
+pub(crate) fn parse_final_answer(raw: &str) -> FinalAnswer {
+    let trimmed = raw.trim();
+    let fallback = || FinalAnswer {
+        display: trimmed.to_string(),
+        speech: crate::voice::sanitize_for_tts(trimmed),
+        lang: String::new(),
+        show: false,
+    };
+    let mut candidates: Vec<&str> = Vec::new();
+    // Fenced blocks.
+    let mut rest = trimmed;
+    while let Some(start) = rest.find("```") {
+        let after = &rest[start + 3..];
+        let after =
+            after.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        let after = after.trim_start_matches('\n');
+        if let Some(end) = after.find("```") {
+            let block = after[..end].trim();
+            if !block.is_empty() {
+                candidates.push(block);
+            }
+            rest = &after[end + 3..];
+        } else {
+            break;
+        }
+    }
+    // Whole string if it is a JSON object.
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        candidates.push(trimmed);
+    }
+    // First `{` .. last `}` slice.
+    if let (Some(a), Some(b)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if b > a {
+            candidates.push(&trimmed[a..=b]);
+        }
+    }
+    // Balanced objects anywhere in the text (handles prose before/after).
+    for obj in balanced_json_objects(trimmed) {
+        candidates.push(obj);
+    }
+
+    let mut parsed: Option<FinalAnswer> = None;
+    for cand in candidates {
+        let Ok(v) = serde_json::from_str::<Value>(cand) else {
+            continue;
+        };
+        let Some(obj) = v.as_object() else {
+            continue;
+        };
+        // Only treat objects shaped like our final answer as the answer; other
+        // JSON (e.g. a literal JSON reply the user asked for) must not be
+        // mistaken for one.
+        let has_answer_shape = obj.contains_key("speech")
+            || obj.contains_key("display")
+            || obj.contains_key("speech_text");
+        if !has_answer_shape {
+            continue;
+        }
+        let speech = json_string_field(obj, &["speech", "speech_text"])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let display = json_string_field(obj, &["display", "display_text", "markdown", "text"])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if speech.is_empty() && display.is_empty() {
+            continue;
+        }
+        let lang = json_string_field(obj, &["lang", "language"])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let show = json_bool_field(obj, "show").unwrap_or(false);
+        parsed = Some(FinalAnswer {
+            speech,
+            display,
+            lang,
+            show,
+        });
+        break;
+    }
+
+    let mut answer = parsed.unwrap_or_else(fallback);
+    // Fill empty fields.
+    if answer.display.trim().is_empty() {
+        answer.display = answer.speech.trim().to_string();
+    }
+    if answer.speech.trim().is_empty() {
+        answer.speech = crate::voice::sanitize_for_tts(&answer.display);
+        if answer.speech.trim().is_empty() {
+            answer.speech = truncate_exact(&answer.display, 300);
+        }
+    }
+    if answer.display.trim().is_empty() {
+        answer.display = truncate_exact(&answer.speech, 300);
+    }
+    answer.speech = answer.speech.trim().to_string();
+    answer.display = answer.display.trim().to_string();
+    answer
+}
+
+/// Default artifact window title for `show=true`: first Markdown heading, else
+/// first non-empty line, truncated to 40 characters.
+pub(crate) fn artifact_title(display: &str) -> String {
+    let mut first_line: Option<&str> = None;
+    let mut in_fence = false;
+    for line in display.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if t.starts_with('#') {
+            let heading = t.trim_start_matches('#').trim();
+            if !heading.is_empty() {
+                return truncate_exact(heading, 40);
+            }
+        }
+        if first_line.is_none() {
+            first_line = Some(t);
+        }
+    }
+    if let Some(line) = first_line {
+        return truncate_exact(line, 40);
+    }
+    "Jawaban".to_string()
+}
+
+/// Rough token estimate: chars/4 + per-message overhead.
+pub(crate) fn estimate_tokens(text: &str) -> usize {
+    text.chars().count() / 4 + 4
+}
+
+/// Rough token count for one outgoing message (content + tool-call payloads).
+pub(crate) fn message_tokens(msg: &llm::OutgoingMessage) -> usize {
+    let content = match &msg.content {
+        Value::String(s) => estimate_tokens(s),
+        Value::Null => 4,
+        other => estimate_tokens(&other.to_string()),
+    };
+    let tools = msg
+        .tool_calls
+        .as_ref()
+        .map(|calls| {
+            calls
+                .iter()
+                .map(|tc| {
+                    estimate_tokens(&tc.function.name) + estimate_tokens(&tc.function.arguments)
+                })
+                .sum::<usize>()
+        })
+        .unwrap_or(0);
+    content + tools
+}
+
+/// Token-aware history trim: when `context_window > 0`, keep the newest history
+/// messages that fit into `context_window - output_tokens - system - current
+/// user - tool/turn messages`. The current user message, system prompt and
+/// output budget are never trimmed. `context_window == 0` disables trimming.
+pub(crate) fn trim_history_msgs(
+    history: &[llm::OutgoingMessage],
+    system: &str,
+    current_user: &str,
+    turn_msgs: &[llm::OutgoingMessage],
+    output_tokens: usize,
+    context_window: usize,
+) -> Vec<llm::OutgoingMessage> {
+    if context_window == 0 {
+        return history.to_vec();
+    }
+    let system_tokens = estimate_tokens(system);
+    let user_tokens = estimate_tokens(current_user);
+    let turn_tokens: usize = turn_msgs.iter().map(message_tokens).sum();
+    let fixed = system_tokens + user_tokens + turn_tokens + output_tokens;
+    if fixed >= context_window {
+        return Vec::new();
+    }
+    let mut budget = context_window - fixed;
+    let mut kept_rev: Vec<llm::OutgoingMessage> = Vec::new();
+    for msg in history.iter().rev() {
+        let tokens = message_tokens(msg);
+        if tokens > budget {
+            break;
+        }
+        budget -= tokens;
+        kept_rev.push(msg.clone());
+    }
+    kept_rev.reverse();
+    kept_rev
+}
+
+/// Download a voice on a helper thread, refresh the catalog, and report via
+/// activity + toast. (`DownloadVoice` handler.)
+fn download_voice_task(
+    shared: Shared,
+    paths: AppPaths,
+    voice: crate::config::VoiceConfig,
+    voice_id: String,
+) {
+    let result = crate::voice::download_voice(&shared, &paths, &voice, &voice_id);
+    let catalog = crate::voice::catalog(&paths, &voice);
+    crate::state::with_shared(&shared, |s| {
+        s.voice_catalog = catalog;
+        match result {
+            Ok(()) => {
+                s.add_activity(
+                    ActivityKind::System,
+                    "Suara diunduh",
+                    format!("Voice {} siap dipakai", truncate_exact(&voice_id, 60)),
+                    None,
+                    true,
+                );
+                s.toast(
+                    format!("Voice diunduh: {}", truncate_exact(&voice_id, 50)),
+                    false,
+                );
+            }
+            Err(e) => {
+                s.add_activity(
+                    ActivityKind::Error,
+                    "Unduh suara gagal",
+                    truncate_exact(&e, 160),
+                    Some(e.clone()),
+                    false,
+                );
+                s.toast(
+                    format!("Gagal mengunduh suara: {}", truncate_exact(&e, 100)),
+                    true,
+                );
+            }
+        }
+    });
 }

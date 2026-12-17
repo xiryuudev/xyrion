@@ -1,0 +1,140 @@
+name: Release and Nightly
+
+on:
+  push:
+    branches: [main, "dev/*"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Test, build and publish Linux packages
+    runs-on: ubuntu-22.04
+    env:
+      XYRION_GIT_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libclang-dev cmake pkg-config \
+            libasound2-dev libwayland-dev libxkbcommon-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxext-dev libxfixes-dev libfontconfig1-dev libfreetype6-dev \
+            file
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+
+      - name: Compute release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          PUBLISH="true"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            BUILD_VERSION="${TAG#v}"
+            if [[ "$TAG" == *"-alpha."* || "$TAG" == *"-beta."* || "$TAG" == *"-rc."* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+            RELEASE_TAG="$TAG"
+            TITLE="Xyrion ${BUILD_VERSION}"
+            NOTES="Release ${TAG} (version ${BUILD_VERSION}, commit ${GITHUB_SHA:0:7}).
+
+          Linux packages attached: \`xyrion-linux-x86_64.tar.gz\` (portable binary, used by the in-app updater), \`Xyrion-x86_64.AppImage\`, \`xyrion-linux-amd64.deb\`, and \`SHA256SUMS\`."
+          elif [[ "${GITHUB_REF_NAME:-}" == "main" ]]; then
+            BUILD_VERSION="${VERSION}-nightly.${GITHUB_RUN_NUMBER}"
+            PRERELEASE="true"
+            RELEASE_TAG="nightly"
+            TITLE="Xyrion Nightly"
+            NOTES="Automated nightly build from \`main\` at commit ${GITHUB_SHA:0:7} (version ${BUILD_VERSION}).
+
+          Linux packages attached: \`xyrion-linux-x86_64.tar.gz\` (portable binary, used by the in-app updater), \`Xyrion-x86_64.AppImage\`, \`xyrion-linux-amd64.deb\`, and \`SHA256SUMS\`."
+          else
+            # Development branch (dev/*): build artifacts only, never publish a release.
+            BUILD_VERSION="${VERSION}-dev.${GITHUB_RUN_NUMBER}"
+            PRERELEASE="true"
+            RELEASE_TAG=""
+            PUBLISH="false"
+            TITLE="Xyrion dev"
+            NOTES="Development build from ${GITHUB_REF_NAME:-unknown} at commit ${GITHUB_SHA:0:7} (version ${BUILD_VERSION})."
+          fi
+          echo "build_version=${BUILD_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "title=${TITLE}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          {
+            echo "notes<<NOTES_EOF"
+            echo "$NOTES"
+            echo "NOTES_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run tests
+        env:
+          XYRION_BUILD_VERSION: ${{ steps.meta.outputs.build_version }}
+        run: cargo test --all-targets
+
+      - name: Build release binary
+        env:
+          XYRION_BUILD_VERSION: ${{ steps.meta.outputs.build_version }}
+        run: cargo build --release
+
+      - name: Package Linux artifacts
+        env:
+          XYRION_BUILD_VERSION: ${{ steps.meta.outputs.build_version }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: bash scripts/package-release.sh
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xyrion-linux-${{ steps.meta.outputs.build_version }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          TITLE: ${{ steps.meta.outputs.title }}
+          NOTES: ${{ steps.meta.outputs.notes }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ "$RELEASE_TAG" == "nightly" ]]; then
+            if gh release view nightly >/dev/null 2>&1; then
+              gh release delete nightly --yes --cleanup-tag
+            fi
+          fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+            gh release edit "$RELEASE_TAG" --title "$TITLE" --notes "$NOTES" --prerelease="$PRERELEASE"
+          else
+            gh release create "$RELEASE_TAG" dist/* --title "$TITLE" --notes "$NOTES" --prerelease="$PRERELEASE" --target "$GITHUB_SHA"
+          fi
