@@ -1,0 +1,24 @@
+{
+  "name": "cuaca",
+  "description": "Cuaca terkini dan suhu maksimum/minimum hari ini untuk sebuah kota, memakai Open-Meteo (gratis, tanpa API key). Panggil ini bila user menanyakan cuaca, suhu, hujan, angin, atau kelembapan di suatu kota; sebutkan nama kotanya (mis. Jakarta, Bandung, Tokyo).",
+  "lang": "python",
+  "entry": "run.py",
+  "params": {
+    "type": "object",
+    "properties": {
+      "kota": {
+        "type": "string",
+        "description": "Nama kota, mis. \"Jakarta\", \"Bandung\", \"Tokyo\". Jika kosong, dipakai Jakarta."
+      }
+    },
+    "required": ["kota"]
+  },
+  "timeout_s": 20,
+  "requires": ["network"],
+  "version": 1,
+  "changelog": [
+    "v1: initial built-in: current weather + daily high/low via Open-Meteo (geocoding + forecast)"
+  ],
+  "source": "builtin",
+  "enabled": true
+}

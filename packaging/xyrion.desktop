@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Xyrion
+GenericName=AI Voice Assistant
+Comment=Holographic, local-first voice assistant
+Exec=xyrion
+Icon=xyrion
+Terminal=false
+Categories=AudioVideo;Utility;
+Keywords=assistant;voice;ai;stt;tts;jarvis;
+StartupNotify=false

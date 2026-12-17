@@ -1,0 +1,26 @@
+{
+  "name": "dadu",
+  "description": "Lempar dadu virtual dengan jumlah sisi tertentu (default 6 sisi, bisa 2 sampai 1000). Panggil ini bila user meminta lempar dadu, kocok dadu, atau angka acak dadu; tidak butuh jaringan.",
+  "lang": "rhai",
+  "entry": "run.rhai",
+  "params": {
+    "type": "object",
+    "properties": {
+      "sisi": {
+        "type": "integer",
+        "minimum": 2,
+        "maximum": 1000,
+        "description": "Jumlah sisi dadu (2-1000). Default 6."
+      }
+    },
+    "required": []
+  },
+  "timeout_s": 5,
+  "requires": [],
+  "version": 1,
+  "changelog": [
+    "v1: initial built-in: virtual dice roll via host random_int"
+  ],
+  "source": "builtin",
+  "enabled": true
+}

@@ -1,0 +1,400 @@
+//! Chat tab: transcript with bubbles, collapsible tool-step summaries and the
+//! multiline composer (Enter sends, Shift+Enter inserts a newline).
+
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke,
+    TextEdit, TextWrapMode, Ui, Vec2,
+};
+
+use crate::i18n::Lang;
+use crate::state::{AssistantState, BackendMsg, ChatMessage, ChatRole};
+
+use super::theme;
+use super::{widgets, Ctx};
+
+#[derive(Default)]
+pub struct ChatUi {
+    pub input: String,
+}
+
+fn parse_hms(s: &str) -> Option<i64> {
+    let mut it = s.trim().split(':');
+    let h: i64 = it.next()?.parse().ok()?;
+    let m: i64 = it.next()?.parse().ok()?;
+    let sec: i64 = it.next()?.parse().ok()?;
+    Some(h * 3600 + m * 60 + sec)
+}
+
+/// Seconds between a user message and the assistant reply, if plausible.
+fn reply_seconds(prev: Option<&ChatMessage>, cur: &ChatMessage) -> Option<i64> {
+    let prev = prev?;
+    if prev.role != ChatRole::User {
+        return None;
+    }
+    let a = parse_hms(&prev.time)?;
+    let b = parse_hms(&cur.time)?;
+    let mut d = b - a;
+    if d < 0 {
+        d += 24 * 3600;
+    }
+    if (0..3600).contains(&d) {
+        Some(d)
+    } else {
+        None
+    }
+}
+
+fn state_hint(lang: Lang, state: AssistantState) -> &'static str {
+    crate::i18n::t(lang, super::compact::hint_key(state))
+}
+
+fn bubble(
+    ui: &mut Ui,
+    ctx: &Ctx,
+    msg: &ChatMessage,
+    caption: &str,
+    caption_color: Color32,
+    fill: Color32,
+    border: Color32,
+    text_color: Color32,
+    extra: Option<String>,
+) {
+    let theme = ctx.theme;
+    let max_w = (ui.available_width() * 0.70).clamp(180.0, 600.0);
+    Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_max_width(max_w);
+            // Explicit vertical layout: `Frame` inherits the parent layout, and
+            // in a right-to-left row the caption/text would otherwise sit side
+            // by side.
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.add(
+                        Label::new(
+                            RichText::new(caption)
+                                .size(10.0)
+                                .strong()
+                                .color(caption_color)
+                                .extra_letter_spacing(0.8),
+                        )
+                        .selectable(false),
+                    );
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!("· {}", msg.time))
+                                .size(10.0)
+                                .color(theme.faint),
+                        )
+                        .selectable(false),
+                    );
+                    if let Some(extra) = extra {
+                        ui.add(
+                            Label::new(
+                                RichText::new(format!("· {extra}"))
+                                    .size(10.0)
+                                    .color(theme.faint),
+                            )
+                            .selectable(false),
+                        );
+                    }
+                });
+                ui.add_space(3.0);
+                ui.add(
+                    Label::new(RichText::new(&msg.text).size(13.5).color(text_color))
+                        .wrap_mode(TextWrapMode::Wrap)
+                        .selectable(true),
+                );
+            });
+        });
+}
+
+fn message(ui: &mut Ui, ctx: &Ctx, idx: usize, msgs: &[ChatMessage]) {
+    let theme = ctx.theme;
+    let msg = &msgs[idx];
+    let prev = if idx > 0 { Some(&msgs[idx - 1]) } else { None };
+
+    match msg.role {
+        ChatRole::System => {
+            ui.vertical_centered(|ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new(format!("{} · {}", msg.time, msg.text))
+                            .size(11.5)
+                            .italics()
+                            .color(theme.muted),
+                    )
+                    .wrap_mode(TextWrapMode::Wrap),
+                );
+            });
+            ui.add_space(4.0);
+        }
+        ChatRole::User => {
+            let caption = ctx.t("chat_you").to_uppercase();
+            ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                bubble(
+                    ui,
+                    ctx,
+                    msg,
+                    &caption,
+                    theme.muted,
+                    theme.accent_soft,
+                    theme.accent_border,
+                    theme.text,
+                    None,
+                );
+            });
+            ui.add_space(6.0);
+        }
+        ChatRole::Assistant => {
+            let caption = format!("{}", ctx.t("chat_assistant").to_uppercase());
+            let secs = reply_seconds(prev, msg);
+            let extra = secs.map(|s| {
+                if s < 60 {
+                    format!("{s}s")
+                } else {
+                    format!("{}m {:02}s", s / 60, s % 60)
+                }
+            });
+            if msg.error {
+                let fill = crate::ui::theme::mix(theme.error, theme.bg, 0.86);
+                let border = crate::ui::theme::mix(theme.error, theme.border, 0.40);
+                let text = crate::ui::theme::lighten(theme.error, 0.25);
+                let caption = format!("{} · {}", caption, ctx.t("chat_error_badge").to_uppercase());
+                ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
+                    bubble(
+                        ui,
+                        ctx,
+                        msg,
+                        &caption,
+                        theme.error,
+                        fill,
+                        border,
+                        text,
+                        extra,
+                    );
+                });
+            } else {
+                ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
+                    bubble(
+                        ui,
+                        ctx,
+                        msg,
+                        &caption,
+                        theme.accent_bright,
+                        theme.card,
+                        theme.border,
+                        theme.text,
+                        extra,
+                    );
+                });
+            }
+
+            // Collapsible step summary: "3 steps: a → b → c".
+            if !msg.steps.is_empty() {
+                let n = msg.steps.len();
+                let word = if n == 1 {
+                    ctx.t("chat_steps_one")
+                } else {
+                    ctx.t("chat_steps")
+                };
+                let joined = msg.steps.join(" → ");
+                let header = format!("{n} {word}: {joined}");
+                ui.add_space(2.0);
+                let max_w = (ui.available_width() * 0.82).clamp(200.0, 720.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(max_w);
+                    egui::CollapsingHeader::new(
+                        RichText::new(header)
+                            .size(11.0)
+                            .monospace()
+                            .color(if msg.error { theme.error } else { theme.muted }),
+                    )
+                    .id_salt(("chat_steps", msg.id))
+                    .default_open(false)
+                    .show_background(false)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("{}:", ctx.t("chat_steps_tip")))
+                                .size(10.5)
+                                .italics()
+                                .color(theme.faint),
+                        );
+                        for (i, step) in msg.steps.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    RichText::new(format!("{:02}", i + 1))
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(theme.accent_dim),
+                                );
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(step.as_str())
+                                            .size(11.5)
+                                            .monospace()
+                                            .color(theme.text),
+                                    )
+                                    .selectable(true),
+                                );
+                            });
+                        }
+                    });
+                });
+            }
+            ui.add_space(8.0);
+        }
+    }
+}
+
+pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut ChatUi) {
+    let theme = ctx.theme;
+    let snap = ctx.snap;
+    let msgs: &[ChatMessage] = &snap.conversation;
+
+    widgets::page_header(ui, theme, ctx.t("tab_chat"), ctx.t("tab_chat_sub"), |ui| {
+        if !snap.active_session.is_empty() {
+            widgets::pill(
+                ui,
+                &format!(
+                    "{} · {}",
+                    ctx.t("chat_session"),
+                    widgets::shorten_middle(&snap.active_session, 18)
+                ),
+                theme.muted,
+                theme.card,
+            );
+        }
+    });
+    ui.add_space(8.0);
+
+    let total = ui.available_size();
+    let bottom_h = 104.0;
+    let scroll_h = (total.y - bottom_h).max(80.0);
+    let max_w = (total.x - 8.0).max(160.0);
+
+    ScrollArea::vertical()
+        .id_salt("chat_scroll")
+        .max_height(scroll_h)
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            ui.set_max_width(max_w);
+            if msgs.is_empty() {
+                widgets::empty_state(
+                    ui,
+                    theme,
+                    ctx.t("chat_empty_title"),
+                    ctx.t("chat_empty_body"),
+                );
+            } else {
+                for idx in 0..msgs.len() {
+                    message(ui, ctx, idx, msgs);
+                }
+            }
+        });
+
+    // State hint row (talking / listening / thinking…), always localized.
+    let hint = state_hint(ctx.lang, snap.state);
+    let (hint_rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), egui::Sense::hover());
+    {
+        let col = theme.state_color(snap.state);
+        let pulse = 0.55 + 0.45 * (ctx.time * 5.0).sin();
+        let p = ui.painter();
+        let c = egui::pos2(hint_rect.min.x + 8.0, hint_rect.center().y);
+        p.circle_filled(
+            c,
+            5.0,
+            crate::ui::theme::with_alpha(col, 0.18 * pulse + 0.12),
+        );
+        p.circle_filled(c, 2.6, col);
+        p.text(
+            egui::pos2(c.x + 12.0, c.y),
+            egui::Align2::LEFT_CENTER,
+            hint,
+            egui::FontId::new(11.5, egui::FontFamily::Proportional),
+            if snap.state == AssistantState::Idle {
+                theme.muted
+            } else {
+                col
+            },
+        );
+    }
+    ui.add_space(4.0);
+
+    // Composer.
+    let confirm_pending = snap.confirm.is_some();
+    Frame::new()
+        .fill(theme.card)
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut send_requested = false;
+            let mut enter = false;
+            let mut shift = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let btn_w = 78.0;
+                let te_w = (ui.available_width() - btn_w - 6.0).max(120.0);
+                let te = TextEdit::multiline(&mut state.input)
+                    .hint_text(
+                        RichText::new(ctx.t("chat_input_hint"))
+                            .size(12.5)
+                            .color(theme.faint),
+                    )
+                    .desired_width(te_w)
+                    .desired_rows(2)
+                    .return_key(None)
+                    .font(egui::FontId::new(13.5, egui::FontFamily::Proportional))
+                    .margin(Margin::symmetric(8, 7))
+                    .text_color(theme.text);
+                let resp = ui.add(te);
+                let focused = resp.has_focus();
+                let key = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift));
+                enter = key.0;
+                shift = key.1;
+                let can_send = !state.input.trim().is_empty() && !confirm_pending;
+                let btn = egui::Button::new(
+                    RichText::new(ctx.t("chat_send"))
+                        .color(Color32::from_rgb(3, 12, 20))
+                        .strong(),
+                )
+                .fill(if can_send {
+                    theme.accent
+                } else {
+                    theme::mix(theme.accent, theme.card, 0.72)
+                })
+                .stroke(Stroke::new(1.0, theme.accent_border))
+                .corner_radius(CornerRadius::same(9))
+                .min_size(Vec2::new(btn_w, 38.0));
+                let btn = ui.add_enabled(can_send, btn);
+                if btn.on_hover_text(ctx.t("chat_send_tip")).clicked() {
+                    send_requested = true;
+                }
+                // Enter sends; Shift+Enter inserts a newline (return_key is disabled
+                // so the widget itself never inserts newlines).
+                if focused && enter && !confirm_pending {
+                    if shift {
+                        state.input.push('\n');
+                    } else {
+                        send_requested = true;
+                    }
+                }
+            });
+            if send_requested && !confirm_pending {
+                let text = state.input.trim().to_string();
+                if !text.is_empty() {
+                    state.input.clear();
+                    let _ = ctx.tx.send(BackendMsg::UserText { text, speak: true });
+                }
+            }
+        });
+}

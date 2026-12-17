@@ -1,0 +1,133 @@
+//! Backend: LLM tool loop, tools, skills, MCP client, background jobs.
+//!
+//! Public entry points (used by `main.rs`, `selftest.rs`):
+//! - [`spawn`] starts the backend worker thread and returns the `BackendMsg` sender.
+//! - [`selftest`] runs non-interactive checks (no network / API key needed).
+
+pub mod llm;
+pub mod mcp;
+pub mod prompt;
+pub mod skills;
+
+mod builtin_skills;
+mod checks;
+mod diff;
+mod proc;
+mod tools;
+mod worker;
+
+#[cfg(test)]
+mod tests;
+
+use crate::config::AppPaths;
+use crate::db::Database;
+use crate::state::{BackendMsg, BackendTx, Shared};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread;
+
+/// Spawn the backend worker thread and return the channel used to talk to it.
+///
+/// The worker owns the SQLite connection, the skill registry, the MCP clients and
+/// the conversation turn loop. It handles every [`BackendMsg`] variant and also
+/// polls due background jobs while idle.
+pub fn spawn(shared: Shared, paths: AppPaths) -> BackendTx {
+    let (tx, rx) = mpsc::channel::<BackendMsg>();
+    let err_shared = shared.clone();
+    let spawned = thread::Builder::new()
+        .name("xyrion-backend".into())
+        .spawn(move || match Worker::new(shared.clone(), paths, rx) {
+            Some(mut w) => w.run(),
+            None => {
+                crate::state::with_shared(&shared, |s| {
+                    s.set_state(
+                        crate::state::AssistantState::Error,
+                        "Database tidak bisa dibuka",
+                    );
+                    s.toast("Gagal membuka database; cek izin folder data.", true);
+                });
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("xyrion backend: gagal membuat worker thread: {e}");
+        crate::state::with_shared(&err_shared, |s| {
+            s.set_state(crate::state::AssistantState::Error, "Backend gagal dimulai");
+            s.toast(format!("Backend gagal dimulai: {e}"), true);
+        });
+    }
+    tx
+}
+
+/// Non-interactive backend checks used by `xyrion selftest`.
+pub fn selftest(paths: &AppPaths) -> Result<(), String> {
+    checks::run(paths)
+}
+
+/// Truncate a string to at most `max` characters (appending `…` when cut).
+pub fn truncate_chars(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max).collect();
+    format!("{cut}…")
+}
+
+/// Truncate to `max` characters including the trailing `…` (never exceeds `max`).
+pub fn truncate_exact(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+/// Whether a turn was triggered by the user or by a silent background job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnMode {
+    User,
+    Background,
+}
+
+/// Result of a successful turn (assistant reply + tool step names).
+#[derive(Clone, Debug)]
+pub(crate) struct TurnOutcome {
+    pub text: String,
+    pub steps: Vec<String>,
+}
+
+/// Why a turn did not produce a reply.
+#[derive(Clone, Debug)]
+pub(crate) enum TurnError {
+    Cancelled { steps: Vec<String> },
+    Failed { message: String, steps: Vec<String> },
+}
+
+/// State owned by the backend worker thread.
+///
+/// Defined here (rather than in `worker.rs`) so the tool submodules can reach
+/// the fields directly.
+pub(crate) struct Worker {
+    pub(crate) shared: Shared,
+    pub(crate) paths: AppPaths,
+    pub(crate) rx: Receiver<BackendMsg>,
+    pub(crate) pending: VecDeque<BackendMsg>,
+    pub(crate) db: Database,
+    pub(crate) skills: skills::SkillRegistry,
+    pub(crate) mcp: mcp::McpManager,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) session_id: String,
+    pub(crate) shutdown: bool,
+    /// True while a background job turn is running (no state changes, no TTS,
+    /// confirmations are refused).
+    pub(crate) background: bool,
+    /// Last time each skill was used, kept in memory and merged into `SkillInfo`.
+    pub(crate) last_used: HashMap<String, String>,
+}

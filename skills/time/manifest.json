@@ -1,0 +1,19 @@
+{
+  "name": "time",
+  "description": "Jam dan tanggal lokal saat ini (hari, tanggal, bulan, tahun, jam, dan zona waktu sistem seperti WIB/WITA/WIT). Panggil ini bila user bertanya jam berapa sekarang, hari apa, atau tanggal berapa; tidak perlu web.",
+  "lang": "python",
+  "entry": "run.py",
+  "params": {
+    "type": "object",
+    "properties": {},
+    "required": []
+  },
+  "timeout_s": 10,
+  "requires": [],
+  "version": 1,
+  "changelog": [
+    "v1: initial built-in: local time and date in Indonesian and English"
+  ],
+  "source": "builtin",
+  "enabled": true
+}

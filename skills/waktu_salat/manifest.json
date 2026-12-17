@@ -1,0 +1,34 @@
+{
+  "name": "waktu_salat",
+  "description": "Jadwal salat lima waktu (Subuh, Dzuhur, Ashar, Maghrib, Isya) untuk kota di Indonesia, memakai Aladhan API dengan metode 20 (Kemenag RI). Panggil ini bila user menanyakan jadwal salat, waktu sholat, atau imsakiyah/maghrib; kota wajib disebutkan (mis. Jakarta, Bandung, Surabaya), tanggal opsional format DD-MM-YYYY.",
+  "lang": "python",
+  "entry": "run.py",
+  "params": {
+    "type": "object",
+    "properties": {
+      "kota": {
+        "type": "string",
+        "description": "Nama kota di Indonesia, mis. \"Jakarta\", \"Bandung\", \"Surabaya\". Jika kosong, dipakai Jakarta."
+      },
+      "negara": {
+        "type": "string",
+        "description": "Nama negara (default \"Indonesia\").",
+        "default": "Indonesia"
+      },
+      "tanggal": {
+        "type": "string",
+        "description": "Tanggal jadwal salat, format DD-MM-YYYY (mis. \"17-12-2026\"). Default hari ini.",
+        "pattern": "^\\d{2}-\\d{2}-\\d{4}$"
+      }
+    },
+    "required": ["kota"]
+  },
+  "timeout_s": 20,
+  "requires": ["network"],
+  "version": 1,
+  "changelog": [
+    "v1: initial built-in: five daily prayers via Aladhan API (method 20, Kemenag RI)"
+  ],
+  "source": "builtin",
+  "enabled": true
+}

@@ -1,0 +1,577 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub ui: UiConfig,
+    pub llm: LlmConfig,
+    pub audio: AudioConfig,
+    pub voice: VoiceConfig,
+    pub permissions: PermissionsConfig,
+    pub workspace: WorkspaceConfig,
+    pub skills: SkillsConfig,
+    pub memory: MemoryConfig,
+    pub jobs: JobsConfig,
+    pub mcp: McpConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            ui: UiConfig::default(),
+            llm: LlmConfig::default(),
+            audio: AudioConfig::default(),
+            voice: VoiceConfig::default(),
+            permissions: PermissionsConfig::default(),
+            workspace: WorkspaceConfig::default(),
+            skills: SkillsConfig::default(),
+            memory: MemoryConfig::default(),
+            jobs: JobsConfig::default(),
+            mcp: McpConfig::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load(paths: &AppPaths) -> Result<Self, String> {
+        let file = paths.config_file();
+        if !file.exists() {
+            return Ok(Self::default());
+        }
+        let text = fs::read_to_string(&file).map_err(|e| format!("read config: {e}"))?;
+        toml::from_str(&text).map_err(|e| format!("parse config: {e}"))
+    }
+
+    pub fn ensure(paths: &AppPaths) -> Result<Self, String> {
+        paths.ensure_dirs()?;
+        let file = paths.config_file();
+        let config = if file.exists() {
+            Self::load(paths)?
+        } else {
+            let cfg = Self::default();
+            cfg.save(paths)?;
+            cfg
+        };
+        Ok(config)
+    }
+
+    pub fn save(&self, paths: &AppPaths) -> Result<(), String> {
+        paths.ensure_dirs()?;
+        let file = paths.config_file();
+        let text = toml::to_string_pretty(self).map_err(|e| format!("serialize config: {e}"))?;
+        let tmp = file.with_extension("toml.tmp");
+        fs::write(&tmp, text).map_err(|e| format!("write config: {e}"))?;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        fs::rename(&tmp, &file).map_err(|e| format!("replace config: {e}"))?;
+        Ok(())
+    }
+
+    pub fn active_profile(&self) -> Result<&LlmProfile, String> {
+        self.llm
+            .profiles
+            .iter()
+            .find(|p| p.name == self.llm.active_profile)
+            .or_else(|| self.llm.profiles.first())
+            .ok_or_else(|| "no LLM profile configured".to_string())
+    }
+
+    pub fn active_profile_mut(&mut self) -> Option<&mut LlmProfile> {
+        let name = self.llm.active_profile.clone();
+        if let Some(idx) = self.llm.profiles.iter().position(|p| p.name == name) {
+            return self.llm.profiles.get_mut(idx);
+        }
+        self.llm.profiles.first_mut()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// "auto" | "en" | "id"
+    pub language: String,
+    /// "plasma" | "reactor" | "particles"
+    pub orb_preset: String,
+    pub accent: String,
+    pub intensity: f32,
+    /// "compact" | "full"
+    pub window_mode: String,
+    pub always_on_top: bool,
+    pub compact_size: f32,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            language: "auto".into(),
+            orb_preset: "plasma".into(),
+            accent: "#22d3ee".into(),
+            intensity: 1.0,
+            window_mode: "compact".into(),
+            always_on_top: true,
+            compact_size: 420.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmConfig {
+    pub active_profile: String,
+    pub profiles: Vec<LlmProfile>,
+    pub max_tool_iterations: usize,
+    pub history_limit: usize,
+    pub request_timeout_s: u64,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            active_profile: "deepseek".into(),
+            profiles: vec![LlmProfile::default()],
+            max_tool_iterations: 12,
+            history_limit: 30,
+            request_timeout_s: 120,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmProfile {
+    pub name: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    pub supports_tools: bool,
+    pub vision: bool,
+}
+
+impl Default for LlmProfile {
+    fn default() -> Self {
+        Self {
+            name: "deepseek".into(),
+            base_url: "https://api.deepseek.com/v1".into(),
+            api_key: String::new(),
+            model: "deepseek-chat".into(),
+            temperature: 0.6,
+            max_tokens: 2048,
+            supports_tools: true,
+            vision: false,
+        }
+    }
+}
+
+impl LlmProfile {
+    /// Resolve the API key from the profile, then from environment variables.
+    pub fn resolved_api_key(&self) -> String {
+        if !self.api_key.trim().is_empty() {
+            return self.api_key.trim().to_string();
+        }
+        let name = self.name.to_ascii_lowercase();
+        let env_candidates: Vec<String> = if name.contains("deepseek") {
+            vec!["DEEPSEEK_API_KEY".into(), "XYRION_API_KEY".into()]
+        } else {
+            vec!["XYRION_API_KEY".into(), "OPENAI_API_KEY".into()]
+        };
+        for key in env_candidates {
+            if let Ok(v) = std::env::var(&key) {
+                if !v.trim().is_empty() {
+                    return v.trim().to_string();
+                }
+            }
+        }
+        String::new()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    pub input_device: String,
+    pub output_device: String,
+    pub vad_threshold: f32,
+    pub silence_ms: u64,
+    pub max_record_ms: u64,
+    pub follow_up_ms: u64,
+    pub wake_enabled: bool,
+    pub wake_phrase: String,
+    pub wake_model: String,
+    pub wake_threshold: f32,
+    pub barge_in: bool,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            input_device: String::new(),
+            output_device: String::new(),
+            vad_threshold: 0.02,
+            silence_ms: 800,
+            max_record_ms: 15_000,
+            follow_up_ms: 6_000,
+            wake_enabled: false,
+            wake_phrase: "hey xiryuu".into(),
+            wake_model: String::new(),
+            wake_threshold: 0.5,
+            barge_in: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceConfig {
+    pub enabled: bool,
+    /// Whisper GGML model path. Empty = ~/.local/share/xyrion/models/ggml-small-q5_1.bin
+    pub stt_model: String,
+    /// "auto" or a Whisper language code such as "id" / "en"
+    pub stt_language: String,
+    pub stt_initial_prompt: String,
+    /// Piper executable. Empty or "piper" = search PATH.
+    pub tts_binary: String,
+    /// Piper .onnx voice path. Empty = ~/.local/share/xyrion/models/piper/id_ID-news_tts-medium.onnx
+    pub tts_model: String,
+    pub tts_speed: f32,
+    pub volume: f32,
+    /// Optional per-language voice overrides, e.g. en = "/path/voice.onnx"
+    pub language_voices: BTreeMap<String, String>,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            stt_model: String::new(),
+            stt_language: "auto".into(),
+            stt_initial_prompt: "Halo, ini percakapan bahasa Indonesia dan Inggris.".into(),
+            tts_binary: "piper".into(),
+            tts_model: String::new(),
+            tts_speed: 1.0,
+            volume: 1.0,
+            language_voices: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionMode {
+    Auto,
+    Confirm,
+    Block,
+}
+
+impl PermissionMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            PermissionMode::Auto => "auto",
+            PermissionMode::Confirm => "confirm",
+            PermissionMode::Block => "block",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PermissionsConfig {
+    pub file_read: PermissionMode,
+    pub file_write: PermissionMode,
+    pub bash: PermissionMode,
+    pub web: PermissionMode,
+    pub browser: PermissionMode,
+    pub screenshot: PermissionMode,
+    pub skill_run: PermissionMode,
+    pub skill_manage: PermissionMode,
+    pub system: PermissionMode,
+    pub jobs: PermissionMode,
+}
+
+impl Default for PermissionsConfig {
+    fn default() -> Self {
+        Self {
+            file_read: PermissionMode::Auto,
+            file_write: PermissionMode::Confirm,
+            bash: PermissionMode::Confirm,
+            web: PermissionMode::Auto,
+            browser: PermissionMode::Confirm,
+            screenshot: PermissionMode::Confirm,
+            skill_run: PermissionMode::Auto,
+            skill_manage: PermissionMode::Auto,
+            system: PermissionMode::Auto,
+            jobs: PermissionMode::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceConfig {
+    /// AI working directory. "~" expands to $HOME.
+    pub root: String,
+    pub sensitive_paths: Vec<String>,
+    pub bash_timeout_s: u64,
+    pub max_output_chars: usize,
+}
+
+impl Default for WorkspaceConfig {
+    fn default() -> Self {
+        Self {
+            root: "~".into(),
+            sensitive_paths: vec![
+                "~/.ssh".into(),
+                "~/.gnupg".into(),
+                "~/.password-store".into(),
+                "~/.aws".into(),
+                "~/.kube".into(),
+                "~/.docker".into(),
+                "~/.config/xyrion".into(),
+                "~/.dsh".into(),
+                "~/.hermes".into(),
+            ],
+            bash_timeout_s: 30,
+            max_output_chars: 20_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkillsConfig {
+    pub auto_create: bool,
+    pub auto_update: bool,
+    pub timeout_s: u64,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            auto_create: true,
+            auto_update: true,
+            timeout_s: 15,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryConfig {
+    pub enabled: bool,
+    pub auto_extract: bool,
+    pub max_prompt_facts: usize,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_extract: true,
+            max_prompt_facts: 50,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobsConfig {
+    pub enabled: bool,
+    pub poll_interval_ms: u64,
+}
+
+impl Default for JobsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            poll_interval_ms: 500,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    pub servers: Vec<McpServerConfig>,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            servers: Self::default_servers(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerConfig {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub enabled: bool,
+    /// Optional allowlist of upstream MCP tool names.
+    pub allowlist: Vec<String>,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            command: String::new(),
+            args: vec!["mcp".into()],
+            enabled: true,
+            allowlist: Vec::new(),
+        }
+    }
+}
+
+impl McpConfig {
+    pub fn default_servers() -> Vec<McpServerConfig> {
+        vec![
+            McpServerConfig {
+                name: "donsetch".into(),
+                command: "donsetch".into(),
+                args: vec!["mcp".into()],
+                enabled: true,
+                allowlist: vec!["web_search".into(), "web_fetch".into(), "web_crawl".into()],
+            },
+            McpServerConfig {
+                name: "bladebro".into(),
+                command: "bladebro".into(),
+                args: vec!["mcp".into()],
+                enabled: true,
+                allowlist: vec![
+                    "act".into(),
+                    "see".into(),
+                    "run".into(),
+                    "state".into(),
+                    "vision".into(),
+                ],
+            },
+        ]
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AppPaths {
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub socket_path: PathBuf,
+}
+
+impl AppPaths {
+    pub fn discover() -> Self {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let config_dir = std::env::var("XYRION_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|_| std::env::var("XDG_CONFIG_HOME").map(|d| PathBuf::from(d).join("xyrion")))
+            .unwrap_or_else(|_| PathBuf::from(&home).join(".config/xyrion"));
+        let data_dir = std::env::var("XYRION_DATA_DIR")
+            .map(PathBuf::from)
+            .or_else(|_| std::env::var("XDG_DATA_HOME").map(|d| PathBuf::from(d).join("xyrion")))
+            .unwrap_or_else(|_| PathBuf::from(&home).join(".local/share/xyrion"));
+        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+        let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+        let socket_path = if std::env::var("XDG_RUNTIME_DIR").is_ok() {
+            PathBuf::from(runtime_dir).join("xyrion.sock")
+        } else {
+            PathBuf::from("/tmp").join(format!("xyrion-{user}.sock"))
+        };
+        Self {
+            config_dir,
+            data_dir,
+            socket_path,
+        }
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
+    pub fn skills_dir(&self) -> PathBuf {
+        self.config_dir.join("skills")
+    }
+
+    pub fn models_dir(&self) -> PathBuf {
+        self.data_dir.join("models")
+    }
+
+    pub fn backups_dir(&self) -> PathBuf {
+        self.data_dir.join("backups")
+    }
+
+    pub fn skills_history_dir(&self) -> PathBuf {
+        self.data_dir.join("skills-history")
+    }
+
+    pub fn db_file(&self) -> PathBuf {
+        self.data_dir.join("xyrion.db")
+    }
+
+    pub fn log_file(&self) -> PathBuf {
+        self.data_dir.join("xyrion.log")
+    }
+
+    pub fn ensure_dirs(&self) -> Result<(), String> {
+        for d in [
+            &self.config_dir,
+            &self.data_dir,
+            &self.models_dir(),
+            &self.backups_dir(),
+            &self.skills_history_dir(),
+        ] {
+            fs::create_dir_all(d).map_err(|e| format!("create dir {}: {e}", d.display()))?;
+        }
+        fs::create_dir_all(self.skills_dir()).map_err(|e| format!("create skills dir: {e}"))?;
+        Ok(())
+    }
+
+    /// Default STT model path.
+    pub fn default_stt_model(&self) -> PathBuf {
+        self.models_dir().join("ggml-small-q5_1.bin")
+    }
+
+    /// Default Piper voice path.
+    pub fn default_tts_model(&self) -> PathBuf {
+        self.models_dir()
+            .join("piper")
+            .join("id_ID-news_tts-medium.onnx")
+    }
+}
+
+/// Expand a leading `~` to $HOME.
+pub fn expand_tilde(input: &str) -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    if input == "~" {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = input.strip_prefix("~/") {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(input)
+}
+
+/// Canonicalize a path that may not exist yet by canonicalizing its nearest ancestor.
+pub fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(p) = path.canonicalize() {
+        return p;
+    }
+    let mut current = path.to_path_buf();
+    let mut tail = Vec::new();
+    while let Some(name) = current.file_name() {
+        tail.push(name.to_os_string());
+        current.pop();
+        if let Ok(p) = current.canonicalize() {
+            let mut out = p;
+            for t in tail.iter().rev() {
+                out.push(t);
+            }
+            return out;
+        }
+    }
+    path.to_path_buf()
+}

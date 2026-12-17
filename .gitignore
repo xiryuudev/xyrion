@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+dist/
+/models/
+*.wav
+*.onnx
+*.onnx.json
+*.gguf
+*.bin
+.DS_Store
+
+__pycache__/
+*.pyc

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Xyrion
+Comment=Start Xyrion holographic voice assistant at login
+Exec=xyrion
+Icon=xyrion
+Terminal=false
+Categories=AudioVideo;Utility;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true

@@ -1,0 +1,1687 @@
+//! Backend tests: offline unit checks + end-to-end worker tests against a local
+//! mock OpenAI-compatible HTTP server (no real network, no API key, no audio).
+
+use crate::backend::tools;
+use crate::config::{AppPaths, Config, LlmProfile, PermissionMode};
+use crate::db::Database;
+use crate::state::{
+    new_shared, with_shared, ActivityKind, AssistantState, BackendMsg, ChatRole, Shared,
+    SharedState,
+};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+// ── harness ─────────────────────────────────────────────────────────────────
+
+fn temp_paths(tag: &str) -> (AppPaths, PathBuf) {
+    let root = std::env::temp_dir().join(format!(
+        "xyrion-test-{}-{}",
+        tag,
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&root).expect("buat temp root");
+    let paths = AppPaths {
+        config_dir: root.join("config"),
+        data_dir: root.join("data"),
+        socket_path: root.join("xyrion.sock"),
+    };
+    (paths, root)
+}
+
+fn test_config(port: u16) -> Config {
+    let mut cfg = Config::default();
+    cfg.llm.profiles = vec![LlmProfile {
+        name: "mock".into(),
+        base_url: format!("http://127.0.0.1:{port}/v1"),
+        api_key: "sk-test-mock".into(),
+        model: "mock-model".into(),
+        temperature: 0.0,
+        max_tokens: 512,
+        supports_tools: true,
+        vision: false,
+    }];
+    cfg.llm.active_profile = "mock".into();
+    cfg.llm.request_timeout_s = 20;
+    cfg.llm.max_tool_iterations = 8;
+    cfg.memory.enabled = true;
+    cfg.memory.auto_extract = false;
+    cfg.mcp.servers = vec![];
+    cfg.jobs.poll_interval_ms = 100;
+    cfg
+}
+
+fn wait_until(shared: &Shared, timeout: Duration, pred: impl Fn(&SharedState) -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if with_shared(shared, |s| pred(s)) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    false
+}
+
+fn send_and_wait(
+    shared: &Shared,
+    tx: &crate::state::BackendTx,
+    text: &str,
+    expected_messages: usize,
+) -> bool {
+    let _ = tx.send(BackendMsg::UserText {
+        text: text.into(),
+        speak: false,
+    });
+    wait_until(shared, Duration::from_secs(25), |s| {
+        s.conversation.len() >= expected_messages && s.state == AssistantState::Idle
+    })
+}
+
+fn shutdown(tx: &crate::state::BackendTx, root: &PathBuf) {
+    let _ = tx.send(BackendMsg::Shutdown);
+    thread::sleep(Duration::from_millis(200));
+    let _ = fs::remove_dir_all(root);
+}
+
+// ── tiny mock OpenAI-compatible server ──────────────────────────────────────
+
+struct MockServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockServer {
+    fn start<F>(handler: F) -> Self
+    where
+        F: Fn(&Value) -> Value + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().expect("local_addr").port();
+        listener.set_nonblocking(true).ok();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let handler: Arc<dyn Fn(&Value) -> Value + Send + Sync> = Arc::new(handler);
+        let handle = thread::spawn(move || {
+            while !stop2.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let h = handler.clone();
+                        thread::spawn(move || serve_http(stream, h));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn serve_http(mut stream: TcpStream, handler: Arc<dyn Fn(&Value) -> Value + Send + Sync>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    let mut buf: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let mut header_end: Option<usize> = None;
+    while header_end.is_none() {
+        match stream.read(&mut tmp) {
+            Ok(0) => return,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                header_end = find_subslice(&buf, b"\r\n\r\n").map(|p| p + 4);
+            }
+            Err(_) => return,
+        }
+    }
+    let header_end = header_end.unwrap_or(0);
+    let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+    let content_len = headers
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("content-length:")
+                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_len {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(_) => break,
+        }
+    }
+    let end = (header_end + content_len).min(buf.len());
+    let req: Value = serde_json::from_slice(&buf[header_end..end]).unwrap_or(Value::Null);
+    let resp = handler(&req);
+    let body = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
+    let out = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(out.as_bytes());
+    let _ = stream.flush();
+}
+
+fn req_messages(req: &Value) -> &[Value] {
+    req.get("messages")
+        .and_then(|m| m.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+}
+
+fn msg_role(m: &Value) -> &str {
+    m.get("role").and_then(|r| r.as_str()).unwrap_or("")
+}
+
+fn last_user_text(req: &Value) -> String {
+    req_messages(req)
+        .iter()
+        .rev()
+        .find(|m| msg_role(m) == "user")
+        .and_then(|m| m.get("content").and_then(|c| c.as_str()))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn has_tool_result(req: &Value) -> bool {
+    req_messages(req).iter().any(|m| msg_role(m) == "tool")
+}
+
+fn tool_results(req: &Value) -> Vec<String> {
+    req_messages(req)
+        .iter()
+        .filter(|m| msg_role(m) == "tool")
+        .map(|m| {
+            m.get("content")
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect()
+}
+
+fn is_memory_extraction(req: &Value) -> bool {
+    req_messages(req)
+        .iter()
+        .find(|m| msg_role(m) == "system")
+        .and_then(|m| m.get("content").and_then(|c| c.as_str()))
+        .map(|s| s.contains("modul ekstraksi memori"))
+        .unwrap_or(false)
+}
+
+fn mock_final(content: &str) -> Value {
+    json!({
+        "model": "mock-model",
+        "choices": [{
+            "message": { "role": "assistant", "content": content },
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 20, "completion_tokens": 9 }
+    })
+}
+
+fn mock_tool_calls(calls: &[(&str, &str, Value)]) -> Value {
+    let tool_calls: Vec<Value> = calls
+        .iter()
+        .map(|(id, name, args)| {
+            json!({
+                "id": id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": serde_json::to_string(args).unwrap_or_else(|_| "{}".into())
+                }
+            })
+        })
+        .collect();
+    json!({
+        "model": "mock-model",
+        "choices": [{
+            "message": { "role": "assistant", "content": null, "tool_calls": tool_calls },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": { "prompt_tokens": 14, "completion_tokens": 6 }
+    })
+}
+
+fn mock_tool(id: &str, name: &str, args: &Value) -> Value {
+    mock_tool_calls(&[(id, name, args.clone())])
+}
+
+// ── tests ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn selftest_checks_pass_in_temp_dir() {
+    let (paths, root) = temp_paths("selftest");
+    let res = crate::backend::checks::run(&paths);
+    let _ = fs::remove_dir_all(&root);
+    if let Err(e) = res {
+        panic!("selftest checks gagal: {e}");
+    }
+}
+
+#[test]
+fn job_time_helpers() {
+    use crate::backend::tools::jobs::{format_local, next_occurrence, parse_at};
+    let dt = parse_at("2026-12-17T15:30:00+07:00").expect("rfc3339");
+    assert_eq!(format_local(&dt), "2026-12-17 15:30:00");
+    let dt2 = parse_at("2026-12-17 15:30:00").expect("local datetime");
+    assert_eq!(format_local(&dt2), "2026-12-17 15:30:00");
+    let dt3 = parse_at("2026-12-17").expect("date only");
+    assert_eq!(format_local(&dt3), "2026-12-17 09:00:00");
+    assert!(parse_at("besok pagi").is_err());
+    assert!(parse_at("").is_err());
+
+    // Recurring jobs keep their fixed schedule and skip missed occurrences.
+    let now = parse_at("2026-12-17 07:05:00").unwrap();
+    assert_eq!(
+        next_occurrence("2026-12-17 07:00:00", 86400, now),
+        "2026-12-18 07:00:00"
+    );
+    let now2 = parse_at("2026-12-20 08:00:00").unwrap();
+    assert_eq!(
+        next_occurrence("2026-12-17 07:00:00", 86400, now2),
+        "2026-12-21 07:00:00"
+    );
+    let now3 = parse_at("2026-12-17 10:00:00").unwrap();
+    assert_eq!(
+        next_occurrence("2026-12-17 10:00:00", 3600, now3),
+        "2026-12-17 11:00:00"
+    );
+}
+
+#[test]
+fn ddg_html_parser_and_html_text() {
+    use crate::backend::tools::web::{
+        decode_entities, html_to_text, parse_ddg_html, url_decode, url_encode,
+    };
+    assert_eq!(
+        url_encode("jadwal salat Jakarta"),
+        "jadwal%20salat%20Jakarta"
+    );
+    assert_eq!(
+        url_decode("https%3A%2F%2Fexample.com%2F%3Fa%3D1%26b%3D2"),
+        "https://example.com/?a=1&b=2"
+    );
+    assert_eq!(
+        decode_entities("A &amp; B &#39;x&#39; &lt;y&gt;"),
+        "A & B 'x' <y>"
+    );
+
+    let html = r#"<html><head><title>Hasil</title><style>.x{}</style></head><body>
+      <div class="result results_links">
+        <h2 class="result__title"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fjadwal%3Fkota%3Djakarta&amp;rut=abc">Jadwal <b>Salat</b> Jakarta</a></h2>
+        <a class="result__snippet" href="//duckduckgo.com/l/?uddg=x">Jadwal salat hari ini untuk <b>Jakarta</b> &amp; sekitarnya.</a>
+      </div>
+      <div class="result results_links">
+        <h2 class="result__title"><a rel="nofollow" class="result__a" href="https://contoh.id/artikel">Artikel Contoh</a></h2>
+        <a class="result__snippet" href="https://contoh.id/artikel">Snippet kedua.</a>
+      </div>
+      <div class="result result--ad"><a class="result__a" href="https://duckduckgo.com/y.js?ad=1">Iklan</a></div>
+    </body></html>"#;
+    let hits = parse_ddg_html(html, 5);
+    assert_eq!(hits.len(), 2, "hits: {:?}", hits);
+    assert_eq!(hits[0].title, "Jadwal Salat Jakarta");
+    assert_eq!(hits[0].url, "https://example.com/jadwal?kota=jakarta");
+    assert!(
+        hits[0]
+            .snippet
+            .contains("Jadwal salat hari ini untuk Jakarta & sekitarnya"),
+        "snippet: {}",
+        hits[0].snippet
+    );
+    assert_eq!(hits[1].title, "Artikel Contoh");
+    assert_eq!(hits[1].url, "https://contoh.id/artikel");
+    assert_eq!(hits[1].snippet, "Snippet kedua.");
+
+    // Bing RSS fallback parser (used when DuckDuckGo blocks automated clients).
+    let rss = r#"<?xml version="1.0" encoding="utf-8" ?><rss version="2.0"><channel><title>Bing: OpenAI</title>
+      <item><title>OpenAI | Research &amp; Deployment</title><link>https://openai.com/</link><description>OpenAI for business &lt;b&gt;View all&lt;/b&gt;</description></item>
+      <item><title><![CDATA[OpenAI Platform]]></title><link>https://platform.openai.com/</link><description><![CDATA[Platform API &amp; docs]]></description></item>
+    </channel></rss>"#;
+    let bing_hits = crate::backend::tools::web::parse_bing_rss(rss, 5);
+    assert_eq!(bing_hits.len(), 2, "bing hits: {:?}", bing_hits);
+    assert_eq!(bing_hits[0].title, "OpenAI | Research & Deployment");
+    assert_eq!(bing_hits[0].url, "https://openai.com/");
+    assert_eq!(bing_hits[0].snippet, "OpenAI for business View all");
+    assert_eq!(bing_hits[1].title, "OpenAI Platform");
+    assert_eq!(bing_hits[1].url, "https://platform.openai.com/");
+    assert_eq!(bing_hits[1].snippet, "Platform API & docs");
+
+    let text = html_to_text(
+        "<html><head><title>T</title><script>alert(1)</script></head><body><h1>Judul</h1><p>Paragraf <b>satu</b>.</p><p>Paragraf dua.</p></body></html>",
+    );
+    assert!(text.contains("Judul"), "text: {text}");
+    assert!(text.contains("Paragraf satu."), "text: {text}");
+    assert!(!text.contains("alert"), "script tidak dibuang: {text}");
+    assert!(text.contains('\n'));
+}
+
+#[test]
+fn mcp_name_mapping_and_permission_defaults() {
+    use crate::backend::mcp::map_tool_name;
+    assert_eq!(map_tool_name("donsetch", "web_search"), "web_search");
+    assert_eq!(
+        map_tool_name("donsetch", "web_screenshot"),
+        "web_screenshot"
+    );
+    assert_eq!(map_tool_name("bladebro", "act"), "browser_act");
+    assert_eq!(map_tool_name("bladebro", "vision"), "browser_vision");
+    assert_eq!(map_tool_name("my.server", "do.thing"), "my_server_do_thing");
+    assert!(tools::is_builtin_name("bash"));
+    assert!(!tools::is_builtin_name("browser_act"));
+    let cfg = Config::default();
+    assert_eq!(
+        tools::permission_mode(&cfg, "bash"),
+        PermissionMode::Confirm
+    );
+    assert_eq!(
+        tools::permission_mode(&cfg, "file_write"),
+        PermissionMode::Confirm
+    );
+    assert_eq!(
+        tools::permission_mode(&cfg, "browser"),
+        PermissionMode::Confirm
+    );
+    assert_eq!(
+        tools::permission_mode(&cfg, "screenshot"),
+        PermissionMode::Confirm
+    );
+    assert_eq!(
+        tools::permission_mode(&cfg, "file_read"),
+        PermissionMode::Auto
+    );
+    assert_eq!(tools::permission_mode(&cfg, "web"), PermissionMode::Auto);
+    assert_eq!(
+        tools::permission_mode(&cfg, "skill_run"),
+        PermissionMode::Auto
+    );
+    assert_eq!(
+        tools::permission_mode(&cfg, "skill_manage"),
+        PermissionMode::Auto
+    );
+    assert_eq!(tools::permission_mode(&cfg, "system"), PermissionMode::Auto);
+    assert_eq!(tools::permission_mode(&cfg, "jobs"), PermissionMode::Auto);
+}
+
+#[test]
+fn worker_e2e_skill_time_and_auto_memory() {
+    let server = MockServer::start(|req| {
+        if is_memory_extraction(req) {
+            return mock_final("[\"User suka kopi hitam\"]");
+        }
+        if has_tool_result(req) {
+            // The tool result must carry the real skill output.
+            let tr = tool_results(req).join("\n");
+            if !tr.contains("Sekarang") && !tr.contains("WIB") && !tr.contains("pukul") {
+                return mock_final("(skill output tidak terlihat)");
+            }
+            return mock_final("Sekarang jam 11.00.");
+        }
+        mock_tool("call_time", "skill_time", &json!({}))
+    });
+    let (paths, root) = temp_paths("e2e");
+    let mut cfg = test_config(server.port);
+    cfg.memory.auto_extract = true;
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+    assert!(
+        send_and_wait(&shared, &tx, "jam berapa sekarang", 2),
+        "tidak ada balasan asisten"
+    );
+    assert!(wait_until(&shared, Duration::from_secs(5), |s| s.state
+        == AssistantState::Idle));
+
+    let (conv, activity, usage) = with_shared(&shared, |s| {
+        (s.conversation.clone(), s.activity.clone(), s.usage.clone())
+    });
+    assert_eq!(
+        conv.len(),
+        2,
+        "harus user + assistant, dapat {}",
+        conv.len()
+    );
+    assert_eq!(conv[0].role, ChatRole::User);
+    assert_eq!(conv[0].text, "jam berapa sekarang");
+    assert_eq!(conv[1].role, ChatRole::Assistant);
+    assert_eq!(conv[1].text, "Sekarang jam 11.00.");
+    assert_eq!(conv[1].steps, vec!["skill_time".to_string()]);
+    assert!(!conv[1].error);
+    assert!(
+        activity
+            .iter()
+            .any(|a| a.kind == ActivityKind::Llm && a.summary.contains("mock-model")),
+        "activity LLM dengan model/token tidak ada"
+    );
+    assert!(
+        activity
+            .iter()
+            .any(|a| a.kind == ActivityKind::Skill && a.title == "skill_time"),
+        "activity tool skill_time tidak ada"
+    );
+    // 2 LLM calls for the turn (tool round + final); auto-extraction may add a 3rd.
+    assert!(usage.requests >= 2, "usage requests: {}", usage.requests);
+    assert!(
+        usage.prompt_tokens >= 34,
+        "prompt tokens: {}",
+        usage.prompt_tokens
+    );
+    assert!(
+        usage.completion_tokens >= 15,
+        "completion tokens: {}",
+        usage.completion_tokens
+    );
+
+    // DB: user + assistant saved to the active session.
+    let db = Database::open(&paths.db_file()).expect("buka db");
+    let sid = with_shared(&shared, |s| s.active_session.clone());
+    let msgs = db.recent_messages(&sid, 10).expect("recent messages");
+    assert_eq!(
+        msgs,
+        vec![
+            ("user".to_string(), "jam berapa sekarang".to_string()),
+            ("assistant".to_string(), "Sekarang jam 11.00.".to_string())
+        ]
+    );
+
+    // Auto memory extraction (detached thread): fact + Memory activity, no extra chat.
+    assert!(
+        wait_until(&shared, Duration::from_secs(8), |s| {
+            s.facts.iter().any(|f| f.content.contains("kopi"))
+        }),
+        "fakta hasil auto-extract tidak muncul"
+    );
+    let (activity, facts, usage) = with_shared(&shared, |s| {
+        (s.activity.clone(), s.facts.clone(), s.usage.clone())
+    });
+    assert!(
+        activity
+            .iter()
+            .any(|a| a.kind == ActivityKind::Memory && a.title == "Memori diperbarui"),
+        "activity Memory tidak ada"
+    );
+    assert_eq!(facts.len(), 1);
+    assert!(facts[0].content.contains("kopi"));
+    // extraction call usage is accounted too (2 + 1; refresh happens before facts are published).
+    // turn: 14+6 and 20+9; extraction: 20+9 -> totals 54 / 24 over 3 requests.
+    assert_eq!(
+        usage.requests, 3,
+        "usage setelah ekstraksi: {}",
+        usage.requests
+    );
+    assert_eq!(
+        usage.prompt_tokens, 54,
+        "prompt tokens total: {}",
+        usage.prompt_tokens
+    );
+    assert_eq!(
+        usage.completion_tokens, 24,
+        "completion tokens total: {}",
+        usage.completion_tokens
+    );
+
+    // NewSession: creates a fresh DB session, clears visible chat.
+    let old_sid = sid.clone();
+    let _ = tx.send(BackendMsg::NewSession);
+    assert!(
+        wait_until(&shared, Duration::from_secs(5), |s| {
+            s.conversation.is_empty() && s.active_session != old_sid
+        }),
+        "NewSession tidak membersihkan percakapan / mengganti sesi"
+    );
+    let new_sid = with_shared(&shared, |s| s.active_session.clone());
+    assert!(!new_sid.is_empty());
+    // A new message goes to the new session.
+    assert!(
+        send_and_wait(&shared, &tx, "halo lagi", 2),
+        "turn setelah NewSession gagal"
+    );
+    let msgs_new = db
+        .recent_messages(&new_sid, 10)
+        .expect("messages sesi baru");
+    assert_eq!(msgs_new.len(), 2);
+    assert_eq!(msgs_new[0].0, "user");
+    let msgs_old = db
+        .recent_messages(&old_sid, 10)
+        .expect("messages sesi lama");
+    assert_eq!(msgs_old.len(), 2, "pesan sesi lama tidak boleh bertambah");
+
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn worker_confirm_approved_then_denied() {
+    let server = MockServer::start(|req| {
+        if has_tool_result(req) {
+            let tr = tool_results(req).join("\n");
+            if tr.contains("menolak") || tr.contains("ditolak") {
+                return mock_final("Baik, tidak dijalankan.");
+            }
+            return mock_final("Selesai: halo");
+        }
+        mock_tool("call_bash", "bash", &json!({"command": "echo halo"}))
+    });
+    let (paths, root) = temp_paths("confirm");
+    let mut cfg = test_config(server.port);
+    cfg.permissions.bash = PermissionMode::Confirm;
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+
+    // UI-side confirmation responder: approve.
+    let shared_ui = shared.clone();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop_flag.clone();
+    let responder = thread::spawn(move || {
+        while !stop_clone.load(Ordering::SeqCst) {
+            let req = with_shared(&shared_ui, |s| s.confirm.clone());
+            if let Some(r) = req {
+                assert_eq!(r.category, "bash");
+                assert!(
+                    r.detail.contains("echo halo"),
+                    "detail konfirmasi tidak memuat perintah: {}",
+                    r.detail
+                );
+                crate::state::resolve_confirm(&shared_ui, r.id, true);
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+    });
+    assert!(
+        send_and_wait(&shared, &tx, "jalankan echo halo", 2),
+        "tidak ada balasan (approve)"
+    );
+    let (conv, activity) = with_shared(&shared, |s| (s.conversation.clone(), s.activity.clone()));
+    assert_eq!(conv.last().unwrap().text, "Selesai: halo");
+    assert_eq!(conv.last().unwrap().steps, vec!["bash".to_string()]);
+    let bash_act = activity
+        .iter()
+        .find(|a| a.kind == ActivityKind::Bash)
+        .expect("activity bash tidak ada");
+    assert!(bash_act.ok, "activity bash harus ok: {:?}", bash_act);
+    let detail = bash_act.detail.clone().unwrap_or_default();
+    assert!(detail.contains("exit_code: 0"), "detail bash: {detail}");
+    assert!(
+        detail.contains("halo"),
+        "detail bash tanpa output: {detail}"
+    );
+    assert!(activity
+        .iter()
+        .any(|a| a.kind == ActivityKind::Confirm || a.kind == ActivityKind::Bash));
+    assert!(with_shared(&shared, |s| s.confirm.is_none()));
+    stop_flag.store(true, Ordering::SeqCst);
+    let _ = responder.join();
+
+    // UI-side confirmation responder: deny.
+    let shared_ui = shared.clone();
+    let stop_flag2 = Arc::new(AtomicBool::new(false));
+    let stop_clone2 = stop_flag2.clone();
+    let responder2 = thread::spawn(move || {
+        while !stop_clone2.load(Ordering::SeqCst) {
+            let req = with_shared(&shared_ui, |s| s.confirm.clone());
+            if let Some(r) = req {
+                crate::state::resolve_confirm(&shared_ui, r.id, false);
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+    });
+    assert!(
+        send_and_wait(&shared, &tx, "jalankan echo halo lagi", 4),
+        "tidak ada balasan (deny)"
+    );
+    let (conv, activity) = with_shared(&shared, |s| (s.conversation.clone(), s.activity.clone()));
+    assert_eq!(conv.last().unwrap().text, "Baik, tidak dijalankan.");
+    assert!(conv.last().unwrap().steps.contains(&"bash".to_string()));
+    // No successful bash activity for the denied attempt.
+    let denied_bash = activity
+        .iter()
+        .filter(|a| a.kind == ActivityKind::Bash)
+        .filter(|a| !a.ok)
+        .count();
+    assert!(
+        denied_bash >= 1,
+        "activity bash gagal (ditolak) tidak tercatat"
+    );
+    stop_flag2.store(true, Ordering::SeqCst);
+    let _ = responder2.join();
+
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn worker_skill_create_update_and_rollback() {
+    let server = MockServer::start(|req| {
+        if is_memory_extraction(req) {
+            return mock_final("[]");
+        }
+        if has_tool_result(req) {
+            return mock_final("Beres.");
+        }
+        let text = last_user_text(req);
+        if text.contains("update") {
+            return mock_tool(
+                "call_upd",
+                "update_skill",
+                &json!({
+                    "name": "echo_test",
+                    "code": "#!/bin/bash\ncat\n# versi dua\n",
+                    "reason": "tambah komentar versi dua",
+                    "test_args": {"pesan": "halo"}
+                }),
+            );
+        }
+        mock_tool(
+            "call_new",
+            "buat_skill",
+            &json!({
+                "name": "echo_test",
+                "description": "Mengembalikan argumen JSON apa adanya (uji e2e)",
+                "lang": "bash",
+                "code": "#!/bin/bash\ncat\n",
+                "params": {"type": "object", "properties": {"pesan": {"type": "string"}}},
+                "test_args": {"pesan": "halo"},
+                "reason": "uji e2e"
+            }),
+        )
+    });
+    let (paths, root) = temp_paths("skills");
+    let cfg = test_config(server.port);
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+    let skill_dir = paths.skills_dir().join("echo_test");
+
+    // 1) Create.
+    assert!(
+        send_and_wait(&shared, &tx, "buat skill echo_test", 2),
+        "turn buat_skill gagal"
+    );
+    let (conv, skills, diffs, activity) = with_shared(&shared, |s| {
+        (
+            s.conversation.clone(),
+            s.skills.clone(),
+            s.diffs.clone(),
+            s.activity.clone(),
+        )
+    });
+    assert_eq!(conv.last().unwrap().text, "Beres.");
+    assert_eq!(conv.last().unwrap().steps, vec!["buat_skill".to_string()]);
+    let sk = skills
+        .iter()
+        .find(|s| s.slug == "echo_test")
+        .expect("skill tidak muncul di shared.skills");
+    assert_eq!(sk.version, 1);
+    assert_eq!(sk.source, "learned");
+    assert_eq!(sk.lang, "bash");
+    assert_eq!(
+        sk.description,
+        "Mengembalikan argumen JSON apa adanya (uji e2e)"
+    );
+    assert!(sk.enabled);
+    assert!(skill_dir.join("run.sh").exists(), "run.sh tidak ditulis");
+    assert!(
+        skill_dir.join("manifest.json").exists(),
+        "manifest.json tidak ditulis"
+    );
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(skill_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["name"], "echo_test");
+    assert_eq!(manifest["version"], 1);
+    assert_eq!(manifest["source"], "learned");
+    assert_eq!(manifest["entry"], "run.sh");
+    assert_eq!(manifest["lang"], "bash");
+    let create_diff = diffs
+        .iter()
+        .find(|d| d.source == "skill" && !d.before_exists)
+        .expect("diff skill baru tidak ada");
+    let create_id = create_diff.id;
+    assert!(
+        create_diff.path.ends_with("echo_test/run.sh"),
+        "path diff: {}",
+        create_diff.path
+    );
+    assert!(
+        create_diff.diff.contains("+#!/bin/bash") && create_diff.diff.contains("+cat"),
+        "diff skill baru tidak berisi kode:\n{}",
+        create_diff.diff
+    );
+    assert!(create_diff.backup_path.is_none());
+    assert!(
+        activity
+            .iter()
+            .any(|a| a.kind == ActivityKind::Skill && a.title == "Skill dibuat"),
+        "activity Skill dibuat tidak ada"
+    );
+
+    // 2) Dynamic tool is exposed in the next request (tools list includes skill_echo_test).
+    //    Update the skill.
+    assert!(
+        send_and_wait(&shared, &tx, "update skill echo_test", 4),
+        "turn update_skill gagal"
+    );
+    let (conv, skills, diffs, activity) = with_shared(&shared, |s| {
+        (
+            s.conversation.clone(),
+            s.skills.clone(),
+            s.diffs.clone(),
+            s.activity.clone(),
+        )
+    });
+    assert_eq!(conv.last().unwrap().text, "Beres.");
+    assert_eq!(conv.last().unwrap().steps, vec!["update_skill".to_string()]);
+    let sk = skills.iter().find(|s| s.slug == "echo_test").unwrap();
+    assert_eq!(sk.version, 2, "versi harus naik ke 2");
+    assert!(sk.code.contains("versi dua"));
+    assert_eq!(
+        sk.description,
+        "Mengembalikan argumen JSON apa adanya (uji e2e)"
+    );
+    let upd_diff = diffs
+        .iter()
+        .find(|d| d.source == "skill" && d.before_exists)
+        .expect("diff update tidak ada");
+    let upd_id = upd_diff.id;
+    let backup = upd_diff
+        .backup_path
+        .clone()
+        .expect("backup_path update kosong");
+    let backup_dir = PathBuf::from(&backup);
+    assert!(backup_dir.is_dir(), "backup skill tidak ada: {backup}");
+    let backup_code = fs::read_to_string(backup_dir.join("run.sh")).unwrap_or_default();
+    assert!(
+        !backup_code.contains("versi dua"),
+        "backup harus berisi kode v1, dapat: {backup_code}"
+    );
+    assert_eq!(
+        upd_diff.path,
+        skill_dir.join("run.sh").to_string_lossy().to_string()
+    );
+    assert!(
+        upd_diff.diff.contains("+# versi dua"),
+        "diff update:\n{}",
+        upd_diff.diff
+    );
+    assert!(
+        activity
+            .iter()
+            .any(|a| a.kind == ActivityKind::Skill && a.title == "Skill diperbarui"),
+        "activity Skill diperbarui tidak ada"
+    );
+    assert_eq!(
+        fs::read_to_string(skill_dir.join("run.sh")).unwrap(),
+        "#!/bin/bash\ncat\n# versi dua\n"
+    );
+
+    // 3) Rollback the update -> v1 restored on disk + in registry.
+    let _ = tx.send(BackendMsg::RollbackDiff(upd_id));
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| {
+            s.skills
+                .iter()
+                .find(|k| k.slug == "echo_test")
+                .map(|k| k.version == 1)
+                .unwrap_or(false)
+        }),
+        "rollback update tidak mengembalikan v1"
+    );
+    assert_eq!(
+        fs::read_to_string(skill_dir.join("run.sh")).unwrap(),
+        "#!/bin/bash\ncat\n",
+        "isi run.sh tidak kembali ke v1"
+    );
+    let diffs = with_shared(&shared, |s| s.diffs.clone());
+    assert!(diffs.iter().find(|d| d.id == upd_id).unwrap().rolled_back);
+    assert!(
+        !diffs
+            .iter()
+            .find(|d| d.id == create_id)
+            .unwrap()
+            .rolled_back
+    );
+
+    // 4) Rollback the creation -> skill directory removed + registry updated.
+    let _ = tx.send(BackendMsg::RollbackDiff(create_id));
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| {
+            !s.skills.iter().any(|k| k.slug == "echo_test")
+        }),
+        "rollback pembuatan skill tidak menghapus skill dari daftar"
+    );
+    assert!(
+        !skill_dir.exists(),
+        "folder skill baru tidak dihapus saat rollback"
+    );
+    let diffs = with_shared(&shared, |s| s.diffs.clone());
+    assert!(
+        diffs
+            .iter()
+            .find(|d| d.id == create_id)
+            .unwrap()
+            .rolled_back
+    );
+    let activity = with_shared(&shared, |s| s.activity.clone());
+    assert!(
+        activity
+            .iter()
+            .filter(|a| a.kind == ActivityKind::File && a.title == "Rollback")
+            .count()
+            >= 2,
+        "activity rollback tidak tercatat"
+    );
+
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn worker_file_tools_multi_call_and_rollback() {
+    let server = MockServer::start(|req| {
+        if is_memory_extraction(req) {
+            return mock_final("[]");
+        }
+        if has_tool_result(req) {
+            let tr = tool_results(req);
+            if tr.len() != 2 {
+                return mock_final(&format!("(jumlah tool result salah: {})", tr.len()));
+            }
+            return mock_final("File dibuat dan diedit.");
+        }
+        // Two tool calls in a single assistant message: create then edit.
+        mock_tool_calls(&[
+            (
+                "call_write",
+                "tulis_file",
+                json!({"path": "catatan.txt", "content": "halo dunia\nbaris dua\n"}),
+            ),
+            (
+                "call_edit",
+                "edit_file",
+                json!({"path": "catatan.txt", "old_text": "dunia", "new_text": "Xyrion"}),
+            ),
+        ])
+    });
+    let (paths, root) = temp_paths("files");
+    let work = root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let mut cfg = test_config(server.port);
+    cfg.workspace.root = work.to_string_lossy().to_string();
+    cfg.permissions.file_write = PermissionMode::Auto;
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+    assert!(
+        send_and_wait(&shared, &tx, "buat dan edit catatan.txt", 2),
+        "turn file gagal"
+    );
+    let (conv, diffs, activity) = with_shared(&shared, |s| {
+        (s.conversation.clone(), s.diffs.clone(), s.activity.clone())
+    });
+    assert_eq!(conv.last().unwrap().text, "File dibuat dan diedit.");
+    assert_eq!(
+        conv.last().unwrap().steps,
+        vec!["tulis_file".to_string(), "edit_file".to_string()]
+    );
+    let target = work.join("catatan.txt");
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "halo Xyrion\nbaris dua\n"
+    );
+    let file_diffs: Vec<_> = diffs.iter().filter(|d| d.source == "file").collect();
+    assert_eq!(file_diffs.len(), 2, "harus ada 2 diff file");
+    let create = file_diffs
+        .iter()
+        .find(|d| !d.before_exists)
+        .expect("diff create");
+    let edit = file_diffs
+        .iter()
+        .find(|d| d.before_exists)
+        .expect("diff edit");
+    assert_eq!(create.path, target.to_string_lossy());
+    assert!(create.backup_path.is_none());
+    assert!(create.diff.contains("+halo dunia"));
+    assert!(edit.backup_path.is_some());
+    assert!(edit.diff.contains("-halo dunia") && edit.diff.contains("+halo Xyrion"));
+    let edit_id = edit.id;
+    let create_id = create.id;
+    assert!(
+        activity
+            .iter()
+            .any(|a| a.kind == ActivityKind::File && a.title == "File dibuat"),
+        "activity File dibuat tidak ada"
+    );
+    assert!(
+        activity
+            .iter()
+            .any(|a| a.kind == ActivityKind::File && a.title == "File diubah"),
+        "activity File diubah tidak ada"
+    );
+    // Rollback edit -> content before edit; rollback create -> file removed.
+    let _ = tx.send(BackendMsg::RollbackDiff(edit_id));
+    assert!(
+        wait_until(&shared, Duration::from_secs(8), |s| {
+            s.diffs.iter().any(|d| d.id == edit_id && d.rolled_back)
+        }),
+        "rollback edit tidak selesai"
+    );
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "halo dunia\nbaris dua\n",
+        "isi file setelah rollback edit"
+    );
+    let _ = tx.send(BackendMsg::RollbackDiff(create_id));
+    assert!(
+        wait_until(&shared, Duration::from_secs(8), |s| {
+            s.diffs.iter().any(|d| d.id == create_id && d.rolled_back)
+        }),
+        "rollback create tidak selesai"
+    );
+    assert!(
+        !target.exists(),
+        "file baru harus dihapus saat rollback create"
+    );
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn worker_jobs_reminder_and_routine_go_to_inbox_silently() {
+    let fire_at = (chrono::Local::now() + chrono::Duration::seconds(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let server = MockServer::start(move |req| {
+        if is_memory_extraction(req) {
+            return mock_final("[]");
+        }
+        if has_tool_result(req) {
+            return mock_final("Baik, pengingat dibuat.");
+        }
+        let text = last_user_text(req);
+        if text.contains("ingatkan") {
+            return mock_tool(
+                "call_job",
+                "buat_job",
+                &json!({"prompt": "Minum obat", "kind": "reminder", "at": fire_at.as_str()}),
+            );
+        }
+        // Background routine prompt (no tool calls).
+        mock_final("Jadwal kuliah besok: Matematika 08.00.")
+    });
+    let (paths, root) = temp_paths("jobs");
+    let cfg = test_config(server.port);
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+    assert!(
+        send_and_wait(&shared, &tx, "ingatkan aku minum obat 2 detik lagi", 2),
+        "turn buat_job gagal"
+    );
+    let (conv, jobs) = with_shared(&shared, |s| (s.conversation.clone(), s.jobs.clone()));
+    assert_eq!(conv.last().unwrap().text, "Baik, pengingat dibuat.");
+    assert_eq!(conv.last().unwrap().steps, vec!["buat_job".to_string()]);
+    assert_eq!(jobs.len(), 1, "job pengingat tidak tersimpan: {:?}", jobs);
+    assert_eq!(jobs[0].kind, "reminder");
+    assert_eq!(jobs[0].prompt, "Minum obat");
+
+    // Insert a one-shot routine job that is due immediately (as if the AI created it).
+    let db = Database::open(&paths.db_file()).expect("buka db");
+    let now_str = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    db.add_job("Cek jadwal kuliah besok", "routine", &now_str, None)
+        .expect("insert routine job");
+
+    // Both jobs fire from the idle poll loop: no TTS, no chat messages, results -> Inbox.
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.inbox.iter().any(|i| i.body == "Minum obat")
+                && s.inbox.iter().any(|i| i.body.contains("Matematika"))
+        }),
+        "job tidak masuk Inbox; inbox={:?}",
+        with_shared(&shared, |s| s.inbox.clone())
+    );
+    let (inbox, jobs, conv, activity) = with_shared(&shared, |s| {
+        (
+            s.inbox.clone(),
+            s.jobs.clone(),
+            s.conversation.clone(),
+            s.activity.clone(),
+        )
+    });
+    let rem = inbox
+        .iter()
+        .find(|i| i.body == "Minum obat")
+        .expect("pengingat tidak ada di inbox");
+    assert!(
+        rem.title.contains("Pengingat"),
+        "title pengingat: {}",
+        rem.title
+    );
+    assert!(!rem.read);
+    let rou = inbox
+        .iter()
+        .find(|i| i.body.contains("Matematika"))
+        .expect("hasil rutinitas tidak ada di inbox");
+    assert!(
+        rou.title.starts_with("Rutinitas"),
+        "title rutinitas: {}",
+        rou.title
+    );
+    assert_eq!(rou.body, "Jadwal kuliah besok: Matematika 08.00.");
+    // One-shot jobs are deleted after firing.
+    assert!(
+        wait_until(&shared, Duration::from_secs(5), |s| s.jobs.is_empty()),
+        "job sekali-jalan tidak dihapus: {:?}",
+        jobs
+    );
+    let db_jobs = db.list_jobs().expect("list jobs");
+    assert!(db_jobs.is_empty(), "job masih ada di DB: {:?}", db_jobs);
+    // Background jobs never add visible chat / TTS.
+    assert_eq!(
+        conv.len(),
+        2,
+        "job latar tidak boleh menambah chat: {:?}",
+        conv
+    );
+    assert!(
+        !activity.iter().any(|a| a.kind == ActivityKind::Tts),
+        "job latar tidak boleh memicu TTS"
+    );
+    assert!(
+        activity
+            .iter()
+            .any(|a| a.kind == ActivityKind::Job && a.title == "Pengingat masuk Inbox"),
+        "activity pengingat tidak ada"
+    );
+    assert!(
+        activity
+            .iter()
+            .any(|a| a.kind == ActivityKind::Job && a.title == "Job latar selesai"),
+        "activity job latar selesai tidak ada"
+    );
+    assert!(
+        !activity.iter().any(|a| a.kind == ActivityKind::Error),
+        "tidak boleh ada activity Error: {:?}",
+        activity
+            .iter()
+            .filter(|a| a.kind == ActivityKind::Error)
+            .collect::<Vec<_>>()
+    );
+    // Background job does not write chat messages to DB.
+    let sid = with_shared(&shared, |s| s.active_session.clone());
+    let msgs = db.recent_messages(&sid, 10).expect("messages");
+    assert_eq!(
+        msgs.len(),
+        2,
+        "pesan job latar tidak boleh masuk riwayat chat: {:?}",
+        msgs
+    );
+
+    shutdown(&tx, &root);
+}
+
+// ── extra integration tests ─────────────────────────────────────────────────
+
+/// Minimal GET-only HTTP server returning a fixed HTML body.
+struct StaticHttp {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl StaticHttp {
+    fn start(body: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind static http");
+        let port = listener.local_addr().expect("local_addr").port();
+        listener.set_nonblocking(true).ok();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let handle = thread::spawn(move || {
+            while !stop2.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for StaticHttp {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn worker_web_fetch_fallback_and_sistem_info() {
+    let html = r#"<!doctype html><html><head><title>Halaman Uji Xyrion</title><style>body{color:red}</style><script>alert('xss')</script></head><body><h1>Halo dari halaman uji</h1><p>Ini <b>paragraf</b> pertama.</p><p>Paragraf kedua.</p></body></html>"#;
+    let site = StaticHttp::start(html);
+    let fetch_url = format!("http://127.0.0.1:{}/", site.port);
+    let server = MockServer::start(move |req| {
+        if is_memory_extraction(req) {
+            return mock_final("[]");
+        }
+        if has_tool_result(req) {
+            let tr = tool_results(req).join("\n");
+            if tr.contains("Host:") && tr.contains("Memori:") && tr.contains("Disk") {
+                return mock_final("Info sistem sudah dicek.");
+            }
+            if tr.contains("Halo dari halaman uji")
+                && tr.contains("DATA TIDAK TEPERCAYA")
+                && !tr.contains("alert('xss')")
+                && !tr.contains("<script")
+                && !tr.contains("color:red")
+            {
+                return mock_final("Halaman berhasil diambil.");
+            }
+            return mock_final("(hasil tool tidak sesuai)");
+        }
+        let text = last_user_text(req);
+        if text.contains("info sistem") {
+            return mock_tool("call_sys", "sistem_info", &json!({}));
+        }
+        mock_tool("call_fetch", "web_fetch", &json!({"url": fetch_url}))
+    });
+    let (paths, root) = temp_paths("webfetch");
+    let cfg = test_config(server.port); // mcp.servers = [] -> builtin fallback path
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+
+    assert!(
+        send_and_wait(&shared, &tx, "ambil halaman web itu", 2),
+        "turn web_fetch fallback gagal"
+    );
+    let (conv, activity) = with_shared(&shared, |s| (s.conversation.clone(), s.activity.clone()));
+    assert_eq!(conv.last().unwrap().text, "Halaman berhasil diambil.");
+    assert_eq!(conv.last().unwrap().steps, vec!["web_fetch".to_string()]);
+    let web_act = activity
+        .iter()
+        .find(|a| a.kind == ActivityKind::Web && a.title == "web_fetch")
+        .expect("activity web_fetch tidak ada");
+    assert!(web_act.ok, "web_fetch fallback harus ok: {:?}", web_act);
+    let detail = web_act.detail.clone().unwrap_or_default();
+    assert!(detail.contains("Halo dari halaman uji"), "detail: {detail}");
+    assert!(
+        detail.contains("DATA TIDAK TEPERCAYA"),
+        "catatan untrusted hilang: {detail}"
+    );
+    assert!(
+        !detail.contains("<script"),
+        "script harus dibuang: {detail}"
+    );
+    assert!(
+        !detail.contains("alert('xss')"),
+        "isi script bocor: {detail}"
+    );
+
+    assert!(
+        send_and_wait(&shared, &tx, "cek info sistem", 4),
+        "turn sistem_info gagal"
+    );
+    let (conv, activity) = with_shared(&shared, |s| (s.conversation.clone(), s.activity.clone()));
+    assert_eq!(conv.last().unwrap().text, "Info sistem sudah dicek.");
+    assert_eq!(conv.last().unwrap().steps, vec!["sistem_info".to_string()]);
+    let sys_act = activity
+        .iter()
+        .find(|a| a.kind == ActivityKind::System && a.title == "sistem_info")
+        .expect("activity sistem_info tidak ada");
+    assert!(sys_act.ok, "sistem_info harus ok: {:?}", sys_act);
+    let detail = sys_act.detail.clone().unwrap_or_default();
+    assert!(detail.contains("Host:"), "detail sistem_info: {detail}");
+    assert!(detail.contains("Memori:"), "detail sistem_info: {detail}");
+    assert!(detail.contains("Baterai:"), "detail sistem_info: {detail}");
+    assert!(detail.contains("Disk"), "detail sistem_info: {detail}");
+
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn worker_start_listening_without_audio_is_handled() {
+    // The voice pipeline needs a microphone + Whisper model; on machines without
+    // them the backend must report an Error activity + toast and return to Idle.
+    let server = MockServer::start(|_req| mock_final("tidak dipakai"));
+    let (paths, root) = temp_paths("listen");
+    let cfg = test_config(server.port);
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+    let _ = tx.send(BackendMsg::StartListening);
+    let done = wait_until(&shared, Duration::from_secs(30), |s| {
+        s.state == AssistantState::Idle
+            && s.activity.iter().any(|a| {
+                matches!(
+                    a.kind,
+                    ActivityKind::Wake
+                        | ActivityKind::Stt
+                        | ActivityKind::Error
+                        | ActivityKind::Llm
+                ) && a.title != "Sesi suara dimulai"
+                    || (a.kind == ActivityKind::Error)
+            })
+    });
+    assert!(
+        done,
+        "StartListening tidak selesai / state tidak kembali ke Idle"
+    );
+    let (state, activity, toasts, conv) = with_shared(&shared, |s| {
+        (
+            s.state,
+            s.activity.clone(),
+            s.toasts.clone(),
+            s.conversation.clone(),
+        )
+    });
+    assert_eq!(state, AssistantState::Idle, "state harus kembali Idle");
+    let wake = activity
+        .iter()
+        .find(|a| a.kind == ActivityKind::Wake && a.title == "Sesi suara dimulai")
+        .expect("activity Wake (sesi suara dimulai) tidak ada");
+    assert!(wake.ok);
+    let errs: Vec<_> = activity
+        .iter()
+        .filter(|a| a.kind == ActivityKind::Error)
+        .collect();
+    if errs.is_empty() {
+        // Audio + Whisper available: a voice turn ran (or silence was detected).
+        eprintln!(
+            "(audio tersedia; StartListening berjalan tanpa error, {} pesan chat)",
+            conv.len()
+        );
+    } else {
+        eprintln!("StartListening error ditangani: {}", errs[0].summary);
+        assert!(
+            toasts.iter().any(|t| t.error),
+            "error StartListening harus memunculkan toast error"
+        );
+        assert!(
+            activity.iter().any(|a| a.kind == ActivityKind::Stt) || errs[0].title != "Rekam gagal",
+            "tidak ada jejak STT/error yang jelas"
+        );
+    }
+    shutdown(&tx, &root);
+}
+
+#[test]
+#[ignore = "butuh jaringan + binary MCP donsetch/bladebro"]
+fn mcp_real_servers_handshake_and_web_fetch() {
+    use crate::backend::mcp::McpManager;
+    if crate::backend::proc::resolve_binary("donsetch").is_none()
+        || crate::backend::proc::resolve_binary("bladebro").is_none()
+    {
+        eprintln!("SKIP: binary MCP donsetch/bladebro tidak lengkap");
+        return;
+    }
+    let cfg = Config::default().mcp;
+    let mut mgr = McpManager::new();
+    let tools = mgr.llm_tools(&cfg);
+    assert!(
+        mgr.is_connected("donsetch"),
+        "donsetch tidak terhubung: {:?}",
+        mgr.last_error("donsetch")
+    );
+    assert!(
+        mgr.is_connected("bladebro"),
+        "bladebro tidak terhubung: {:?}",
+        mgr.last_error("bladebro")
+    );
+    let names: Vec<String> = tools.iter().map(|t| t.llm_name.clone()).collect();
+    for n in [
+        "browser_act",
+        "browser_see",
+        "browser_run",
+        "browser_state",
+        "browser_vision",
+    ] {
+        assert!(
+            names.contains(&n.to_string()),
+            "tool MCP hilang: {n}; dapat {names:?}"
+        );
+    }
+    for t in &tools {
+        assert!(
+            t.description.chars().count() <= 501,
+            "deskripsi {} terlalu panjang: {}",
+            t.llm_name,
+            t.description.chars().count()
+        );
+        assert!(t.input_schema.get("type").and_then(|x| x.as_str()) == Some("object"));
+    }
+    assert!(
+        !names
+            .iter()
+            .any(|n| n == "web_search" || n == "web_fetch" || n == "web_crawl"),
+        "web_* builtin tidak boleh diduplikasi: {names:?}"
+    );
+    // Real call through donsetch MCP (network required).
+    let text = mgr
+        .call(
+            &cfg,
+            "donsetch",
+            "web_fetch",
+            &json!({"url": "https://example.com", "max_chars": 3000}),
+            Duration::from_secs(70),
+        )
+        .unwrap_or_else(|e| panic!("panggilan donsetch web_fetch gagal: {e}"));
+    assert!(!text.trim().is_empty(), "hasil donsetch kosong");
+    assert!(
+        text.to_ascii_lowercase().contains("example"),
+        "hasil donsetch tidak terduga: {}",
+        text.chars().take(300).collect::<String>()
+    );
+    eprintln!(
+        "donsetch web_fetch OK: {}",
+        text.chars().take(160).collect::<String>()
+    );
+    // Unknown tool routes to None.
+    assert!(mgr
+        .call_llm_tool(&cfg, "tidak_ada_tool", &json!({}), Duration::from_secs(5))
+        .is_none());
+    // Reconnect after reset (SettingsChanged drops clients).
+    mgr.reset();
+    assert!(!mgr.is_connected("donsetch"));
+    let tools2 = mgr.llm_tools(&cfg);
+    assert!(
+        mgr.is_connected("donsetch") && mgr.is_connected("bladebro"),
+        "reconnect gagal"
+    );
+    assert_eq!(tools2.len(), tools.len());
+}
+
+#[test]
+#[ignore = "butuh jaringan"]
+fn web_fallback_real_network() {
+    use crate::backend::tools::web;
+    let page = web::fallback_fetch("https://example.com").expect("fallback_fetch example.com");
+    assert!(
+        page.contains("Example Domain") || page.to_ascii_lowercase().contains("example"),
+        "halaman tidak terduga: {}",
+        page.chars().take(300).collect::<String>()
+    );
+    eprintln!(
+        "fallback_fetch OK: {}",
+        page.chars().take(160).collect::<String>()
+    );
+    match web::fallback_search("OpenAI", 3) {
+        Ok(res) => {
+            assert!(!res.trim().is_empty());
+            eprintln!(
+                "fallback_search OK: {}",
+                res.chars().take(300).collect::<String>()
+            );
+        }
+        Err(e) => eprintln!("fallback_search gagal (mungkin DuckDuckGo memblokir): {e}"),
+    }
+}
+
+#[test]
+fn worker_catatan_ingat_lupa_clipboard_tools() {
+    use std::sync::Mutex;
+    let note_id: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));
+    let note_id_handler = note_id.clone();
+    let server = MockServer::start(move |req| {
+        if is_memory_extraction(req) {
+            return mock_final("[]");
+        }
+        if has_tool_result(req) {
+            let tr = tool_results(req).join("\n");
+            let text = last_user_text(req);
+            if text.contains("lihat catatan") {
+                if tr.contains("Belanja") && tr.contains("Beli kopi") {
+                    return mock_final("Ada 1 catatan.");
+                }
+                return mock_final("(daftar catatan tidak sesuai)");
+            }
+            if text.contains("cari catatan") {
+                if tr.contains("Belanja") {
+                    return mock_final("Ketemu catatan Belanja.");
+                }
+                return mock_final("(pencarian catatan tidak sesuai)");
+            }
+            if text.contains("lupa") {
+                if tr.contains("Dihapus 1 fakta") {
+                    return mock_final("Fakta dihapus.");
+                }
+                return mock_final("(lupa tidak menghapus)");
+            }
+            if text.contains("hapus catatan") {
+                if tr.contains("dihapus") {
+                    return mock_final("Catatan dihapus.");
+                }
+                return mock_final("(hapus catatan gagal)");
+            }
+            if text.contains("clipboard") {
+                // Either a value or a clear error is fine; the tool must not panic.
+                return mock_final("Clipboard dicek.");
+            }
+            return mock_final("Selesai.");
+        }
+        let text = last_user_text(req);
+        if text.contains("lihat catatan") {
+            return mock_tool("c1", "catatan", &json!({"action": "list"}));
+        }
+        if text.contains("cari catatan") {
+            return mock_tool(
+                "c2",
+                "catatan",
+                &json!({"action": "search", "query": "kopi"}),
+            );
+        }
+        if text.contains("ingat") {
+            return mock_tool("c3", "ingat", &json!({"content": "User suka kopi hitam"}));
+        }
+        if text.contains("lupa") {
+            return mock_tool("c4", "lupa", &json!({"content": "kopi"}));
+        }
+        if text.contains("hapus catatan") {
+            let id = *note_id_handler.lock().unwrap_or_else(|p| p.into_inner());
+            return mock_tool(
+                "c5",
+                "catatan",
+                &json!({"action": "delete", "id": id.unwrap_or(1)}),
+            );
+        }
+        if text.contains("clipboard") {
+            return mock_tool("c6", "clipboard", &json!({"action": "get"}));
+        }
+        mock_tool(
+            "c0",
+            "catatan",
+            &json!({"action": "add", "title": "Belanja", "body": "Beli kopi"}),
+        )
+    });
+    let (paths, root) = temp_paths("notes");
+    let cfg = test_config(server.port);
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+    let db = Database::open(&paths.db_file()).expect("buka db");
+
+    // catatan add
+    assert!(
+        send_and_wait(&shared, &tx, "catat belanja", 2),
+        "catatan add gagal"
+    );
+    let (conv, notes) = with_shared(&shared, |s| (s.conversation.clone(), s.notes.clone()));
+    assert_eq!(conv.last().unwrap().text, "Selesai.");
+    assert_eq!(conv.last().unwrap().steps, vec!["catatan".to_string()]);
+    assert_eq!(notes.len(), 1, "shared.notes harus ter-update");
+    assert_eq!(notes[0].title, "Belanja");
+    assert_eq!(notes[0].body, "Beli kopi");
+    *note_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(notes[0].id);
+
+    // catatan list
+    assert!(
+        send_and_wait(&shared, &tx, "lihat catatan", 4),
+        "catatan list gagal"
+    );
+    let conv = with_shared(&shared, |s| s.conversation.clone());
+    assert_eq!(conv.last().unwrap().text, "Ada 1 catatan.");
+
+    // catatan search
+    assert!(
+        send_and_wait(&shared, &tx, "cari catatan kopi", 6),
+        "catatan search gagal"
+    );
+    let conv = with_shared(&shared, |s| s.conversation.clone());
+    assert_eq!(conv.last().unwrap().text, "Ketemu catatan Belanja.");
+
+    // ingat -> shared.facts + Memory activity
+    assert!(
+        send_and_wait(&shared, &tx, "tolong ingat itu", 8),
+        "ingat gagal"
+    );
+    let (facts, activity) = with_shared(&shared, |s| (s.facts.clone(), s.activity.clone()));
+    assert_eq!(facts.len(), 1, "fakta tidak tersimpan");
+    assert_eq!(facts[0].content, "User suka kopi hitam");
+    assert!(
+        activity
+            .iter()
+            .any(|a| a.kind == ActivityKind::Memory && a.title == "Fakta diingat"),
+        "activity Fakta diingat tidak ada"
+    );
+    let db_facts = db.list_facts().expect("db facts");
+    assert_eq!(db_facts.len(), 1);
+
+    // lupa by text -> removed from DB + shared
+    assert!(
+        send_and_wait(&shared, &tx, "lupa fakta kopi", 10),
+        "lupa gagal"
+    );
+    let (facts, activity) = with_shared(&shared, |s| (s.facts.clone(), s.activity.clone()));
+    assert!(
+        facts.is_empty(),
+        "fakta tidak terhapus dari shared: {:?}",
+        facts
+    );
+    assert!(
+        db.list_facts().expect("db facts").is_empty(),
+        "fakta tidak terhapus dari DB"
+    );
+    assert!(
+        activity
+            .iter()
+            .any(|a| a.kind == ActivityKind::Memory && a.title == "Fakta dihapus"),
+        "activity Fakta dihapus tidak ada"
+    );
+
+    // catatan delete -> DB + shared notes empty
+    assert!(
+        send_and_wait(&shared, &tx, "hapus catatan belanja", 12),
+        "catatan delete gagal"
+    );
+    let (conv, notes) = with_shared(&shared, |s| (s.conversation.clone(), s.notes.clone()));
+    assert_eq!(conv.last().unwrap().text, "Catatan dihapus.");
+    assert!(notes.is_empty(), "catatan tidak terhapus dari shared");
+    assert!(
+        db.list_notes().expect("db notes").is_empty(),
+        "catatan tidak terhapus dari DB"
+    );
+
+    // clipboard get: works (Wayland clipboard) or fails with a clear error; never panics.
+    assert!(
+        send_and_wait(&shared, &tx, "cek clipboard", 14),
+        "tool clipboard gagal/panic"
+    );
+    let (conv, activity) = with_shared(&shared, |s| (s.conversation.clone(), s.activity.clone()));
+    assert_eq!(conv.last().unwrap().text, "Clipboard dicek.");
+    let clip = activity
+        .iter()
+        .find(|a| a.title == "clipboard")
+        .expect("activity clipboard tidak ada");
+    let detail = clip.detail.clone().unwrap_or_default();
+    assert!(
+        detail.contains("wl-paste") || detail.contains("clipboard") || detail.contains("Clipboard"),
+        "detail clipboard tidak informatif: {detail}"
+    );
+    eprintln!("clipboard get -> ok={} summary={}", clip.ok, clip.summary);
+
+    shutdown(&tx, &root);
+}

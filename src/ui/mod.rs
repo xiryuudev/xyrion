@@ -1,0 +1,723 @@
+//! Xyrion desktop UI: holographic compact orb + full dashboard.
+//!
+//! Entry point: [`run`]. The app locks `Shared` once per frame to clone only the
+//! data the visible view needs ([`Snapshot`]), then draws everything without
+//! holding the mutex. The orb is rendered by [`orb`] (custom WGSL via wgpu, with
+//! an egui fallback), and the settings tab edits a local draft that is only
+//! written on Save.
+
+pub mod activity;
+pub mod chat;
+pub mod compact;
+pub mod dashboard;
+pub mod diff;
+pub mod inbox;
+pub mod memory;
+pub mod orb;
+pub mod overlay;
+pub mod settings;
+pub mod skills;
+pub mod theme;
+pub mod widgets;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, Stroke, Ui,
+    UiBuilder, Vec2,
+};
+use eframe::NativeOptions;
+
+use crate::config::{AppPaths, Config, UiConfig};
+use crate::i18n::{resolve, t, Lang};
+use crate::state::{
+    ActivityItem, AssistantState, BackendTx, ChatMessage, ConfirmRequest, DiffEntry, InboxItem,
+    JobInfo, MemoryFact, NoteInfo, Shared, SkillInfo, Toast, UsageStats,
+};
+
+use self::orb::{Orb, OrbFrame};
+use self::overlay::OverlayUi;
+use self::theme::Theme;
+
+// ─────────────────────────────── boot ───────────────────────────────────────
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v == "1" || v == "true" || v == "yes" || v == "on"
+        })
+        .unwrap_or(false)
+}
+
+fn screenshot_path_from_env() -> Option<String> {
+    std::env::var("XYRION_UI_SCREENSHOT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Parse `"WIDTHxHEIGHT"` into a positive size (hidden screenshot hook).
+fn parse_size(raw: &str) -> Option<(f32, f32)> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let (w, h) = lower.split_once('x')?;
+    let w: f32 = w.trim().parse().ok()?;
+    let h: f32 = h.trim().parse().ok()?;
+    if (200.0..=8000.0).contains(&w) && (200.0..=8000.0).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+fn screenshot_tab_from_env() -> Option<String> {
+    std::env::var("XYRION_UI_SCREENSHOT_TAB")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+/// Launch the GUI. Builds borderless [`NativeOptions`] from the saved config
+/// (plus the hidden screenshot test hooks) and runs eframe.
+pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String> {
+    let cfg = {
+        let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        s.config.clone()
+    };
+
+    // Hidden screenshot self-test hooks.
+    let shot_path = screenshot_path_from_env();
+    let shot_tab = screenshot_tab_from_env();
+    let shot_full = env_flag("XYRION_UI_SCREENSHOT_FULL");
+    let expanded = cfg.ui.window_mode == "full"
+        || shot_full
+        || (shot_path.is_some()
+            && shot_tab
+                .as_deref()
+                .map(|tab| tab != "chat")
+                .unwrap_or(false));
+    let mut initial_size = window_size_for(expanded, &cfg.ui);
+    // Optional hidden testing hook: override the frame size for tall/wide
+    // screenshots, e.g. XYRION_UI_SCREENSHOT_SIZE=1180x1600.
+    if let Ok(raw) = std::env::var("XYRION_UI_SCREENSHOT_SIZE") {
+        if let Some((w, h)) = parse_size(&raw) {
+            initial_size = Vec2::new(w, h);
+        }
+    }
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Xyrion")
+        .with_app_id("xyrion")
+        .with_decorations(false)
+        .with_transparent(false)
+        .with_resizable(true)
+        .with_inner_size(initial_size);
+    // The compact orb is a fixed-size floating window. Setting min == max makes
+    // tiling compositors (e.g. niri) open it floating at exactly that size.
+    // The dashboard is resizable, except in screenshot self-test mode where we
+    // pin the exact 1180×780 frame.
+    if !expanded || shot_path.is_some() {
+        viewport = viewport
+            .with_min_inner_size(initial_size)
+            .with_max_inner_size(initial_size);
+    } else {
+        viewport = viewport
+            .with_min_inner_size(Vec2::new(900.0, 600.0))
+            .with_max_inner_size(Vec2::new(10_000.0, 10_000.0));
+    }
+    if cfg.ui.always_on_top {
+        viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnTop);
+    }
+
+    let options = NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Xyrion",
+        options,
+        Box::new(move |cc| Ok(Box::new(App::new(cc, shared, tx, paths)))),
+    )
+    .map_err(|e| format!("eframe: {e}"))
+}
+
+/// Window size for compact vs dashboard mode.
+pub fn window_size_for(expanded: bool, ui: &UiConfig) -> Vec2 {
+    if expanded {
+        Vec2::new(1180.0, 780.0)
+    } else {
+        Vec2::splat(ui.compact_size.clamp(300.0, 700.0))
+    }
+}
+
+/// Switch compact ↔ dashboard, resizing the window via `ViewportCommand::InnerSize`.
+pub fn set_expanded(ctx: &egui::Context, expanded: &mut bool, target: bool, ui: &UiConfig) {
+    if *expanded == target {
+        return;
+    }
+    *expanded = target;
+    let size = window_size_for(target, ui);
+    if target {
+        // Dashboard: resizable, comfortably sized.
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(900.0, 600.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(Vec2::new(
+            10_000.0, 10_000.0,
+        )));
+    } else {
+        // Compact: fixed-size square orb (opens floating on tiling compositors).
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(size));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(size));
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+    ctx.request_repaint();
+}
+
+// ─────────────────────────────── tabs ───────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Chat,
+    Activity,
+    Skills,
+    Diff,
+    Memory,
+    Inbox,
+    Settings,
+}
+
+impl Tab {
+    pub fn from_env(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "activity" | "aktivitas" => Tab::Activity,
+            "skills" | "skill" => Tab::Skills,
+            "diff" => Tab::Diff,
+            "memory" | "memori" => Tab::Memory,
+            "inbox" => Tab::Inbox,
+            "settings" | "pengaturan" => Tab::Settings,
+            _ => Tab::Chat,
+        }
+    }
+}
+
+/// i18n key for an assistant state label.
+pub fn state_key(state: AssistantState) -> &'static str {
+    match state {
+        AssistantState::Booting => "state_booting",
+        AssistantState::Idle => "state_idle",
+        AssistantState::Listening => "state_listening",
+        AssistantState::Thinking => "state_thinking",
+        AssistantState::Executing => "state_executing",
+        AssistantState::Speaking => "state_speaking",
+        AssistantState::AwaitingConfirm => "state_awaiting_confirm",
+        AssistantState::Error => "state_error",
+        AssistantState::Offline => "state_offline",
+    }
+}
+
+fn tab_key(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Chat => "tab_chat",
+        Tab::Activity => "tab_activity",
+        Tab::Skills => "tab_skills",
+        Tab::Diff => "tab_diff",
+        Tab::Memory => "tab_memory",
+        Tab::Inbox => "tab_inbox",
+        Tab::Settings => "tab_settings",
+    }
+}
+
+// ─────────────────────────────── per-frame snapshot ─────────────────────────
+
+/// Data cloned out of `Shared` for one frame. Only the heavy slices needed by
+/// the visible view are cloned (the mutex is held for the clone only).
+pub struct Snapshot {
+    pub config: Config,
+    pub state: AssistantState,
+    pub level: f32,
+    pub status: String,
+    pub conversation: Vec<ChatMessage>,
+    pub activity: Vec<ActivityItem>,
+    pub skills: Vec<SkillInfo>,
+    pub diffs: Vec<DiffEntry>,
+    pub facts: Vec<MemoryFact>,
+    pub notes: Vec<NoteInfo>,
+    pub inbox: Vec<InboxItem>,
+    pub jobs: Vec<JobInfo>,
+    pub confirm: Option<ConfirmRequest>,
+    pub toasts: Vec<Toast>,
+    pub usage: UsageStats,
+    pub active_session: String,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Snapshot {
+    fn capture(shared: &Shared, expanded: bool, tab: Tab) -> Self {
+        let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        let mut snap = Snapshot {
+            config: s.config.clone(),
+            state: s.state,
+            level: s.level,
+            status: s.status.clone(),
+            conversation: Vec::new(),
+            activity: Vec::new(),
+            skills: Vec::new(),
+            diffs: Vec::new(),
+            facts: Vec::new(),
+            notes: Vec::new(),
+            inbox: s.inbox.clone(),
+            jobs: s.jobs.clone(),
+            confirm: s.confirm.clone(),
+            toasts: s.toasts.clone(),
+            usage: s.usage.clone(),
+            active_session: s.active_session.clone(),
+            cancel: s.cancel.clone(),
+        };
+        if expanded {
+            match tab {
+                Tab::Chat => snap.conversation = s.conversation.clone(),
+                Tab::Activity => snap.activity = s.activity.clone(),
+                Tab::Skills => snap.skills = s.skills.clone(),
+                Tab::Diff => snap.diffs = s.diffs.clone(),
+                Tab::Memory => {
+                    snap.facts = s.facts.clone();
+                    snap.notes = s.notes.clone();
+                }
+                Tab::Inbox | Tab::Settings => {}
+            }
+        }
+        snap
+    }
+}
+
+/// Immutable per-frame context shared by all panels.
+pub struct Ctx<'a> {
+    pub lang: Lang,
+    pub theme: &'a Theme,
+    pub snap: &'a Snapshot,
+    pub shared: &'a Shared,
+    pub tx: &'a BackendTx,
+    pub paths: &'a AppPaths,
+    pub orb: &'a Orb,
+    pub orb_frame: OrbFrame,
+    pub time: f32,
+}
+
+impl<'a> Ctx<'a> {
+    /// Translate a key into the current UI language.
+    pub fn t(&self, key: &str) -> &'static str {
+        t(self.lang, key)
+    }
+}
+
+// ─────────────────────────────── app ────────────────────────────────────────
+
+#[derive(Default)]
+struct ShotState {
+    path: Option<String>,
+    request_at: u64,
+    requested: bool,
+    saved: Arc<AtomicBool>,
+    close_at: u64,
+    close_sent: bool,
+    reclose_at: u64,
+    give_up_at: u64,
+    warned: bool,
+}
+
+pub struct App {
+    shared: Shared,
+    tx: BackendTx,
+    paths: AppPaths,
+    orb: Orb,
+    start: Instant,
+    frame_no: u64,
+    expanded: bool,
+    tab: Tab,
+    applied_accent: String,
+    smoothed_level: f32,
+    chat: chat::ChatUi,
+    activity: activity::ActivityUi,
+    skills: skills::SkillsUi,
+    memory: memory::MemoryUi,
+    settings: settings::SettingsUi,
+    overlay: OverlayUi,
+    shot: Option<ShotState>,
+}
+
+impl App {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        shared: Shared,
+        tx: BackendTx,
+        paths: AppPaths,
+    ) -> Self {
+        let cfg = {
+            let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+            s.repaint = Some(cc.egui_ctx.clone());
+            s.config.clone()
+        };
+
+        // Hidden screenshot test hooks.
+        let shot_path = screenshot_path_from_env();
+        let shot_tab = screenshot_tab_from_env();
+        let shot_full = env_flag("XYRION_UI_SCREENSHOT_FULL");
+        let shot = shot_path.map(|path| {
+            let request_at = std::env::var("XYRION_UI_SCREENSHOT_FRAME")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(45)
+                .max(4);
+            ShotState {
+                path: Some(path),
+                request_at,
+                requested: false,
+                saved: Arc::new(AtomicBool::new(false)),
+                close_at: 0,
+                close_sent: false,
+                reclose_at: 0,
+                give_up_at: 0,
+                warned: false,
+            }
+        });
+        let expanded = cfg.ui.window_mode == "full"
+            || shot_full
+            || (shot.is_some()
+                && shot_tab
+                    .as_deref()
+                    .map(|tab| tab != "chat")
+                    .unwrap_or(false));
+        let tab = shot_tab.as_deref().map(Tab::from_env).unwrap_or(Tab::Chat);
+
+        let theme = Theme::from_config(&cfg.ui);
+        theme.apply(&cc.egui_ctx);
+
+        // Orb: GPU shader if possible, egui-painted fallback otherwise.
+        let orb = Orb::new(cc.wgpu_render_state.as_ref());
+
+        Self {
+            shared,
+            tx,
+            paths,
+            orb,
+            start: Instant::now(),
+            frame_no: 0,
+            expanded,
+            tab,
+            applied_accent: cfg.ui.accent.clone(),
+            smoothed_level: 0.0,
+            chat: chat::ChatUi::default(),
+            activity: activity::ActivityUi::default(),
+            skills: skills::SkillsUi::default(),
+            memory: memory::MemoryUi::default(),
+            settings: settings::SettingsUi::new(&cfg),
+            overlay: OverlayUi::default(),
+            shot,
+        }
+    }
+
+    /// Hidden screenshot hook: after N frames, ask eframe for a framebuffer
+    /// screenshot, save it as PNG, then close the viewport so the process ends.
+    fn handle_screenshot(&mut self, ctx: &egui::Context) {
+        let Some(shot) = self.shot.as_mut() else {
+            return;
+        };
+        let Some(path) = shot.path.clone() else {
+            return;
+        };
+        if !shot.requested && self.frame_no >= shot.request_at {
+            shot.requested = true;
+            shot.close_at = self.frame_no + 8;
+            shot.give_up_at = self.frame_no + 600;
+            let saved = shot.saved.clone();
+            let ctx2 = ctx.clone();
+            let path2 = path.clone();
+            let cb = egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
+                let [w, h] = image.resolution();
+                let mut rgba: Vec<u8> = Vec::with_capacity(w * h * 4);
+                for px in image.pixels() {
+                    let [r, g, b, a] = px.to_srgba_unmultiplied();
+                    rgba.extend_from_slice(&[r, g, b, a]);
+                }
+                match image::RgbaImage::from_raw(w as u32, h as u32, rgba) {
+                    Some(img) => {
+                        let target = std::path::Path::new(&path2);
+                        if let Some(parent) = target.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                        }
+                        match img.save(target) {
+                            Ok(()) => eprintln!("xyrion ui: screenshot saved: {path2} ({w}x{h})"),
+                            Err(e) => eprintln!("xyrion ui: screenshot save failed: {e}"),
+                        }
+                    }
+                    None => eprintln!("xyrion ui: screenshot buffer mismatch"),
+                }
+                saved.store(true, Ordering::SeqCst);
+                ctx2.request_repaint();
+            });
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(cb));
+        }
+        if !shot.requested {
+            return;
+        }
+        let saved = shot.saved.load(Ordering::SeqCst);
+        if saved {
+            if !shot.close_sent && self.frame_no >= shot.close_at {
+                shot.close_sent = true;
+                shot.reclose_at = self.frame_no + 90;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if shot.close_sent && self.frame_no >= shot.reclose_at {
+                shot.reclose_at = self.frame_no + 90;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        } else if self.frame_no >= shot.give_up_at {
+            if !shot.warned {
+                shot.warned = true;
+                eprintln!(
+                    "xyrion ui: screenshot was not delivered in time; closing viewport anyway"
+                );
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.frame_no = self.frame_no.wrapping_add(1);
+        let now = self.start.elapsed().as_secs_f32();
+
+        // Clone what this frame needs, then release the shared lock.
+        let snap = Snapshot::capture(&self.shared, self.expanded, self.tab);
+        let lang = resolve(&snap.config.ui.language);
+        let theme = Theme::from_config(&snap.config.ui);
+        if self.applied_accent != snap.config.ui.accent {
+            theme.apply(&ctx);
+            self.applied_accent = snap.config.ui.accent.clone();
+        }
+
+        // Smooth the audio level so the orb reacts fluidly.
+        let target = snap.level.clamp(0.0, 1.0);
+        self.smoothed_level += (target - self.smoothed_level) * 0.22;
+        if (target - self.smoothed_level).abs() < 0.0015 {
+            self.smoothed_level = target;
+        }
+        let orb_frame = OrbFrame::new(
+            now,
+            snap.state,
+            orb::preset_id(&snap.config.ui.orb_preset),
+            self.smoothed_level,
+            snap.config.ui.intensity,
+            theme.accent_f32(),
+        );
+
+        let c = Ctx {
+            lang,
+            theme: &theme,
+            snap: &snap,
+            shared: &self.shared,
+            tx: &self.tx,
+            paths: &self.paths,
+            orb: &self.orb,
+            orb_frame,
+            time: now,
+        };
+
+        // ── Main content ─────────────────────────────────────────────────
+        egui::CentralPanel::no_frame()
+            .frame(Frame::NONE.fill(theme.bg))
+            .show(ui, |ui| {
+                render_top_bar(ui, &c, &mut self.expanded, self.tab);
+
+                if self.expanded {
+                    // Left sidebar.
+                    egui::Panel::left("xyrion_sidebar")
+                        .exact_size(232.0)
+                        .resizable(false)
+                        .show_separator_line(false)
+                        .frame(
+                            Frame::NONE
+                                .fill(theme.sidebar)
+                                .inner_margin(Margin::symmetric(14, 10)),
+                        )
+                        .show(ui, |ui| {
+                            dashboard::sidebar(
+                                ui,
+                                &c,
+                                &mut self.tab,
+                                &mut self.expanded,
+                                &mut self.chat,
+                            );
+                        });
+
+                    // Right content area.
+                    egui::CentralPanel::no_frame()
+                        .frame(Frame::NONE.fill(theme.bg).inner_margin(Margin {
+                            left: 22,
+                            right: 22,
+                            top: 12,
+                            bottom: 12,
+                        }))
+                        .show(ui, |ui| match self.tab {
+                            Tab::Chat => chat::show(ui, &c, &mut self.chat),
+                            Tab::Activity => activity::show(ui, &c, &mut self.activity),
+                            Tab::Skills => skills::show(ui, &c, &mut self.skills),
+                            Tab::Diff => diff::show(ui, &c),
+                            Tab::Memory => memory::show(ui, &c, &mut self.memory),
+                            Tab::Inbox => inbox::show(ui, &c),
+                            Tab::Settings => settings::show(ui, &c, &mut self.settings),
+                        });
+                } else {
+                    compact::show(ui, &c, &mut self.expanded, &mut self.tab);
+                }
+            });
+
+        // ── Overlays ─────────────────────────────────────────────────────
+        overlay::toasts(&ctx, &c, self.expanded);
+        overlay::confirm_modal(&ctx, &c, &mut self.overlay);
+
+        // ── Screenshot hook + animation ──────────────────────────────────
+        drop(c);
+        drop(theme);
+        drop(snap);
+        self.handle_screenshot(&ctx);
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Match the shader / theme background (#05090f) in sRGB gamma space.
+        [5.0 / 255.0, 9.0 / 255.0, 15.0 / 255.0, 1.0]
+    }
+}
+
+// ─────────────────────────────── top bar ────────────────────────────────────
+
+/// Custom draggable top bar with brand, tab/status info and window controls.
+fn render_top_bar(ui: &mut Ui, c: &Ctx, expanded: &mut bool, tab: Tab) {
+    let theme = c.theme;
+    let lang = c.lang;
+    let snap = c.snap;
+    let width = ui.available_width();
+    let bar_h = if *expanded { 42.0 } else { 34.0 };
+    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(width, bar_h), egui::Sense::hover());
+
+    // Bottom hairline.
+    ui.painter().hline(
+        bar_rect.x_range(),
+        bar_rect.bottom() - 0.5,
+        Stroke::new(1.0, theme::with_alpha(theme.border, 0.55)),
+    );
+
+    // Drag area: everything left of the window controls.
+    let controls_w = if *expanded { 176.0 } else { 170.0 };
+    let drag_rect = egui::Rect::from_min_max(
+        bar_rect.min,
+        egui::pos2(
+            (bar_rect.max.x - controls_w).max(bar_rect.min.x + 48.0),
+            bar_rect.max.y,
+        ),
+    );
+    let drag = ui.interact(
+        drag_rect,
+        ui.scope_id().with("xyrion_topbar_drag"),
+        egui::Sense::click_and_drag(),
+    );
+    if drag.drag_started() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    if drag.double_clicked() {
+        set_expanded(ui.ctx(), expanded, !*expanded, &snap.config.ui);
+    }
+    if drag.hovered() && !drag.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+
+    let inner = bar_rect.shrink2(Vec2::new(12.0, 4.0));
+    let mut cui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    cui.spacing_mut().item_spacing.x = 8.0;
+
+    // Brand + state dot.
+    let sc = theme.state_color(snap.state);
+    widgets::dot(&mut cui, sc, 11.0);
+    cui.add(
+        Label::new(
+            RichText::new("XYRION")
+                .size(12.5)
+                .strong()
+                .color(theme.text)
+                .extra_letter_spacing(2.6),
+        )
+        .selectable(false),
+    );
+
+    if *expanded {
+        cui.add(Label::new(RichText::new("/").size(11.5).color(theme.faint)).selectable(false));
+        cui.add(
+            Label::new(
+                RichText::new(t(lang, tab_key(tab)))
+                    .size(12.0)
+                    .color(theme.muted),
+            )
+            .selectable(false),
+        );
+        cui.add(Label::new(RichText::new("·").size(11.5).color(theme.faint)).selectable(false));
+        dashboard::state_strip(&mut cui, c);
+    }
+
+    // Right-side window controls.
+    cui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        // Close.
+        if widgets::icon_button(ui, theme, "×", c.t("close_window")).clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // Minimize.
+        if widgets::icon_button(ui, theme, "—", c.t("minimize")).clicked() {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        // Expand / collapse toggle.
+        let label = if *expanded {
+            format!("‹ {}", c.t("collapse"))
+        } else {
+            format!("{} ›", c.t("expand"))
+        };
+        let toggle = egui::Button::new(RichText::new(label).size(11.5).color(if *expanded {
+            theme.muted
+        } else {
+            theme.accent_bright
+        }))
+        .fill(if *expanded {
+            Color32::TRANSPARENT
+        } else {
+            theme.accent_soft
+        })
+        .stroke(Stroke::new(
+            1.0,
+            if *expanded {
+                theme.border
+            } else {
+                theme.accent_border
+            },
+        ))
+        .corner_radius(CornerRadius::same(7))
+        .min_size(Vec2::new(0.0, 26.0));
+        let tip = if *expanded {
+            c.t("btn_dashboard_tip")
+        } else {
+            c.t("btn_dashboard_tip")
+        };
+        if ui.add(toggle).on_hover_text(tip).clicked() {
+            set_expanded(ui.ctx(), expanded, !*expanded, &snap.config.ui);
+        }
+    });
+}
