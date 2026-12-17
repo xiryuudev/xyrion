@@ -296,7 +296,10 @@ fn selftest_checks_pass_in_temp_dir() {
 fn job_time_helpers() {
     use crate::backend::tools::jobs::{format_local, next_occurrence, parse_at};
     let dt = parse_at("2026-12-17T15:30:00+07:00").expect("rfc3339");
-    assert_eq!(format_local(&dt), "2026-12-17 15:30:00");
+    let utc = parse_at("2026-12-17T08:30:00Z").expect("utc rfc3339");
+    // Instants with an explicit offset format identically in whatever the host
+    // timezone is (CI runners are UTC; the dev machine is UTC+7).
+    assert_eq!(format_local(&dt), format_local(&utc));
     let dt2 = parse_at("2026-12-17 15:30:00").expect("local datetime");
     assert_eq!(format_local(&dt2), "2026-12-17 15:30:00");
     let dt3 = parse_at("2026-12-17").expect("date only");
