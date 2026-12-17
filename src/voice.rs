@@ -3003,6 +3003,17 @@ pub fn sanitize_for_tts(text: &str) -> String {
 // Wake-word listener: VAD-gated Whisper tiny + fuzzy phrase match
 // ---------------------------------------------------------------------------
 
+/// Hidden debugging aid: `XYRION_WAKE_DEBUG=1 xyrion` logs wake capture VAD
+/// levels and Whisper transcripts to stderr without changing behavior.
+fn wake_debug() -> bool {
+    std::env::var("XYRION_WAKE_DEBUG")
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v == "1" || v == "true" || v == "yes" || v == "on"
+        })
+        .unwrap_or(false)
+}
+
 fn wake_words(s: &str) -> Vec<String> {
     s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -3070,7 +3081,11 @@ pub fn matches_wake_phrase(transcript: &str, phrase: &str, threshold: f32) -> bo
             continue;
         }
         for win in t.windows(size) {
+            let candidate = win.join("");
+            let sim = word_similarity(&candidate, &p_join);
             if size == p.len() {
+                // Every phrase word must be reasonably similar, so a phrase like
+                // "hey jarvis" cannot ride on the matching "hey" alone.
                 let all_ok = p
                     .iter()
                     .zip(win.iter())
@@ -3078,9 +3093,19 @@ pub fn matches_wake_phrase(transcript: &str, phrase: &str, threshold: f32) -> bo
                 if !all_ok {
                     continue;
                 }
+            } else if size == 1 && p.len() > 1 {
+                // Whisper sometimes merges the whole phrase into one token
+                // ("heyziryuu"); accept only a close whole-utterance match.
+                if sim < threshold.max(0.75) {
+                    continue;
+                }
+            } else {
+                // Extra/missing words: the first word must still match, which
+                // rejects unrelated phrases that merely start with "hey".
+                if word_similarity(&win[0], &p[0]) < 0.70 {
+                    continue;
+                }
             }
-            let candidate = win.join("");
-            let sim = word_similarity(&candidate, &p_join);
             if sim > best {
                 best = sim;
             }
@@ -3182,17 +3207,28 @@ fn capture_wake_segment(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f32>
     stream
         .play()
         .map_err(|e| format!("wake: could not start capture: {e}"))?;
+    if wake_debug() {
+        eprintln!(
+            "xyrion wake: listening on input={:?} format={:?} channels={} rate={}",
+            audio.input_device, sample_format, channels, input_rate
+        );
+    }
 
     let threshold = if audio.vad_threshold.is_finite() {
         audio.vad_threshold.clamp(0.001, 1.0)
     } else {
         0.02
     };
-    let silence_ms = audio.silence_ms;
+    // Wake phrases often contain a short pause between words ("hey ... xiryuu");
+    // use a longer hangover than normal dictation so the whole phrase stays in
+    // one segment (the next turn's transcription blocks capture briefly).
+    let silence_ms = audio.silence_ms.max(1_500);
     let started = Instant::now();
     let mut has_speech = false;
+    let mut speech_started: Option<Instant> = None;
     let mut last_speech = started;
     let mut processed = 0usize;
+    let mut max_rms = 0.0f32;
     let mut stop_reason: Option<bool> = None; // Some(true) = segment captured
 
     while stop_reason.is_none() {
@@ -3213,7 +3249,13 @@ fn capture_wake_segment(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f32>
         };
         processed = total;
         let now = Instant::now();
+        if rms > max_rms {
+            max_rms = rms;
+        }
         if rms > threshold {
+            if speech_started.is_none() {
+                speech_started = Some(now);
+            }
             has_speech = true;
             last_speech = now;
         }
@@ -3227,8 +3269,12 @@ fn capture_wake_segment(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f32>
         }
         let elapsed_ms = now.duration_since(started).as_millis() as u64;
         if has_speech {
+            // Cap the spoken part (not the waiting-for-speech time before it).
+            let speech_ms = speech_started
+                .map(|t| now.duration_since(t).as_millis() as u64)
+                .unwrap_or(0);
             if now.duration_since(last_speech).as_millis() as u64 >= silence_ms
-                || elapsed_ms >= 4_000
+                || speech_ms >= 4_500
             {
                 stop_reason = Some(true);
             }
@@ -3237,6 +3283,16 @@ fn capture_wake_segment(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f32>
         }
     }
     drop(stream);
+    if wake_debug() {
+        eprintln!(
+            "xyrion wake: segment stop={:?} elapsed={}ms max_rms={:.4} threshold={:.4} speech={}",
+            stop_reason,
+            started.elapsed().as_millis(),
+            max_rms,
+            threshold,
+            has_speech
+        );
+    }
     if stop_reason != Some(true) || !has_speech {
         return Ok(Vec::new());
     }
@@ -3286,17 +3342,36 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
         warned = false;
         match capture_wake_segment(&shared, &audio) {
             Ok(samples) if !samples.is_empty() => {
-                if let Ok(text) = transcribe_wake_model(&model, &samples) {
-                    let phrase = audio.wake_phrase.as_str();
-                    let threshold = audio.wake_threshold;
-                    if matches_wake_phrase(&text, phrase, threshold) {
-                        let _ = tx.send(BackendMsg::WakeDetected);
-                        std::thread::sleep(Duration::from_millis(300));
+                let phrase = audio.wake_phrase.as_str();
+                let threshold = audio.wake_threshold;
+                match transcribe_wake_model(&model, &samples) {
+                    Ok(text) => {
+                        let matched = matches_wake_phrase(&text, phrase, threshold);
+                        if wake_debug() {
+                            eprintln!(
+                                "xyrion wake: transcript={:?} ({} samples) match={}",
+                                text,
+                                samples.len(),
+                                matched
+                            );
+                        }
+                        if matched {
+                            let _ = tx.send(BackendMsg::WakeDetected);
+                            std::thread::sleep(Duration::from_millis(300));
+                        }
+                    }
+                    Err(e) => {
+                        if wake_debug() {
+                            eprintln!("xyrion wake: transcription error: {e}");
+                        }
                     }
                 }
             }
             Ok(_) => {}
-            Err(_) => {
+            Err(e) => {
+                if wake_debug() {
+                    eprintln!("xyrion wake: capture error: {e}");
+                }
                 // No device / transient capture error: avoid a busy loop.
                 std::thread::sleep(Duration::from_millis(800));
             }
@@ -3326,8 +3401,15 @@ mod v02_tests {
         assert!(matches_wake_phrase("hey xiryuu", "hey xiryuu", 0.5));
         assert!(matches_wake_phrase("Hey Xiryuu!", "hey xiryuu", 0.5));
         assert!(matches_wake_phrase("hei xiryu", "hey xiryuu", 0.5));
+        // Real Whisper-tiny output for an edge-tts "Hey Xiryuu" sample: the
+        // name is heard as "zero you", split into three words.
+        assert!(matches_wake_phrase("Hey, zero you.", "hey xiryuu", 0.5));
+        // Whisper may merge the phrase into one token.
+        assert!(matches_wake_phrase("heyziryuu", "hey xiryuu", 0.5));
         assert!(!matches_wake_phrase("halo apa kabar", "hey xiryuu", 0.5));
         assert!(!matches_wake_phrase("hey jarvis", "hey xiryuu", 0.5));
+        assert!(!matches_wake_phrase("hey what's up", "hey xiryuu", 0.5));
+        assert!(!matches_wake_phrase("hey siri", "hey xiryuu", 0.5));
         assert!(!matches_wake_phrase("", "hey xiryuu", 0.5));
         assert!(matches_wake_phrase(
             "please hey xiryuu now",
