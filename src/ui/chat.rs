@@ -34,6 +34,22 @@ fn parse_hms(s: &str) -> Option<i64> {
     Some(h * 3600 + m * 60 + sec)
 }
 
+/// Compact token count for the chat token meter (e.g. `1.2k`, `64k`).
+fn fmt_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        let k = n as f64 / 1_000.0;
+        if k >= 100.0 {
+            format!("{k:.0}k")
+        } else {
+            format!("{k:.1}k")
+        }
+    } else {
+        n.to_string()
+    }
+}
+
 /// Seconds between a user message and the assistant reply, if plausible.
 fn reply_seconds(prev: Option<&ChatMessage>, cur: &ChatMessage) -> Option<i64> {
     let prev = prev?;
@@ -331,6 +347,23 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut ChatUi) {
                 theme.muted,
                 theme.card,
             );
+        }
+        // Token meter: last prompt size vs. the active profile's context window.
+        if let Some(used) = snap.last_prompt_tokens {
+            let context = snap
+                .config
+                .llm
+                .profiles
+                .iter()
+                .find(|p| p.name == snap.config.llm.active_profile)
+                .map(|p| p.context_window)
+                .unwrap_or(0);
+            let text = if context > 0 {
+                format!("{} / {} tok", fmt_tokens(used), fmt_tokens(context.into()))
+            } else {
+                format!("{} tok", fmt_tokens(used))
+            };
+            widgets::pill(ui, &text, theme.muted, theme.card);
         }
     });
     ui.add_space(8.0);

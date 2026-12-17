@@ -7,7 +7,7 @@ Xyrion is a native Rust desktop app: a floating hologram orb that listens with o
 - **License:** [MIT](LICENSE)
 - **Version:** 0.2.0
 
-> **Status in one paragraph.** Xyrion is Linux-first; Windows support is planned for later. Wake-word detection is now **active** and optional: a VAD-gated local Whisper `tiny` model spots the configured wake phrase (`audio.wake_enabled = true`, default phrase `hey xiryuu`) while Xyrion is idle. It is **not** openWakeWord or Porcupine — it reuses the local Whisper stack, works offline, and trades some accuracy and latency for zero extra model tooling; occasional false positives or missed phrases are possible. Xyrion starts hidden in the system tray by default when a StatusNotifier tray host is available; the wake phrase, `xyrion trigger`, or the tray menu surfaces the window. Local Piper voices are the default TTS; online `edge-tts` voices are opt-in and send the spoken text to Microsoft. Working input paths: wake word, push-to-talk via `xyrion trigger` (bind it to a niri keybind), `xyrion toggle`, the in-app **Mic** button, typed messages, and `xyrion ask "..."`. Only generic built-in skills ship in the repository; machine-specific skills (niri control, screenshot wrappers, media/app shortcuts, …) are intentionally **not** shipped and are created locally by you or the assistant.
+> **Status in one paragraph.** Xyrion is Linux-first; Windows support is planned for later. Wake-word detection is now **active** and optional: a VAD-gated local Whisper `tiny` model spots the configured wake phrase (`audio.wake_enabled = true`, default phrase `hey xiryuu`) while Xyrion is idle. It is **not** openWakeWord or Porcupine — it reuses the local Whisper stack, works offline, and trades some accuracy and latency for zero extra model tooling; occasional false positives or missed phrases are possible. Xyrion starts hidden in the system tray by default when a StatusNotifier tray host is available and window hiding is supported (on Wayland/niri this currently uses XWayland for the window so hide/reveal works; pure Wayland without XWayland opens normally and quits on ×); the wake phrase, `xyrion trigger`, or the tray menu surfaces the window. Local Piper voices are the default TTS; online `edge-tts` voices are opt-in and send the spoken text to Microsoft. Working input paths: wake word, push-to-talk via `xyrion trigger` (bind it to a niri keybind), `xyrion toggle`, the in-app **Mic** button, typed messages, and `xyrion ask "..."`. Only generic built-in skills ship in the repository; machine-specific skills (niri control, screenshot wrappers, media/app shortcuts, …) are intentionally **not** shipped and are created locally by you or the assistant.
 
 ---
 
@@ -76,10 +76,11 @@ What that means in practice:
 ### Tray and window behavior
 
 - **System tray** (StatusNotifierItem via `ksni`): when `ui.tray_enabled` is true (default) and a tray host is running, Xyrion shows a tray icon titled `Xyrion` with a menu: **Tampilkan**, **Chat Baru**, **Settings**, separator, **Keluar**.
-- **Close/minimize to tray**: with `ui.close_to_tray` / `ui.minimize_to_tray` (both default true) and a working tray, the title-bar × and minimize button hide the window instead of quitting. Xyrion keeps running (wake listener, background jobs, update checks). Turn the toggles off to make × quit or minimize behave like a normal window.
-- **Start hidden**: `ui.start_hidden` (default true) launches the window hidden in the tray. Surface it with the wake phrase, `xyrion trigger` / `xyrion toggle`, or tray → **Tampilkan**. `xyrion ask "..."` still queues the request while hidden. Set `ui.start_hidden = false` to open the window at login/launch.
+- **Close/minimize to tray**: with `ui.close_to_tray` / `ui.minimize_to_tray` (both default true), a working tray, and a display backend that can hide windows, the title-bar × and minimize button hide the window instead of quitting. Xyrion keeps running (wake listener, background jobs, update checks). Turn the toggles off to make × quit or minimize behave like a normal window.
+- **Start hidden**: `ui.start_hidden` (default true) launches the window hidden in the tray when hiding is supported. Surface it with the wake phrase, `xyrion trigger` / `xyrion toggle`, or tray → **Tampilkan**. `xyrion ask "..."` still queues the request while hidden. Set `ui.start_hidden = false` to open the window at login/launch.
+- **Wayland / niri note (XWayland)**: winit's native Wayland backend cannot hide or show toplevel windows (`set_visible` is a no-op) and niri has no minimize. To make hide-to-tray, start-hidden and wake-to-reveal work, Xyrion launches its *window* through X11 (`DISPLAY`, i.e. XWayland) when the tray is enabled and `DISPLAY` is set; the Wayland environment (`WAYLAND_DISPLAY`) is restored as soon as the window exists, so clipboard (`wl-copy`/`wl-paste`), `grim` screenshots and other helpers still use Wayland. XWayland is present by default on most niri/Plasma/GNOME Wayland sessions; on a pure Wayland session with no `DISPLAY`, Xyrion opens a visible native Wayland window and × quits (the tray icon menu, wake listener and `xyrion trigger` still work, but start-hidden is skipped and close-to-tray is disabled).
 - **Tray actions**: **Tampilkan** shows/focuses the window (compact if it was hidden; a visible dashboard stays on the dashboard and is focused); **Chat Baru** starts a new session and expands the dashboard on the Chat tab; **Settings** expands the dashboard on the Settings tab; **Keluar** shuts down cleanly (worker, MCP children, tray).
-- **Fallback**: if the tray cannot start (no StatusNotifier host, e.g. a bare niri session without a panel/waybar tray module), `tray_active` stays false: Xyrion opens normally, `start_hidden` is ignored so you are never left without a window, and close/minimize act as normal window controls. Screenshot/development hooks force the window visible as well.
+- **Fallback**: if the tray cannot start (no StatusNotifier host, e.g. a bare niri session without a panel/waybar tray module) or the window backend cannot hide, `tray_active`/hide support is false: Xyrion opens normally, `start_hidden` is ignored so you are never left without a window, and close/minimize act as normal window controls. Screenshot/development hooks force the window visible as well.
 - **Wake keeps listening while hidden**: hiding to the tray does not disable wake-word spotting; dashboard state is unchanged when woken from a visible dashboard.
 - Tray and start-hidden settings are read at launch; save them and restart Xyrion for changes to take effect.
 
@@ -106,7 +107,7 @@ What that means in practice:
 
 ### Rich chat, thinking preview, and artifact windows
 
-- **Markdown rendering** for assistant messages: headings, paragraphs with bold/italic/strikethrough/inline code, clickable `http(s)` links (opened with `xdg-open`), blockquotes, nested bullet/numbered/task lists, horizontal rules, GFM tables (styled header, wrapped cells, horizontal scroll), and fenced code blocks with a language label, syntax highlighting (syntect via `egui_extras`), a **Copy** / **Copied!** button, selectable text, horizontal scroll, and collapse for very long blocks (>25 lines). User messages stay plain text. Content is selectable and wraps inside bubbles.
+- **Markdown rendering** for assistant messages: headings, paragraphs with bold/italic/strikethrough/inline code, clickable `http(s)` links (opened with `xdg-open`), blockquotes, nested bullet/numbered/task lists, horizontal rules, GFM tables (styled header, wrapped cells, horizontal scroll), and fenced code blocks with a language label, syntax highlighting (syntect via `egui_extras`), a **Copy** / **Copied!** button, selectable text, horizontal scroll, and collapse for very long blocks (>30 lines, showing 20 with Show all). User messages stay plain text. Content is selectable and wraps inside bubbles.
 - **Mermaid diagrams**: fenced ```` ```mermaid ```` blocks are rendered natively with `mermaid-rs-renderer` → SVG → `resvg` rasterization → cached texture, shown fit-to-width with a collapsible **Source** block. If parsing/rendering fails, the original code block is shown as a fallback instead of an error.
 - **Thinking preview** (streaming reasoning): when the provider streams `reasoning_content` / `reasoning` deltas, they appear live in a collapsible panel while the model is thinking, with elapsed time. When the final answer arrives, the live panel auto-collapses and the assistant message keeps a collapsed **Thinking** section you can expand. Thinking is kept **in memory only** — it is not written to SQLite, so restored sessions show only the final replies. Non-reasoning models simply show no thinking section.
 - **Artifact windows**: the AI tool `tampilkan(title, content, format?)` (and `"show": true` in the structured final answer, which opens the `display` Markdown) opens a separate decorated, resizable OS window rendering the same Markdown/table/code/Mermaid view — multiple artifact windows can be open simultaneously. Each window has its own title (`Xyrion — <title>`), native close button, and scroll area; closing stops rendering it. `format` is `auto` | `markdown` | `mermaid` | `text` (mermaid content is wrapped in a fenced block). Artifacts also work from compact mode. Up to 50 artifacts are retained in memory for the session.
@@ -787,6 +788,10 @@ intensity = 1.0              # effect intensity
 window_mode = "compact"      # "compact" | "full" — applies on next launch
 always_on_top = true
 compact_size = 420.0         # compact orb size in px, 300–700
+tray_enabled = true          # StatusNotifierItem tray icon when a tray host exists
+close_to_tray = true         # × hides to tray instead of quitting
+minimize_to_tray = true      # — hides to tray instead of minimizing
+start_hidden = true          # launch hidden in tray (surfaced by wake/trigger/tray)
 
 [llm]
 active_profile = "deepseek"
@@ -800,9 +805,11 @@ base_url = "https://api.deepseek.com/v1"
 api_key = ""                 # empty → environment variables
 model = "deepseek-chat"
 temperature = 0.6
-max_tokens = 2048
+max_tokens = 2048            # max OUTPUT tokens (not the context window)
 supports_tools = true
 vision = false
+context_window = 0           # 0 = unknown; e.g. 128000 enables token-budget trimming
+reasoning_effort = ""        # ""/auto | low | medium | high | max (sent to provider)
 
 [audio]
 input_device = ""            # "" = system default
@@ -810,11 +817,11 @@ output_device = ""           # "" = system default
 vad_threshold = 0.02         # RMS threshold to start/continue speech
 silence_ms = 800             # stop recording after this much silence
 max_record_ms = 15000        # hard recording cap
-follow_up_ms = 6000          # reserved: planned follow-up listening window
-wake_enabled = false         # reserved: planned wake-word engine
-wake_phrase = "hey xiryuu"   # reserved: planned wake phrase
-wake_model = ""              # reserved: planned wake model path
-wake_threshold = 0.5         # reserved: planned wake threshold
+follow_up_ms = 6000          # reserved: planned follow-up listening window (no effect yet)
+wake_enabled = true          # VAD-gated Whisper-tiny wake-word listener while idle
+wake_phrase = "hey xiryuu"   # fuzzy-matched wake phrase
+wake_model = ""              # "" = ~/.local/share/xyrion/models/ggml-tiny-q5_1.bin (fallback: STT model)
+wake_threshold = 0.5         # fuzzy match threshold, 0.05–1.0
 barge_in = true              # new trigger/ask interrupts TTS; Stop always interrupts
 
 [voice]
@@ -826,7 +833,11 @@ tts_binary = "piper"         # "" or "piper" = search PATH and known dirs
 tts_model = ""               # "" = ~/.local/share/xyrion/models/piper/id_ID-news_tts-medium.onnx
 tts_speed = 1.0              # multiplier: 2.0 = twice as fast
 volume = 1.0                 # playback volume, clamped 0.0–2.0
-# language_voices = {}       # reserved: map of language code → Piper .onnx path
+default_voice = "piper:id_ID-news_tts-medium"  # piper:<name> or edge:<voice>
+edge_binary = "edge-tts"     # edge-tts CLI (searched on PATH and known dirs)
+# [voice.language_voices]   # per-language override, e.g.
+# en = "piper:en_US-lessac-medium"
+# "*" = "edge:id-ID-GadisNeural"
 
 [permissions]
 file_read = "auto"
@@ -860,16 +871,22 @@ max_prompt_facts = 50
 enabled = true
 poll_interval_ms = 500       # 100–5000
 
+[updates]
+channel = "stable"           # stable | rc | beta | alpha | nightly
+auto_check = true            # check GitHub Releases when the app starts/idles
+check_interval_hours = 6     # 1–720
+
 # [mcp] — see the MCP example above:
 # [[mcp.servers]] blocks with name, command, args, enabled, allowlist
 ```
 
 Section notes and validation:
 
-- **`[ui]`** — `orb_preset` values: `plasma`, `reactor`, `particles`. `accent` is `#rrggbb`; an invalid value falls back to `#22d3ee` in the orb until fixed. `compact_size` is clamped 300–700. `window_mode` other than `compact`/`full` is normalized to `compact`. `language` accepts `auto`, `en`, `id`.
-- **`[llm]`** — profiles are `[[llm.profiles]]` tables; the API key can be stored in the file (mode 0600) or left empty to use environment variables. `supports_tools = false` omits tools from requests (use it for models without function calling). `vision = true` enables `screenshot` image attachment. `max_tool_iterations` is clamped 1–32, `history_limit` 0–200, `request_timeout_s` 5–600.
-- **`[audio]`** — `vad_threshold` is compared against mic RMS; raise it in noisy rooms or lower it for quiet speech. Recording stops after `silence_ms` of post-speech silence or at `max_record_ms`; if no speech is detected within ~10 s, the recording is abandoned. Empty device names mean system default. `barge_in = true` lets a new trigger/ask/typed message interrupt TTS; set it to `false` to queue new input until the current speech finishes. Stop/`xyrion stop` interrupts regardless. `follow_up_ms` and the `wake_*` keys are reserved for planned features and have no effect in this build.
-- **`[voice]`** — empty model paths fall back to the default files under `~/.local/share/xyrion/models/`. `tts_binary` empty/`piper` searches `PATH`, then `~/.local/bin`, `~/.cargo/bin`, `~/.local/share/xyrion/piper-venv/bin`, and `~/.local/share/xyrion/bin`; a value containing `/` is used as an exact path. `tts_speed != 1.0` passes `--length_scale 1/speed` to Piper (with fallback to the flagless/legacy CLI if needed). `enabled = false` disables spoken replies; speech input via trigger still works.
+- **`[ui]`** — `orb_preset` values: `plasma`, `reactor`, `particles`. `accent` is `#rrggbb`; an invalid value falls back to `#22d3ee` in the orb until fixed. `compact_size` is clamped 300–700. `window_mode` other than `compact`/`full` is normalized to `compact`. `language` accepts `auto`, `en`, `id`. Tray keys: `tray_enabled` (default true), `close_to_tray`, `minimize_to_tray`, `start_hidden` (defaults true; `start_hidden` only has an effect when a tray host registered successfully — otherwise the window opens normally).
+- **`[llm]`** — profiles are `[[llm.profiles]]` tables; the API key can be stored in the file (mode 0600) or left empty to use environment variables. `supports_tools = false` omits tools from requests (use it for models without function calling). `vision = true` enables `screenshot` image attachment. `max_tokens` is the maximum **output** token reservation; `context_window = 0` means unknown (no token-budget trimming) and `reasoning_effort` is only sent when non-empty and not `auto`. `max_tool_iterations` is clamped 1–32, `history_limit` 0–200, `request_timeout_s` 5–600.
+- **`[audio]`** — `vad_threshold` is compared against mic RMS; raise it in noisy rooms or lower it for quiet speech. Recording stops after `silence_ms` of post-speech silence or at `max_record_ms`; if no speech is detected within ~10 s, the recording is abandoned. Empty device names mean system default. `barge_in = true` lets a new trigger/ask/typed message interrupt TTS; set it to `false` to queue new input until the current speech finishes. Stop/`xyrion stop` interrupts regardless. `follow_up_ms` is reserved for planned multi-turn follow-up listening and has no effect yet. `wake_enabled` (default true) activates the VAD-gated `ggml-tiny-q5_1.bin` wake listener while idle; `wake_phrase` is fuzzy-matched with `wake_threshold` (0.05–1.0); `wake_model` overrides the tiny model path (falling back to the STT model).
+- **`[voice]`** — empty model paths fall back to the default files under `~/.local/share/xyrion/models/`. `tts_binary` empty/`piper` searches `PATH`, then `~/.local/bin`, `~/.cargo/bin`, `~/.local/share/xyrion/piper-venv/bin`, and `~/.local/share/xyrion/bin`; a value containing `/` is used as an exact path. `tts_speed != 1.0` passes `--length_scale 1/speed` to Piper (with fallback to the flagless/legacy CLI if needed). `enabled = false` disables spoken replies; speech input via trigger still works. `default_voice` and `language_voices` select the active provider/voice (`piper:<name>` or `edge:<voice>`); when `default_voice` is empty the legacy `tts_model` Piper path is used. `edge_binary` locates the `edge-tts` CLI for online voices.
+- **`[updates]`** — `channel` is `stable`, `rc`, `beta`, `alpha`, or `nightly`; `auto_check` enables checks at startup and every `check_interval_hours` (clamped 1–720) while idle. Updates are installed only from the tarball asset (`xyrion-linux-x86_64.tar.gz`) and require a writable executable and network; `.deb`/AppImage installs are updated through the package manager/AppImage instead (see [CI, releases & updates](#ci-releases--updates)).
 - **`[permissions]`** — each value is `"auto"`, `"confirm"`, or `"block"`. See [Tools & permissions](#tools--permissions).
 - **`[workspace]`** — paths in `sensitive_paths` are expanded (`~`); add or remove entries in Settings → Workspace. `root` is where relative paths resolve and where bash runs unless a command changes directory; it defaults to your home.
 - **`[skills]`** — `timeout_s` is the fallback when a manifest's `timeout_s` is 0/missing; manifests default to 15 and are clamped 1–120. `auto_create`/`auto_update` are honoured when `skill_manage` is Auto.
@@ -976,7 +993,7 @@ To reset safely: quit Xyrion, then for example `mv ~/.config/xyrion/skills ~/.co
 
   If this works but Xyrion is silent, check **Settings → Voice → TTS binary**, output device, and `volume`; check Activity for `TTS gagal`. If `cpal` playback fails, Xyrion falls back to `pw-play`/`paplay`/`aplay`; install one of them (PipeWire usually provides `pw-play`).
 - Audio device issues: choose the output in Settings; cpal errors mention the device. Bluetooth/pipewire device switching can require reselecting or restarting the app.
-- `voice.language_voices` is reserved and not consumed yet; for now the active voice is `voice.tts_model`.
+- With multiple voices, the reply's structured `lang` selects the voice: full tag → two-letter prefix → `"*"` → `voice.default_voice`; if `default_voice` is empty, the legacy `voice.tts_model` Piper file is used. Check **Settings → Voice** for catalog entries, installed status, and the Download buttons (News TTS / Indo Goreng / English voices). Online `edge:*` voices also require `ffmpeg` and an internet connection; if `edge-tts` is missing, Xyrion falls back to the configured Piper voice only if you switch the selection — download/select a local voice if you need offline speech.
 
 ### LLM / API errors
 
@@ -1061,15 +1078,15 @@ Contributions: keep changes focused, run `cargo check` and `cargo test` before o
 
 Near-term (planned or explicitly deferred):
 
-- **Wake-word detection**: an openWakeWord-style engine plus a separately trained model, with `audio.wake_enabled`, `wake_phrase`, `wake_model`, and `wake_threshold` wired up; local wake-word training tooling/instructions.
-- **Follow-up window**: wire `audio.follow_up_ms` for multi-turn follow-up listening (currently reserved), and clarify the existing `audio.barge_in` setting with explainer text in Settings.
+- **Follow-up window**: wire `audio.follow_up_ms` for multi-turn follow-up listening (currently reserved), and clarify `audio.barge_in` with explainer text in Settings.
+- **Wake-word engine upgrade**: the current wake path is VAD-gated Whisper tiny + fuzzy matching (no extra runtime/model); a dedicated wake-word model (e.g. openWakeWord/Porcupine-style) could reduce latency and false wakes later.
+- **Streaming final answers**: thinking/reasoning streams live today, but final answers are shown whole so speech and `display` stay consistent; incremental answer streaming + incremental TTS is future work.
 - **Windows support** (later; Xyrion is Linux-first).
 - **Approval UX**: voice answers ("ya"/"tidak") to approval prompts and showing file diffs inline in the approval modal; background jobs already cannot prompt.
 - **Desktop notifications**: optional `notify-send` notifications (with per-job sound) for Inbox items; today notifications are in-app toasts + Inbox badges.
-- **Onboarding and model management**: first-run wizard (API key test, model download progress, mic test), in-app model downloader/manager, config export/import.
+- **Onboarding and model management**: first-run wizard (API key test, mic test), in-app Whisper model downloader (Piper voices + tiny wake model are downloadable in Settings today), config export/import.
 - **Usage and observability**: per-profile/per-period token statistics (totals exist today), persistent diff/rollback history across restarts, Activity search/export.
-- **Streaming**: streamed LLM responses and incremental TTS.
-- **Per-language voices**: wire `voice.language_voices` for multi-language Piper voices.
+- **Update channels**: auto-update currently covers the tarball layout; `.deb`/AppImage packages rely on their own package/AppImage update flow.
 
 By design, machine-specific skills (niri control, screen-look recipes, media/app shortcuts) stay local to each machine and are not planned for the repository; the generic built-ins and the auto-skill system are the portable foundation.
 

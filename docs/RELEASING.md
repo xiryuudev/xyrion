@@ -11,7 +11,7 @@ The workflows live in `.github/workflows/`; packaging is implemented in `scripts
 | Workflow | File | Triggers | What it does |
 |---|---|---|---|
 | **CI** | `.github/workflows/ci.yml` | `pull_request`, `workflow_dispatch` | Format check, clippy, tests. No release or upload. |
-| **Release and Nightly** | `.github/workflows/release.yml` | Push to `main`, push of a `v*` tag, `workflow_dispatch` | Format check, tests, release build, Linux packaging, upload workflow artifacts, publish/update the GitHub release. |
+| **Release and Nightly** | `.github/workflows/release.yml` | Push to `main`, push of a `dev/*` branch, push of a `v*` tag, `workflow_dispatch` | Format check, tests, release build, Linux packaging, upload workflow artifacts, publish/update the GitHub release (not for `dev/*`). |
 
 Both run on `ubuntu-22.04` with the same system build dependencies (clang, cmake, pkg-config, ALSA, Wayland, X11, xkbcommon headers) and Rust stable.
 
@@ -54,7 +54,8 @@ The workflow decides the release identity from the Git ref:
 
 | Trigger / ref | Release tag | Version baked into the binary | GitHub release | Notes |
 |---|---|---|---|---|
-| Push to `main` (or `workflow_dispatch` on a branch) | `nightly` | `<Cargo.toml version>-nightly.<GITHUB_RUN_NUMBER>` (e.g. `0.2.0-nightly.123`) | Title `Xyrion Nightly`, **prerelease**, moving `nightly` tag | Replaces the previous `nightly` release and assets. |
+| Push to `main` (or `workflow_dispatch` on `main`) | `nightly` | `<Cargo.toml version>-nightly.<GITHUB_RUN_NUMBER>` (e.g. `0.2.0-nightly.123`) | Title `Xyrion Nightly`, **prerelease**, moving `nightly` tag | Replaces the previous `nightly` release and assets. |
+| Push to `dev/*` (or `workflow_dispatch` on such a branch) | none (no release) | `<Cargo.toml version>-dev.<GITHUB_RUN_NUMBER>` | **not published** | Development builds for testing branches: tests + release build + packaging run and `dist/*` is uploaded as the workflow artifact `xyrion-linux-<build_version>`; the publish step is skipped and no tag/release is touched. |
 | Tag `vX.Y.Z-alpha.N` | `vX.Y.Z-alpha.N` | `X.Y.Z-alpha.N` | Title `Xyrion X.Y.Z-alpha.N`, **prerelease** | Tag without the leading `v`. |
 | Tag `vX.Y.Z-beta.N` | `vX.Y.Z-beta.N` | `X.Y.Z-beta.N` | Title `Xyrion X.Y.Z-beta.N`, **prerelease** | Same. |
 | Tag `vX.Y.Z-rc.N` | `vX.Y.Z-rc.N` | `X.Y.Z-rc.N` | Title `Xyrion X.Y.Z-rc.N`, **prerelease** | Same. |
@@ -114,6 +115,22 @@ Additional packaging details:
 6. Optionally verify the in-app updater: install the previous version, open **Settings → Updates**, pick the matching channel, **Check now**, then **Install & restart**.
 
 Nightly releases need no tagging: push (or merge) to `main` and the workflow replaces the `nightly` prerelease. Because the `nightly` tag is deleted and recreated, local clones that fetched it need `git fetch --tags --force`.
+
+### Testing a development branch (`dev/*`)
+
+Push a `dev/*` branch (or open a PR from it). The release workflow builds and packages everything but **skips publishing**, so `main` and the `nightly` release stay untouched. Download the CI-built artifacts from the run:
+
+```bash
+RUN=$(gh run list --workflow release.yml --branch dev/v0.2 --limit 1 --json databaseId --jq '.[0].databaseId')
+gh run watch "$RUN" --exit-status
+mkdir -p /tmp/xyrion-dev && gh run download "$RUN" -D /tmp/xyrion-dev
+DIST=$(find /tmp/xyrion-dev -name 'xyrion-linux-x86_64.tar.gz' -printf '%h\n' | head -1)
+(cd "$DIST" && sha256sum -c SHA256SUMS --ignore-missing)
+tar -xzf "$DIST/xyrion-linux-x86_64.tar.gz" -C /tmp/xyrion-dev
+install -Dm755 /tmp/xyrion-dev/xyrion-linux-x86_64/xyrion ~/.local/bin/xyrion
+```
+
+(`gh run download` needs the `gh` CLI authenticated against `xiryuudev/xyrion`; artifacts are also listed on the run's page for browser download.) Once the branch is green locally/CI, merge it into `main` or tag a release as usual.
 
 ---
 

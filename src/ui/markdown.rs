@@ -474,9 +474,6 @@ fn parse_inlines(events: &[Event<'_>], idx: &mut usize, depth: usize) -> Vec<Inl
                 out.push(Inline::Image(alt));
             }
             Event::Start(_) | Event::End(_) | Event::Rule => break,
-            _ => {
-                *idx += 1;
-            }
         }
     }
     out
@@ -1427,7 +1424,16 @@ fn render_mermaid(ctx: &egui::Context, src: &str, key: u64) -> Option<(egui::Tex
 
 /// Rasterise Mermaid source to a premultiplied RGBA image plus its natural size.
 fn rasterize_mermaid(src: &str) -> Option<(egui::ColorImage, Vec2)> {
-    let svg = mermaid_rs_renderer::render(src).ok()?;
+    // Use the renderer's dark theme and match the Xyrion panel background so
+    // diagrams blend into the chat/artifact surfaces instead of a white box.
+    let mut theme = mermaid_rs_renderer::Theme::dark();
+    theme.background = "#0d141b".to_string();
+    theme.cluster_background = "#0f1c25".to_string();
+    let options = mermaid_rs_renderer::RenderOptions {
+        theme,
+        ..Default::default()
+    };
+    let svg = mermaid_rs_renderer::render_with_options(src, options).ok()?;
     let tree = {
         let mut options = resvg::usvg::Options::default();
         options.font_family = "sans-serif".to_string();

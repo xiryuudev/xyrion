@@ -95,6 +95,24 @@ pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String>
     let shot_path = screenshot_path_from_env();
     let shot_tab = screenshot_tab_from_env();
     let shot_full = env_flag("XYRION_UI_SCREENSHOT_FULL");
+
+    // winit's Wayland backend cannot hide/show toplevel windows (`set_visible`
+    // is a no-op), which breaks hide-to-tray and start-hidden. When the tray is
+    // enabled and an X server (XWayland) is available, run the window through
+    // X11 so hide/reveal works; the original Wayland environment is restored as
+    // soon as the window/event loop exists (so clipboard/screenshot helpers
+    // still talk to Wayland).
+    let saved_wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let saved_wayland_socket = std::env::var("WAYLAND_SOCKET").ok();
+    let wayland_present = saved_wayland_display.is_some() || saved_wayland_socket.is_some();
+    let force_x11 = cfg.ui.tray_enabled
+        && shot_path.is_none()
+        && wayland_present
+        && std::env::var_os("DISPLAY").is_some();
+    if force_x11 {
+        std::env::remove_var("WAYLAND_DISPLAY");
+        std::env::remove_var("WAYLAND_SOCKET");
+    }
     let expanded = cfg.ui.window_mode == "full"
         || shot_full
         || (shot_path.is_some()
@@ -136,7 +154,8 @@ pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String>
     }
 
     let tray = tray::TrayState::spawn(cfg.ui.tray_enabled && shot_path.is_none());
-    let start_hidden = tray.active && cfg.ui.start_hidden && shot_path.is_none();
+    let hide_supported = !wayland_present || force_x11;
+    let start_hidden = tray.active && cfg.ui.start_hidden && shot_path.is_none() && hide_supported;
     if start_hidden {
         viewport = viewport.with_visible(false);
     }
@@ -150,6 +169,14 @@ pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String>
         "Xyrion",
         options,
         Box::new(move |cc| {
+            // The event loop/window already exist at this point; restore the
+            // Wayland variables for child processes (grim, wl-copy, ...).
+            if let Some(value) = saved_wayland_display.as_deref() {
+                std::env::set_var("WAYLAND_DISPLAY", value);
+            }
+            if let Some(value) = saved_wayland_socket.as_deref() {
+                std::env::set_var("WAYLAND_SOCKET", value);
+            }
             Ok(Box::new(App::new(
                 cc,
                 shared,
@@ -157,6 +184,7 @@ pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String>
                 paths,
                 tray,
                 start_hidden,
+                hide_supported,
             )))
         }),
     )
@@ -386,6 +414,7 @@ pub struct App {
     shot: Option<ShotState>,
     tray: tray::TrayState,
     hidden: bool,
+    hide_supported: bool,
     quitting: bool,
     last_show_request: u64,
     minimized_prev: bool,
@@ -400,6 +429,7 @@ impl App {
         paths: AppPaths,
         tray: tray::TrayState,
         hidden: bool,
+        hide_supported: bool,
     ) -> Self {
         let cfg = {
             let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -464,6 +494,7 @@ impl App {
             shot,
             tray,
             hidden,
+            hide_supported,
             quitting: false,
             last_show_request: 0,
             minimized_prev: false,
@@ -612,7 +643,11 @@ impl eframe::App for App {
         }
         if self.shot.is_none() {
             if ctx.input(|i| i.viewport().close_requested()) {
-                if self.quitting || !self.tray.active || !snap.config.ui.close_to_tray {
+                if self.quitting
+                    || !self.tray.active
+                    || !self.hide_supported
+                    || !snap.config.ui.close_to_tray
+                {
                     if !self.quitting {
                         self.quitting = true;
                         let _ = self.tx.send(BackendMsg::Shutdown);
@@ -623,7 +658,11 @@ impl eframe::App for App {
                     self.hide_to_tray(&ctx);
                 }
             }
-            if self.tray.active && snap.config.ui.minimize_to_tray && !self.hidden {
+            if self.tray.active
+                && self.hide_supported
+                && snap.config.ui.minimize_to_tray
+                && !self.hidden
+            {
                 let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
                 if minimized && !self.minimized_prev {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -663,10 +702,18 @@ impl eframe::App for App {
         };
 
         // ── Main content ─────────────────────────────────────────────────
+        let hide_request = std::cell::Cell::new(false);
         egui::CentralPanel::no_frame()
             .frame(Frame::NONE.fill(theme.bg))
             .show(ui, |ui| {
-                render_top_bar(ui, &c, &mut self.expanded, self.tab);
+                render_top_bar(
+                    ui,
+                    &c,
+                    &mut self.expanded,
+                    self.tab,
+                    self.tray.active && self.hide_supported,
+                    &hide_request,
+                );
 
                 if self.expanded {
                     // Left sidebar.
@@ -717,14 +764,22 @@ impl eframe::App for App {
 
         // ── Artifact windows + screenshot hook + animation ───────────────
         drop(c);
+        if hide_request.get() {
+            self.hide_to_tray(&ctx);
+        }
         self.artifacts
             .show(&ctx, &self.shared, &snap.artifacts, &theme);
         drop(theme);
         drop(snap);
         self.handle_screenshot(&ctx);
         if self.hidden {
+            // eframe shows the root window once after the first painted frame;
+            // re-hide it every frame while hidden (no-op on native Wayland).
+            if self.tray.active && self.hide_supported {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
-            ctx.request_repaint_after(Duration::from_millis(50));
+            ctx.request_repaint_after(Duration::from_millis(100));
         } else {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -739,7 +794,14 @@ impl eframe::App for App {
 // ─────────────────────────────── top bar ────────────────────────────────────
 
 /// Custom draggable top bar with brand, tab/status info and window controls.
-fn render_top_bar(ui: &mut Ui, c: &Ctx, expanded: &mut bool, tab: Tab) {
+fn render_top_bar(
+    ui: &mut Ui,
+    c: &Ctx,
+    expanded: &mut bool,
+    tab: Tab,
+    can_hide: bool,
+    hide_request: &std::cell::Cell<bool>,
+) {
     let theme = c.theme;
     let lang = c.lang;
     let snap = c.snap;
@@ -821,10 +883,15 @@ fn render_top_bar(ui: &mut Ui, c: &Ctx, expanded: &mut bool, tab: Tab) {
         if widgets::icon_button(ui, theme, "×", c.t("close_window")).clicked() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        // Minimize.
+        // Minimize: hide to tray when enabled (X11-compatible, works under
+        // niri where native minimize is unavailable), else request minimize.
         if widgets::icon_button(ui, theme, "—", c.t("minimize")).clicked() {
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            if can_hide && snap.config.ui.minimize_to_tray {
+                hide_request.set(true);
+            } else {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
         }
         // Expand / collapse toggle.
         let label = if *expanded {
