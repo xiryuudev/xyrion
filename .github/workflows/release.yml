@@ -21,6 +21,10 @@ jobs:
       XYRION_GIT_SHA: ${{ github.sha }}
       # Portable whisper.cpp/ggml build (no -march=native); see .cargo/config.toml.
       GGML_NATIVE: "OFF"
+      GGML_AVX512: "OFF"
+      GGML_AVX512_VBMI: "OFF"
+      GGML_AVX512_VNNI: "OFF"
+      GGML_AVX512_BF16: "OFF"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,6 +47,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
+
+      # The rust-cache key does not include build-script env vars, so an older
+      # cached whisper.cpp built with GGML_NATIVE=ON (AVX-512 code) could be
+      # reused; force a re-configure with the portable baseline flags.
+      - name: Rebuild whisper.cpp with portable CPU baseline
+        run: cargo clean -p whisper-rs-sys -p whisper-rs
 
       - name: Compute release metadata
         id: meta
