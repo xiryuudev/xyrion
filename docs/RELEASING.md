@@ -200,3 +200,7 @@ Notes:
 ### Testing the installer itself
 
 `install.sh` builds and installs from a checkout (see README → Installation). Nightly/release assets are the faster path when you only want to run a specific build.
+
+### Portable whisper builds (why `GGML_NATIVE=OFF`)
+
+`whisper-rs-sys` forwards `GGML_*` environment variables into `whisper.cpp`'s CMake. By default `whisper.cpp` sets `GGML_NATIVE=ON`, which compiles with `-march=native`; a CI binary built on an AVX-512 runner then crashes with `SIGILL` on CPUs that lack those instructions (for example AMD Ryzen desktops, which top out at AVX2). The repository therefore sets `GGML_NATIVE=OFF` in `.cargo/config.toml` and in both workflows. The resulting whisper/ggml code uses the portable AVX2/FMA/F16C baseline (AVX-512 kernels stay off), so CI artifacts run on any modern x86_64 CPU; older CPUs without AVX2 are not supported by the prebuilt artifacts (building from source on that machine with `GGML_NATIVE=OFF GGML_AVX2=OFF ...` or native settings works instead).

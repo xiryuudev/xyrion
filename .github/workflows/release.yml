@@ -19,6 +19,8 @@ jobs:
     runs-on: ubuntu-22.04
     env:
       XYRION_GIT_SHA: ${{ github.sha }}
+      # Portable whisper.cpp/ggml build (no -march=native); see .cargo/config.toml.
+      GGML_NATIVE: "OFF"
     steps:
       - uses: actions/checkout@v4
         with:

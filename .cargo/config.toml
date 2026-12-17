@@ -1,0 +1,6 @@
+# whisper-rs-sys forwards GGML_* environment variables to whisper.cpp's CMake.
+# Without this, whisper.cpp defaults to GGML_NATIVE=ON (-march=native), so CI
+# binaries built on an AVX-512 runner would crash with SIGILL on CPUs without
+# those instructions (e.g. AMD Ryzen). Build a portable AVX2/FMA/F16C baseline.
+[env]
+GGML_NATIVE = "OFF"

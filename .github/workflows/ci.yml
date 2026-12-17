@@ -11,6 +11,9 @@ jobs:
   test:
     name: Format, test, build
     runs-on: ubuntu-22.04
+    env:
+      # Portable whisper.cpp/ggml build (no -march=native); see .cargo/config.toml.
+      GGML_NATIVE: "OFF"
     steps:
       - uses: actions/checkout@v4
 
