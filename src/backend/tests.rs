@@ -866,6 +866,9 @@ fn worker_skill_create_update_and_rollback() {
 
     // 3) Rollback the update -> v1 restored on disk + in registry.
     let _ = tx.send(BackendMsg::RollbackDiff(upd_id));
+    // Wait for the complete rollback (registry reload happens before the diff
+    // entry/activity are updated in a second lock, so checking only the skill
+    // version can race on a loaded machine).
     assert!(
         wait_until(&shared, Duration::from_secs(10), |s| {
             s.skills
@@ -873,6 +876,7 @@ fn worker_skill_create_update_and_rollback() {
                 .find(|k| k.slug == "echo_test")
                 .map(|k| k.version == 1)
                 .unwrap_or(false)
+                && s.diffs.iter().any(|d| d.id == upd_id && d.rolled_back)
         }),
         "rollback update tidak mengembalikan v1"
     );
@@ -896,6 +900,12 @@ fn worker_skill_create_update_and_rollback() {
     assert!(
         wait_until(&shared, Duration::from_secs(10), |s| {
             !s.skills.iter().any(|k| k.slug == "echo_test")
+                && s.diffs.iter().any(|d| d.id == create_id && d.rolled_back)
+                && s.activity
+                    .iter()
+                    .filter(|a| a.kind == ActivityKind::File && a.title == "Rollback")
+                    .count()
+                    >= 2
         }),
         "rollback pembuatan skill tidak menghapus skill dari daftar"
     );
@@ -1910,5 +1920,455 @@ fn worker_structured_answer_artifacts_thinking_and_tampilkan() {
     assert_eq!(artifacts.len(), 2, "show=true harus menambah artifact");
     assert_eq!(artifacts[1].title, "Halo");
     assert_eq!(artifacts[1].content, "# Halo\n\nIni **jawaban** lengkap.");
+    shutdown(&tx, &root);
+}
+
+// ── assistant-requested user input / questions ─────────────────────────────
+
+#[test]
+fn input_tool_parsing_validation_and_redaction() {
+    use crate::backend::tools::input::{
+        chat_summary, parse_minta_input, parse_tanya_user, redact_for_log,
+    };
+    use crate::i18n::Lang;
+    use crate::state::{FormValue, InputAnswers, InputFieldKind, InputKind};
+    use std::collections::BTreeMap;
+
+    // Valid multi-field form.
+    let args = json!({
+        "title": "Login akun",
+        "description": "Butuh kredensial untuk masuk.",
+        "fields": [
+            {"id": "username", "label": "Username", "type": "text", "required": true},
+            {"id": "password", "label": "Password", "type": "password", "required": true, "help": "Disamarkan"},
+            {"id": "ingat", "label": "Ingat saya", "type": "checkbox", "default": "true"},
+            {"id": "paket", "label": "Paket", "type": "select", "options": ["Gratis", "Pro"], "default": "Pro"},
+            {"id": "catatan", "label": "Catatan", "type": "textarea", "required": false}
+        ]
+    });
+    let req = parse_minta_input(&args).expect("form valid");
+    assert_eq!(req.title, "Login akun");
+    let InputKind::Form { fields } = &req.kind else {
+        panic!("bukan form")
+    };
+    assert_eq!(fields.len(), 5);
+    assert_eq!(fields[1].kind, InputFieldKind::Password);
+    assert!(fields[1].is_secret());
+    assert_eq!(fields[3].options, vec!["Gratis", "Pro"]);
+    assert_eq!(fields[3].default, "Pro");
+
+    // Validation errors are actionable (model can fix the arguments).
+    let dup = json!({"title": "X", "fields": [
+        {"id": "a", "label": "A"}, {"id": "a", "label": "B"}
+    ]});
+    assert!(parse_minta_input(&dup).unwrap_err().contains("duplikat"));
+    let bad_select = json!({"title": "X", "fields": [
+        {"id": "a", "label": "A", "type": "select"}
+    ]});
+    assert!(parse_minta_input(&bad_select)
+        .unwrap_err()
+        .contains("options"));
+    let bad_type = json!({"title": "X", "fields": [
+        {"id": "a", "label": "A", "type": "file"}
+    ]});
+    assert!(parse_minta_input(&bad_type)
+        .unwrap_err()
+        .contains("tidak dikenal"));
+    let no_fields = json!({"title": "X", "fields": []});
+    assert!(parse_minta_input(&no_fields).is_err());
+    assert!(parse_minta_input(&json!({"fields": [{"id": "a", "label": "A"}]})).is_err());
+
+    // Redaction of password values for Activity/logs.
+    let secret = "s3cret!pw";
+    let content = json!({
+        "status": "submitted",
+        "title": "Login akun",
+        "kind": "form",
+        "values": {"username": "budi", "password": secret, "ingat": true, "paket": "Pro", "catatan": ""}
+    })
+    .to_string();
+    let safe = redact_for_log("minta_input", &args, &content);
+    assert!(safe.contains("••••••"), "safe={safe}");
+    assert!(safe.contains("budi"), "safe={safe}");
+    assert!(!safe.contains(secret), "password bocor ke redaksi: {safe}");
+    // Other tools are untouched.
+    assert_eq!(
+        redact_for_log("tanya_user", &args, content.as_str()),
+        content
+    );
+
+    let mut values = BTreeMap::new();
+    values.insert("username".into(), FormValue::Text("budi".into()));
+    values.insert("password".into(), FormValue::Text(secret.into()));
+    values.insert("ingat".into(), FormValue::Bool(true));
+    values.insert("paket".into(), FormValue::Text("Pro".into()));
+    values.insert("catatan".into(), FormValue::Text(String::new()));
+    let answers = InputAnswers {
+        values,
+        answers: BTreeMap::new(),
+    };
+    let summary = chat_summary(&req, &answers, Lang::Id);
+    assert!(summary.contains("Username=budi"), "summary={summary}");
+    assert!(summary.contains("Password=••••••"), "summary={summary}");
+    assert!(!summary.contains(secret), "summary bocor: {summary}");
+
+    // Question schema: recommended, multi-select, custom "Lainnya".
+    let qargs = json!({
+        "title": "Pilihan",
+        "questions": [
+            {
+                "header": "Framework",
+                "question": "Framework mana?",
+                "options": [
+                    {"label": "Rust", "description": "Cepat", "recommended": true},
+                    {"label": "Go", "description": "Sederhana"}
+                ]
+            },
+            {
+                "id": "fitur",
+                "question": "Fitur apa saja?",
+                "multi_select": true,
+                "options": [{"label": "TTS"}, {"label": "Input"}]
+            }
+        ]
+    });
+    let qreq = parse_tanya_user(&qargs).expect("questions valid");
+    let InputKind::Questions { questions } = &qreq.kind else {
+        panic!("bukan pertanyaan")
+    };
+    assert_eq!(questions.len(), 2);
+    assert_eq!(questions[0].id, "q1");
+    assert!(questions[0].options[0].recommended);
+    assert!(questions[1].multi_select);
+    assert_eq!(questions[1].id, "fitur");
+    let bad_q =
+        json!({"questions": [{"question": "Q?", "options": [{"label": "A"}, {"label": "A"}]}]});
+    assert!(parse_tanya_user(&bad_q).unwrap_err().contains("duplikat"));
+    let no_answer =
+        json!({"questions": [{"question": "Q?", "options": [], "allow_custom": false}]});
+    assert!(parse_tanya_user(&no_answer).is_err());
+}
+
+#[test]
+fn worker_minta_input_multi_field_redacts_password_in_ui_and_logs() {
+    use crate::state::{FormValue, InputAnswers, InputKind, InputResponse};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen2 = seen.clone();
+    let server = MockServer::start(move |req| {
+        if has_tool_result(req) {
+            let tr = tool_results(req).join("\n");
+            seen2.lock().unwrap().push(tr);
+            return mock_final("Berhasil masuk sebagai budi.");
+        }
+        mock_tool(
+            "call_login",
+            "minta_input",
+            &json!({
+                "title": "Login akun",
+                "description": "Aku butuh username dan password.",
+                "fields": [
+                    {"id": "username", "label": "Username", "type": "text", "required": true},
+                    {"id": "password", "label": "Password", "type": "password", "required": true},
+                    {"id": "paket", "label": "Paket", "type": "select", "options": ["Gratis", "Pro"], "default": "Pro"},
+                    {"id": "ingat", "label": "Ingat saya", "type": "checkbox", "default": "true"}
+                ]
+            }),
+        )
+    });
+    let (paths, root) = temp_paths("minta-input");
+    let mut cfg = test_config(server.port);
+    cfg.ui.language = "id".into();
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+
+    let secret = "s3cret!pw";
+    let shared_ui = shared.clone();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop_flag.clone();
+    let responder = thread::spawn(move || {
+        while !stop_clone.load(Ordering::SeqCst) {
+            let req = with_shared(&shared_ui, |s| s.input_request.clone());
+            if let Some(r) = req {
+                let InputKind::Form { fields } = &r.kind else {
+                    panic!("request bukan form");
+                };
+                assert_eq!(fields.len(), 4);
+                let mut values = BTreeMap::new();
+                values.insert("username".into(), FormValue::Text("budi".into()));
+                values.insert("password".into(), FormValue::Text(secret.into()));
+                values.insert("paket".into(), FormValue::Text("Pro".into()));
+                values.insert("ingat".into(), FormValue::Bool(true));
+                let delivered = crate::state::resolve_input(
+                    &shared_ui,
+                    r.id,
+                    InputResponse::Submitted(InputAnswers {
+                        values,
+                        answers: BTreeMap::new(),
+                    }),
+                );
+                assert!(delivered, "resolve_input gagal");
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+    });
+
+    assert!(
+        send_and_wait(&shared, &tx, "tolong login ke akunku", 3),
+        "tidak ada balasan setelah input"
+    );
+    stop_flag.store(true, Ordering::SeqCst);
+    let _ = responder.join();
+
+    // The LLM receives the real values in its tool result.
+    let tool_msgs = seen.lock().unwrap().clone();
+    assert_eq!(tool_msgs.len(), 1, "tool result tidak terkirim ke LLM");
+    let tool_json: Value = serde_json::from_str(&tool_msgs[0]).expect("tool result JSON");
+    assert_eq!(tool_json["status"], "submitted");
+    assert_eq!(tool_json["values"]["username"], "budi");
+    assert_eq!(tool_json["values"]["password"], secret);
+    assert_eq!(tool_json["values"]["paket"], "Pro");
+    assert_eq!(tool_json["values"]["ingat"], true);
+
+    // Chat: system summary with masked password + final assistant reply.
+    let (conv, activity, pending) = with_shared(&shared, |s| {
+        (
+            s.conversation.clone(),
+            s.activity.clone(),
+            s.input_request.clone(),
+        )
+    });
+    assert!(pending.is_none(), "input_request tidak dibersihkan");
+    assert_eq!(conv.last().unwrap().text, "Berhasil masuk sebagai budi.");
+    let summary = conv
+        .iter()
+        .find(|m| m.role == ChatRole::System)
+        .expect("ringkasan input tidak ada di chat");
+    assert!(
+        summary.text.contains("Input \"Login akun\""),
+        "{}",
+        summary.text
+    );
+    assert!(summary.text.contains("Username=budi"), "{}", summary.text);
+    assert!(summary.text.contains("Password=••••••"), "{}", summary.text);
+    assert!(
+        !summary.text.contains(secret),
+        "password bocor ke chat: {}",
+        summary.text
+    );
+
+    // Activity detail + tool-errors.log must be redacted too.
+    let act = activity
+        .iter()
+        .find(|a| a.title == "minta_input")
+        .expect("activity minta_input tidak ada");
+    assert!(act.ok, "activity minta_input harus ok");
+    assert!(
+        act.summary.ends_with("minta_input: 4 field diterima"),
+        "summary={}",
+        act.summary
+    );
+    let detail = act.detail.clone().unwrap_or_default();
+    assert!(detail.contains("••••••"), "detail={detail}");
+    assert!(
+        !detail.contains(secret),
+        "password bocor ke Activity: {detail}"
+    );
+    let log_path = paths.data_dir.join("logs").join("tool-errors.log");
+    if log_path.is_file() {
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(!log.contains(secret), "password bocor ke tool-errors.log");
+    }
+    // Chat message history in DB never contains the password.
+    let db_path = paths.db_file();
+    let db = Database::open(&db_path).expect("db");
+    let hist = db.recent_messages(&with_shared(&shared, |s| s.active_session.clone()), 50);
+    if let Ok(hist) = hist {
+        for (_, text) in hist {
+            assert!(!text.contains(secret), "password bocor ke DB: {text}");
+        }
+    }
+
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn worker_tanya_user_answers_and_cancel() {
+    use crate::state::{InputAnswers, InputKind, InputResponse, QuestionAnswer};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls2 = calls.clone();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen2 = seen.clone();
+    let server = MockServer::start(move |req| {
+        if has_tool_result(req) {
+            let tr = tool_results(req).join("\n");
+            seen2.lock().unwrap().push(tr.clone());
+            if tr.contains("\"cancelled\"") {
+                return mock_final("Baik, tidak jadi.");
+            }
+            return mock_final("Oke, pakai Rust.");
+        }
+        if calls2.fetch_add(1, Ordering::SeqCst) == 0 {
+            mock_tool(
+                "call_ask",
+                "tanya_user",
+                &json!({
+                    "title": "Pilihan",
+                    "questions": [
+                        {
+                            "header": "Framework",
+                            "question": "Framework mana yang mau dipakai?",
+                            "options": [
+                                {"label": "Rust", "description": "Cepat & aman", "recommended": true},
+                                {"label": "Go", "description": "Sederhana"}
+                            ]
+                        },
+                        {
+                            "id": "fitur",
+                            "header": "Fitur",
+                            "question": "Fitur apa saja yang dipilih?",
+                            "multi_select": true,
+                            "options": [{"label": "TTS"}, {"label": "Input"}]
+                        }
+                    ]
+                }),
+            )
+        } else {
+            mock_tool(
+                "call_ask2",
+                "tanya_user",
+                &json!({
+                    "title": "Konfirmasi",
+                    "questions": [{
+                        "question": "Lanjut?",
+                        "options": [{"label": "Ya"}, {"label": "Tidak"}]
+                    }]
+                }),
+            )
+        }
+    });
+    let (paths, root) = temp_paths("tanya-user");
+    let mut cfg = test_config(server.port);
+    cfg.ui.language = "id".into();
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+
+    // First request: answer both questions (multi-select + custom "Lainnya").
+    let shared_ui = shared.clone();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop_flag.clone();
+    let responder = thread::spawn(move || {
+        while !stop_clone.load(Ordering::SeqCst) {
+            let req = with_shared(&shared_ui, |s| s.input_request.clone());
+            if let Some(r) = req {
+                if r.title == "Pilihan" {
+                    let InputKind::Questions { questions } = &r.kind else {
+                        panic!("bukan pertanyaan");
+                    };
+                    assert_eq!(questions.len(), 2);
+                    assert_eq!(questions[0].options[0].label, "Rust");
+                    assert!(questions[0].options[0].recommended);
+                    assert!(questions[1].multi_select);
+                    let mut answers = BTreeMap::new();
+                    answers.insert(
+                        "q1".into(),
+                        QuestionAnswer {
+                            selected: vec!["Rust".into()],
+                            custom: String::new(),
+                        },
+                    );
+                    answers.insert(
+                        "fitur".into(),
+                        QuestionAnswer {
+                            selected: vec!["TTS".into()],
+                            custom: "Zig".into(),
+                        },
+                    );
+                    let _ = crate::state::resolve_input(
+                        &shared_ui,
+                        r.id,
+                        InputResponse::Submitted(InputAnswers {
+                            values: BTreeMap::new(),
+                            answers,
+                        }),
+                    );
+                } else {
+                    // Second request: user cancels via Batal/Esc.
+                    let _ = crate::state::resolve_input(&shared_ui, r.id, InputResponse::Cancelled);
+                }
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+    });
+
+    assert!(
+        send_and_wait(&shared, &tx, "bantu pilih framework", 3),
+        "tidak ada balasan setelah pertanyaan"
+    );
+    let conv = with_shared(&shared, |s| s.conversation.clone());
+    assert_eq!(conv.last().unwrap().text, "Oke, pakai Rust.");
+    let summary = conv
+        .iter()
+        .find(|m| m.role == ChatRole::System)
+        .expect("ringkasan tanya-jawab tidak ada di chat");
+    assert!(
+        summary.text.contains("Tanya \"Pilihan\""),
+        "{}",
+        summary.text
+    );
+    assert!(summary.text.contains("Rust"), "{}", summary.text);
+    assert!(summary.text.contains("Lainnya: Zig"), "{}", summary.text);
+
+    // Second turn: cancellation is reported to the LLM and no summary is added.
+    let before_system = conv.iter().filter(|m| m.role == ChatRole::System).count();
+    // user2 + assistant2 => 5 total (cancelled request adds no chat summary).
+    assert!(
+        send_and_wait(&shared, &tx, "tanya lagi", 5),
+        "tidak ada balasan setelah cancel"
+    );
+    let (conv2, activity) = with_shared(&shared, |s| (s.conversation.clone(), s.activity.clone()));
+    assert_eq!(conv2.last().unwrap().text, "Baik, tidak jadi.");
+    let after_system = conv2.iter().filter(|m| m.role == ChatRole::System).count();
+    assert_eq!(
+        after_system, before_system,
+        "cancel tidak boleh menambah ringkasan"
+    );
+    let cancel_act = activity
+        .iter()
+        .rev()
+        .find(|a| a.title == "tanya_user")
+        .expect("activity tanya_user tidak ada");
+    assert!(!cancel_act.ok);
+    assert!(
+        cancel_act.summary.ends_with("dibatalkan user"),
+        "summary={}",
+        cancel_act.summary
+    );
+    let msgs = seen.lock().unwrap().clone();
+    assert!(
+        msgs.iter().any(|m| m.contains("\"cancelled\"")),
+        "LLM tidak menerima status cancelled"
+    );
+
+    stop_flag.store(true, Ordering::SeqCst);
+    let _ = responder.join();
     shutdown(&tx, &root);
 }

@@ -1,7 +1,7 @@
 use crate::config::Config;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -33,6 +33,7 @@ pub enum AssistantState {
     Executing,
     Speaking,
     AwaitingConfirm,
+    AwaitingInput,
     Error,
     Offline,
 }
@@ -48,6 +49,7 @@ impl AssistantState {
             AssistantState::Executing => 4,
             AssistantState::Speaking => 5,
             AssistantState::AwaitingConfirm => 6,
+            AssistantState::AwaitingInput => 6,
             AssistantState::Error => 7,
             AssistantState::Offline => 8,
         }
@@ -160,6 +162,158 @@ pub struct ConfirmRequest {
     pub category: String,
     pub title: String,
     pub detail: String,
+}
+
+// ── user input / questions requested by the assistant ──────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputFieldKind {
+    Text,
+    Password,
+    Textarea,
+    Number,
+    Select,
+    Checkbox,
+}
+
+impl InputFieldKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            InputFieldKind::Text => "text",
+            InputFieldKind::Password => "password",
+            InputFieldKind::Textarea => "textarea",
+            InputFieldKind::Number => "number",
+            InputFieldKind::Select => "select",
+            InputFieldKind::Checkbox => "checkbox",
+        }
+    }
+
+    pub fn is_secret(self) -> bool {
+        matches!(self, InputFieldKind::Password)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct InputFieldSpec {
+    pub id: String,
+    pub label: String,
+    pub kind: InputFieldKind,
+    pub placeholder: String,
+    pub help: String,
+    pub required: bool,
+    pub options: Vec<String>,
+    pub default: String,
+}
+
+impl InputFieldSpec {
+    /// True when the field should be masked/redacted: explicit password type,
+    /// or a name/label that clearly denotes a secret (defensive when the model
+    /// accidentally uses `type: "text"` for a credential).
+    pub fn is_secret(&self) -> bool {
+        if self.kind.is_secret() {
+            return true;
+        }
+        let hay = format!("{} {}", self.id, self.label).to_ascii_lowercase();
+        [
+            "password", "passwd", "sandi", "secret", "token", "api_key", "apikey", "api key",
+        ]
+        .iter()
+        .any(|needle| hay.contains(needle))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: String,
+    pub recommended: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuestionSpec {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    pub options: Vec<QuestionOption>,
+    pub multi_select: bool,
+    pub allow_custom: bool,
+    pub required: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum InputKind {
+    Form { fields: Vec<InputFieldSpec> },
+    Questions { questions: Vec<QuestionSpec> },
+}
+
+/// A pending request from the assistant for user-supplied data or opinions.
+/// Shown above the composer in dashboard mode and in its own floating window
+/// in compact mode. It never stores answers itself; those travel back to the
+/// worker through `input_waiters`.
+#[derive(Clone, Debug)]
+pub struct InputRequest {
+    pub id: u64,
+    pub title: String,
+    pub description: String,
+    pub kind: InputKind,
+    /// Optional custom label for the submit button (empty = default).
+    pub submit_label: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FormValue {
+    Text(String),
+    Bool(bool),
+}
+
+impl FormValue {
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            FormValue::Text(v) => serde_json::Value::String(v.clone()),
+            FormValue::Bool(v) => serde_json::Value::Bool(*v),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct QuestionAnswer {
+    /// Selected option labels (in option order for multi-select).
+    pub selected: Vec<String>,
+    /// Free-form "Lainnya" answer (empty when unused).
+    pub custom: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InputAnswers {
+    pub values: BTreeMap<String, FormValue>,
+    pub answers: BTreeMap<String, QuestionAnswer>,
+}
+
+impl InputAnswers {
+    /// Serialize the answers for the LLM tool result.
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut values = serde_json::Map::new();
+        for (k, v) in &self.values {
+            values.insert(k.clone(), v.to_json());
+        }
+        let mut answers = serde_json::Map::new();
+        for (k, a) in &self.answers {
+            answers.insert(
+                k.clone(),
+                serde_json::json!({
+                    "selected": a.selected,
+                    "custom": a.custom,
+                }),
+            );
+        }
+        serde_json::json!({ "values": values, "answers": answers })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum InputResponse {
+    Submitted(InputAnswers),
+    Cancelled,
 }
 
 #[derive(Clone, Debug)]
@@ -336,6 +490,8 @@ pub struct SharedState {
     pub jobs: Vec<JobInfo>,
     pub confirm: Option<ConfirmRequest>,
     pub confirm_waiters: HashMap<u64, Sender<bool>>,
+    pub input_request: Option<InputRequest>,
+    pub input_waiters: HashMap<u64, Sender<InputResponse>>,
     pub toasts: Vec<Toast>,
     pub usage: UsageStats,
     next_id: u64,
@@ -372,6 +528,8 @@ impl SharedState {
             jobs: Vec::new(),
             confirm: None,
             confirm_waiters: HashMap::new(),
+            input_request: None,
+            input_waiters: HashMap::new(),
             toasts: Vec::new(),
             usage: UsageStats::default(),
             next_id: 1,
@@ -548,4 +706,46 @@ pub fn ask_confirm(
         }
     });
     approved
+}
+
+/// Register a user-input request and return its id plus the channel the worker
+/// waits on. Sets `AssistantState::AwaitingInput` (only called for foreground
+/// turns; background jobs must refuse input tools before this point).
+pub fn register_input(shared: &Shared, mut req: InputRequest) -> (u64, Receiver<InputResponse>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let id = with_shared(shared, |s| {
+        let id = s.next_id();
+        req.id = id;
+        s.input_request = Some(req);
+        s.input_waiters.insert(id, tx);
+        s.state = AssistantState::AwaitingInput;
+        id
+    });
+    (id, rx)
+}
+
+/// Deliver the user's answer (or cancellation) to the waiting worker. Called
+/// directly from the UI thread, like `resolve_confirm`.
+pub fn resolve_input(shared: &Shared, id: u64, response: InputResponse) -> bool {
+    let waiter = {
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        if s.input_request.as_ref().map(|r| r.id) == Some(id) {
+            s.input_request = None;
+        }
+        s.input_waiters.remove(&id)
+    };
+    let delivered = if let Some(tx) = waiter {
+        let _ = tx.send(response);
+        true
+    } else {
+        false
+    };
+    with_shared(shared, |_| {});
+    delivered
+}
+
+/// Remove a pending request without delivering an answer (used when the worker
+/// aborts due to Stop/Shutdown).
+pub fn clear_input_request(shared: &Shared, id: u64) {
+    let _ = resolve_input(shared, id, InputResponse::Cancelled);
 }

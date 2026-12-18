@@ -12,7 +12,9 @@ pub mod chat;
 pub mod compact;
 pub mod dashboard;
 pub mod diff;
+pub mod icon;
 pub mod inbox;
+pub mod input;
 pub mod markdown;
 pub mod memory;
 pub mod orb;
@@ -37,8 +39,8 @@ use crate::config::{AppPaths, Config, UiConfig};
 use crate::i18n::{resolve, t, Lang};
 use crate::state::{
     ActivityItem, Artifact, AssistantState, BackendMsg, BackendTx, ChatMessage, ConfirmRequest,
-    DiffEntry, InboxItem, JobInfo, MemoryFact, ModelEntry, NoteInfo, Shared, SkillInfo,
-    ThinkingState, Toast, UpdateState, UsageStats, VoiceOption,
+    DiffEntry, InboxItem, InputRequest, JobInfo, MemoryFact, ModelEntry, NoteInfo, Shared,
+    SkillInfo, ThinkingState, Toast, UpdateState, UsageStats, VoiceOption,
 };
 
 use self::orb::{Orb, OrbFrame};
@@ -132,6 +134,7 @@ pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String>
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Xyrion")
         .with_app_id("xyrion")
+        .with_icon(icon::app_icon())
         .with_decorations(false)
         .with_transparent(false)
         .with_resizable(true)
@@ -259,6 +262,7 @@ pub fn state_key(state: AssistantState) -> &'static str {
         AssistantState::Executing => "state_executing",
         AssistantState::Speaking => "state_speaking",
         AssistantState::AwaitingConfirm => "state_awaiting_confirm",
+        AssistantState::AwaitingInput => "state_awaiting_input",
         AssistantState::Error => "state_error",
         AssistantState::Offline => "state_offline",
     }
@@ -294,6 +298,7 @@ pub struct Snapshot {
     pub inbox: Vec<InboxItem>,
     pub jobs: Vec<JobInfo>,
     pub confirm: Option<ConfirmRequest>,
+    pub input_request: Option<InputRequest>,
     pub toasts: Vec<Toast>,
     pub usage: UsageStats,
     pub active_session: String,
@@ -327,6 +332,7 @@ impl Snapshot {
             inbox: s.inbox.clone(),
             jobs: s.jobs.clone(),
             confirm: s.confirm.clone(),
+            input_request: s.input_request.clone(),
             toasts: s.toasts.clone(),
             usage: s.usage.clone(),
             active_session: s.active_session.clone(),
@@ -419,6 +425,8 @@ pub struct App {
     last_show_request: u64,
     minimized_prev: bool,
     artifacts: artifacts::ArtifactWindows,
+    input_ui: input::InputUi,
+    last_input_request: u64,
 }
 
 impl App {
@@ -499,6 +507,8 @@ impl App {
             last_show_request: 0,
             minimized_prev: false,
             artifacts: artifacts::ArtifactWindows::default(),
+            input_ui: input::InputUi::default(),
+            last_input_request: 0,
         }
     }
 
@@ -641,6 +651,22 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
+        // A new input/question request from the assistant: dashboard mode
+        // switches to the Chat tab and surfaces the window (panel above the
+        // composer); compact mode is handled by the separate input window.
+        let input_id = snap.input_request.as_ref().map(|r| r.id).unwrap_or(0);
+        if input_id != self.last_input_request {
+            self.last_input_request = input_id;
+            if input_id != 0 {
+                ctx.memory_mut(|m| m.stop_text_input());
+                if self.expanded {
+                    self.tab = Tab::Chat;
+                    if self.hidden {
+                        self.reveal_window(&ctx, false, &snap.config.ui);
+                    }
+                }
+            }
+        }
         if self.shot.is_none() {
             if ctx.input(|i| i.viewport().close_requested()) {
                 if self.quitting
@@ -745,7 +771,7 @@ impl eframe::App for App {
                             bottom: 12,
                         }))
                         .show(ui, |ui| match self.tab {
-                            Tab::Chat => chat::show(ui, &c, &mut self.chat),
+                            Tab::Chat => chat::show(ui, &c, &mut self.chat, &mut self.input_ui),
                             Tab::Activity => activity::show(ui, &c, &mut self.activity),
                             Tab::Skills => skills::show(ui, &c, &mut self.skills),
                             Tab::Diff => diff::show(ui, &c),
@@ -757,6 +783,15 @@ impl eframe::App for App {
                     compact::show(ui, &c, &mut self.expanded, &mut self.tab);
                 }
             });
+
+        // Compact mode: the input/question request gets its own floating
+        // window (dashboard mode shows the panel above the composer instead).
+        if !self.expanded {
+            if let Some(req) = snap.input_request.clone() {
+                self.input_ui
+                    .show_compact_window(&ctx, &self.shared, &theme, lang, &req);
+            }
+        }
 
         // ── Overlays ─────────────────────────────────────────────────────
         overlay::toasts(&ctx, &c, self.expanded);

@@ -3,6 +3,7 @@
 
 pub mod bash;
 pub mod fs;
+pub mod input;
 pub mod jobs;
 pub mod skills_tools;
 pub mod system;
@@ -107,6 +108,8 @@ pub(crate) fn is_builtin_name(name: &str) -> bool {
             | "update_skill"
             | "test_skill"
             | "tampilkan"
+            | "minta_input"
+            | "tanya_user"
     )
 }
 
@@ -380,6 +383,86 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
                 "args": { "type": "object", "description": "Argumen JSON untuk skill (default {})." }
             },
             "required": ["name"]
+        }),
+    ));
+
+    v.push(ToolDef::new(
+        "minta_input",
+        "Minta user mengisi form multi-field saat kamu butuh data yang hanya diketahui user (username, password, token/API key, alamat, kode OTP, angka, pilihan, centang persetujuan, dll). Form muncul di UI (dashboard: panel di atas kolom ketik; compact: jendela terpisah) dan tool ini MENUNGGU user mengisi, lalu mengembalikan JSON `{\"status\":\"submitted\",\"title\":...,\"kind\":\"form\",\"values\":{...}}` atau `{\"status\":\"cancelled\"}`. Semua field dalam SATU form (multi-input), jangan meminta satu per satu. `type`: text|password|textarea|number|select|checkbox; `required` default true; `options` wajib untuk select; `default` opsional; `help`/`placeholder` opsional. WAJIB pakai type='password' untuk password/sandi/token/secret/API key agar disamarkan dan tidak tersimpan di riwayat/log; nilai password tetap dikembalikan kepadamu di `values` agar bisa dipakai menjalankan tugas, tetapi JANGAN pernah mengulang/menampilkannya di jawaban, speech, atau catatan. Jangan menebak atau mengarang jawaban user; jangan meminta data yang sudah ada di percakapan/konteks; jika user membatalkan, jangan ulangi tanpa diminta. Tidak tersedia di job latar.",
+        json!({
+            "type": "object",
+            "properties": {
+                "title": { "type": "string", "description": "Judul singkat form (mis. \"Login akun\", \"Konfigurasi API\")." },
+                "description": { "type": "string", "description": "Penjelasan singkat kenapa data ini dibutuhkan (opsional)." },
+                "fields": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "description": "Daftar field yang harus diisi user (satu form, multi-field).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Kunci unik hasil (huruf/angka/_/-), mis. username, password." },
+                            "label": { "type": "string", "description": "Label yang ditampilkan ke user, mis. \"Username\" / \"Password\"." },
+                            "type": { "type": "string", "enum": ["text", "password", "textarea", "number", "select", "checkbox"], "description": "Jenis field (default text). Password disamarkan." },
+                            "placeholder": { "type": "string", "description": "Placeholder opsional." },
+                            "help": { "type": "string", "description": "Teks bantuan kecil di bawah field (opsional)." },
+                            "required": { "type": "boolean", "description": "Wajib diisi? default true." },
+                            "options": { "type": "array", "items": { "type": "string" }, "description": "Pilihan untuk type=select (wajib untuk select)." },
+                            "default": { "type": "string", "description": "Nilai awal opsional (untuk checkbox: \"true\"/\"false\"; untuk select: harus salah satu options)." }
+                        },
+                        "required": ["id", "label"]
+                    }
+                },
+                "submit_label": { "type": "string", "description": "Label tombol kirim opsional (default \"Kirim\")." }
+            },
+            "required": ["title", "fields"]
+        }),
+    ));
+
+    v.push(ToolDef::new(
+        "tanya_user",
+        "Ajukan pertanyaan pilihan/opini kepada user (mirip ask_user_question): satu atau beberapa pertanyaan sekaligus, masing-masing punya opsi dengan label + deskripsi + rekomendasi (`recommended: true` -> tampil badge Rekomendasi) dan input bebas \"Lainnya\" (kecuali allow_custom=false). `multi_select: true` untuk memilih lebih dari satu opsi. Tool ini MENUNGGU jawaban user lalu mengembalikan JSON `{\"status\":\"submitted\",\"title\":...,\"kind\":\"questions\",\"answers\":{id:{\"selected\":[label...],\"custom\":\"...\"}}}` atau `{\"status\":\"cancelled\"}`. Gunakan saat butuh preferensi/pendapat/keputusan user yang tidak bisa kamu tentukan sendiri; tandai opsi yang kamu rekomendasikan dengan recommended=true (letakkan di awal daftar opsi). Jangan bertanya hal yang bisa kamu tentukan sendiri dari konteks; jika user membatalkan, hormati keputusan itu dan jangan mengulang tanpa diminta. Tidak tersedia di job latar.",
+        json!({
+            "type": "object",
+            "properties": {
+                "title": { "type": "string", "description": "Judul singkat panel pertanyaan (opsional; default \"Pertanyaan\")." },
+                "description": { "type": "string", "description": "Konteks singkat (opsional)." },
+                "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 10,
+                    "description": "Daftar pertanyaan (bisa lebih dari satu).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Kunci unik jawaban (opsional; default q1,q2,...)." },
+                            "header": { "type": "string", "description": "Label pendek di atas pertanyaan (opsional)." },
+                            "question": { "type": "string", "description": "Teks pertanyaan." },
+                            "options": {
+                                "type": "array",
+                                "maxItems": 12,
+                                "description": "Opsi pilihan (boleh kosong bila allow_custom=true untuk pertanyaan terbuka).",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": { "type": "string", "description": "Teks opsi (unik, singkat)." },
+                                        "description": { "type": "string", "description": "Penjelasan singkat opsi (opsional)." },
+                                        "recommended": { "type": "boolean", "description": "Tandai opsi ini sebagai rekomendasi (badge Rekomendasi)." }
+                                    },
+                                    "required": ["label"]
+                                }
+                            },
+                            "multi_select": { "type": "boolean", "description": "Boleh pilih lebih dari satu opsi? default false." },
+                            "allow_custom": { "type": "boolean", "description": "Izinkan input bebas \"Lainnya\"? default true." },
+                            "required": { "type": "boolean", "description": "Wajib dijawab? default true." }
+                        },
+                        "required": ["question"]
+                    }
+                },
+                "submit_label": { "type": "string", "description": "Label tombol kirim opsional (default \"Kirim\")." }
+            },
+            "required": ["questions"]
         }),
     ));
 
@@ -731,6 +814,8 @@ impl Worker {
             "update_skill" => self.tool_update_skill(&cfg, &args),
             "test_skill" => self.tool_test_skill(&cfg, &args),
             "tampilkan" => self.tool_tampilkan(&cfg, &args),
+            "minta_input" => self.tool_minta_input(&cfg, &args),
+            "tanya_user" => self.tool_tanya_user(&cfg, &args),
             _ if name.starts_with("skill_") => self.tool_run_skill(&cfg, name, &args),
             _ => self.tool_mcp(&cfg, name, &args),
         }

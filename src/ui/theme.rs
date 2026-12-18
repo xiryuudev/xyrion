@@ -195,7 +195,7 @@ impl Theme {
             AssistantState::Thinking => self.violet,
             AssistantState::Executing => self.warn,
             AssistantState::Speaking => self.speaking,
-            AssistantState::AwaitingConfirm => self.warn,
+            AssistantState::AwaitingConfirm | AssistantState::AwaitingInput => self.warn,
             AssistantState::Error => self.error,
             AssistantState::Offline => self.faint,
         }

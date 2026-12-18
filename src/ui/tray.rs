@@ -2,7 +2,9 @@
 //!
 //! The tray service runs on ksni's own blocking thread; menu callbacks push
 //! [`TrayAction`]s into a shared queue that the egui app drains once per frame.
-//! Icon rasterisation reuses resvg/usvg (already used for Mermaid diagrams).
+//! Tray pixmaps are decoded from the bundled center-orb crop
+//! (`assets/xyrion-tray.png`) and resampled with Lanczos3 for crisp 64px/32px
+//! rendering in the panel.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -131,34 +133,20 @@ impl ksni::Tray for XyrionTray {
     }
 }
 
-/// Rasterize the bundled SVG icon into 64px and 32px ARGB32 pixmaps.
+/// Decode the bundled tray PNG (center orb crop) into 64px and 32px ARGB32 pixmaps.
 fn rasterize_icon() -> Vec<ksni::Icon> {
-    let svg = include_str!("../../assets/xyrion.svg");
-    let mut options = resvg::usvg::Options::default();
-    options.font_family = "sans-serif".into();
-    let resolver = resvg::usvg::FontdbResolver::system();
-    let resolvers = resvg::usvg::Resolvers {
-        font: &resolver,
-        ..Default::default()
-    };
-    let Ok(tree) = resvg::usvg::Tree::from_str(svg, &options, &resolvers) else {
+    let Ok(source) = image::load_from_memory(include_bytes!("../../assets/xyrion-tray.png")) else {
         return Vec::new();
     };
-    let natural = tree.size();
+    let source = source.to_rgba8();
     let mut icons = Vec::new();
     for size in [64u32, 32u32] {
-        let Some(mut pixmap) = resvg::tiny_skia::Pixmap::new(size, size) else {
-            continue;
-        };
-        let scale = (size as f32 / natural.width())
-            .min(size as f32 / natural.height())
-            .max(0.01);
-        let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
-        resvg::render(&tree, transform, &mut pixmap.as_mut());
-        let data: Vec<u8> = pixmap
+        let resized =
+            image::imageops::resize(&source, size, size, image::imageops::FilterType::Lanczos3);
+        // ksni expects ARGB32 in memory order (alpha, red, green, blue).
+        let data: Vec<u8> = resized
             .pixels()
-            .iter()
-            .flat_map(|px| [px.alpha(), px.red(), px.green(), px.blue()])
+            .flat_map(|px| [px[3], px[0], px[1], px[2]])
             .collect();
         icons.push(ksni::Icon {
             width: size as i32,
@@ -167,4 +155,29 @@ fn rasterize_icon() -> Vec<ksni::Icon> {
         });
     }
     icons
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_icons_decode_from_png_as_argb() {
+        let icons = rasterize_icon();
+        assert_eq!(icons.len(), 2, "expected 64px and 32px tray pixmaps");
+        for (icon, expected) in icons.iter().zip([64i32, 32i32]) {
+            assert_eq!((icon.width, icon.height), (expected, expected));
+            assert_eq!(icon.data.len(), (expected * expected * 4) as usize);
+            // Opaque crop: every pixel carries a full alpha byte in A,R,G,B order.
+            assert!(icon.data.chunks_exact(4).all(|px| px[0] == 255));
+        }
+        // The center of the tray crop is the glowing orb: alpha=255 and teal (G/B > R).
+        let center = ((32 * 64 + 32) * 4) as usize;
+        let px = &icons[0].data[center..center + 4];
+        assert_eq!(px[0], 255);
+        assert!(
+            px[2] > px[1] && px[3] > px[1],
+            "center pixel is not teal: {px:?}"
+        );
+    }
 }

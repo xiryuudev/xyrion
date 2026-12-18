@@ -14,6 +14,8 @@ OUT="dist"
 VERSION="${XYRION_BUILD_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
 # Debian versions sort pre-releases before the final release with `~`.
 DEB_VERSION="$(printf '%s' "$VERSION" | sed 's/-/~/g')"
+# PNG icon theme sizes shipped in the AppImage and .deb (from assets/icons/).
+ICON_SIZES="16 24 32 48 64 128 256 512"
 
 if [ ! -x "$BIN" ]; then
     echo "error: $BIN not found; build with 'cargo build --release' first" >&2
@@ -34,15 +36,19 @@ tar -C "$OUT/stage" -czf "$OUT/xyrion-linux-x86_64.tar.gz" xyrion-linux-x86_64
 
 # ── 2. AppImage ─────────────────────────────────────────────────────────────
 APPDIR="$OUT/Xyrion.AppDir"
-mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" \
-         "$APPDIR/usr/share/icons/hicolor/scalable/apps"
+mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications"
 cp "$BIN" "$APPDIR/usr/bin/xyrion"
 chmod 0755 "$APPDIR/usr/bin/xyrion"
 cp packaging/xyrion.desktop "$APPDIR/xyrion.desktop"
 cp packaging/xyrion.desktop "$APPDIR/usr/share/applications/xyrion.desktop"
-cp assets/xyrion.svg "$APPDIR/xyrion.svg"
-cp assets/xyrion.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/xyrion.svg"
-ln -sf xyrion.svg "$APPDIR/.DirIcon"
+# AppImage root icon (512px master) + .DirIcon symlink; full PNG hicolor set.
+cp assets/xyrion.png "$APPDIR/xyrion.png"
+ln -sf xyrion.png "$APPDIR/.DirIcon"
+for size in $ICON_SIZES; do
+    icon_dir="$APPDIR/usr/share/icons/hicolor/${size}x${size}/apps"
+    mkdir -p "$icon_dir"
+    cp "assets/icons/xyrion-${size}.png" "$icon_dir/xyrion.png"
+done
 cat > "$APPDIR/AppRun" <<'APPEOF'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
@@ -63,12 +69,15 @@ rm -rf "$APPDIR"
 DEB_ROOT="$OUT/deb/xyrion-linux-amd64"
 mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/bin" \
          "$DEB_ROOT/usr/share/applications" \
-         "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps" \
          "$DEB_ROOT/usr/share/doc/xyrion"
 cp "$BIN" "$DEB_ROOT/usr/bin/xyrion"
 chmod 0755 "$DEB_ROOT/usr/bin/xyrion"
 cp packaging/xyrion.desktop "$DEB_ROOT/usr/share/applications/xyrion.desktop"
-cp assets/xyrion.svg "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps/xyrion.svg"
+for size in $ICON_SIZES; do
+    icon_dir="$DEB_ROOT/usr/share/icons/hicolor/${size}x${size}/apps"
+    mkdir -p "$icon_dir"
+    cp "assets/icons/xyrion-${size}.png" "$icon_dir/xyrion.png"
+done
 cp README.md LICENSE "$DEB_ROOT/usr/share/doc/xyrion/"
 cat > "$DEB_ROOT/DEBIAN/control" <<CONTROL
 Package: xyrion

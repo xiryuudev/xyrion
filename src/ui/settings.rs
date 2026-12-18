@@ -325,7 +325,13 @@ fn effort_label(ctx: &Ctx, effort: &str) -> String {
 }
 
 fn voice_status_label(ctx: &Ctx, v: &VoiceOption) -> &'static str {
-    if v.provider == "edge" {
+    if v.provider == "google" {
+        if v.installed {
+            ctx.t("set_voice_status_google_ready")
+        } else {
+            ctx.t("set_voice_status_google_missing")
+        }
+    } else if v.provider == "edge" {
         if v.installed {
             ctx.t("set_voice_status_edge_ready")
         } else {
@@ -1471,6 +1477,14 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             let current = state.draft.voice.default_voice.trim().to_string();
             let provider_key = if current.is_empty() {
                 "set_voice_provider_legacy"
+            } else if let Some(v) = catalog.iter().find(|v| v.id == current) {
+                match v.provider.as_str() {
+                    "google" => "set_voice_provider_google",
+                    "edge" => "set_voice_provider_edge",
+                    _ => "set_voice_provider_piper",
+                }
+            } else if current.starts_with("google:") {
+                "set_voice_provider_google"
             } else if current.starts_with("edge:") {
                 "set_voice_provider_edge"
             } else {
@@ -1489,6 +1503,7 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                         .color(theme.muted),
                 );
             });
+            hint_text(ui, theme, ctx.t("set_voice_fallback_hint"));
             if current.is_empty() {
                 // Legacy Piper model path is selected; nothing to warn about.
             } else if catalog.is_empty() {
@@ -1496,10 +1511,10 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             } else {
                 match catalog.iter().find(|v| v.id == current) {
                     Some(v) if !v.installed => {
-                        let msg = if v.provider == "edge" {
-                            ctx.t("set_voice_not_installed_edge")
-                        } else {
-                            ctx.t("set_voice_not_installed_warn")
+                        let msg = match v.provider.as_str() {
+                            "edge" => ctx.t("set_voice_not_installed_edge"),
+                            "google" => ctx.t("set_voice_not_installed_google"),
+                            _ => ctx.t("set_voice_not_installed_warn"),
                         };
                         widgets::banner(ui, theme, msg, widgets::BannerKind::Warn);
                     }
@@ -1612,6 +1627,7 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             ui.add_space(10.0);
             subhead(ui, theme, ctx.t("set_voice_catalog"));
             hint_text(ui, theme, ctx.t("set_voice_catalog_hint"));
+            hint_text(ui, theme, ctx.t("set_voice_google_hint"));
             hint_text(ui, theme, ctx.t("set_voice_edge_hint"));
             ui.add_space(5.0);
             if catalog.is_empty() {
@@ -1664,7 +1680,24 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
                                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                                if v.provider == "edge" {
+                                                if v.provider == "google" {
+                                                    let (text, color) = if v.installed {
+                                                        (
+                                                            ctx.t("set_voice_status_google_ready"),
+                                                            theme.success,
+                                                        )
+                                                    } else {
+                                                        (
+                                                            ctx.t(
+                                                                "set_voice_status_google_missing",
+                                                            ),
+                                                            theme.warn,
+                                                        )
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(text).size(10.0).color(color),
+                                                    );
+                                                } else if v.provider == "edge" {
                                                     let (text, color) = if v.installed {
                                                         (
                                                             ctx.t("set_voice_status_edge_ready"),

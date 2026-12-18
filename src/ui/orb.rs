@@ -556,7 +556,7 @@ fn paint_fallback(ui: &mut Ui, rect: Rect, frame: OrbFrame, theme: &Theme) {
                 ));
             }
         }
-        AssistantState::AwaitingConfirm => {
+        AssistantState::AwaitingConfirm | AssistantState::AwaitingInput => {
             let pul = 0.5 + 0.5 * (t * 4.0).sin();
             let rr = rad * (0.80 + 0.05 * pul);
             p.circle_stroke(

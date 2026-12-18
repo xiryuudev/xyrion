@@ -560,6 +560,8 @@ pub fn run(paths: &AppPaths) -> Result<(), String> {
         "update_skill",
         "test_skill",
         "tampilkan",
+        "minta_input",
+        "tanya_user",
     ];
     let tool_names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
     for t in expected_tools {

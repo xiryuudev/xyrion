@@ -68,6 +68,7 @@ impl ArtifactWindows {
             let builder = egui::ViewportBuilder::default()
                 .with_title(title.clone())
                 .with_app_id("xyrion")
+                .with_icon(crate::ui::icon::app_icon())
                 .with_inner_size([ARTIFACT_W, ARTIFACT_H])
                 .with_min_inner_size([ARTIFACT_W, ARTIFACT_H])
                 .with_max_inner_size([ARTIFACT_W, ARTIFACT_H])
@@ -211,6 +212,84 @@ fn spawn_niri_placement(artifact_id: u64, title: String) {
                 }
             }
         });
+}
+
+/// Center a fixed-size auxiliary window (used by the compact-mode input
+/// window) on the focused niri output. Best-effort; other compositors use
+/// their own floating placement.
+pub(crate) fn spawn_niri_center_window(title: String, w: f32, h: f32) {
+    if !niri_available() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("xyrion-window-center".into())
+        .spawn(move || {
+            if let Err(e) = place_center_on_niri(&title, w, h) {
+                if debug_enabled() {
+                    eprintln!("xyrion window '{title}': niri center skipped: {e}");
+                }
+            }
+        });
+}
+
+fn place_center_on_niri(title: &str, w: f32, h: f32) -> Result<(f32, f32), String> {
+    let deadline = Instant::now() + Duration::from_millis(3_000);
+    let wid = loop {
+        if let Some(id) = claim_niri_window(title) {
+            break id;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("window titled '{title}' not found/floating"));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    };
+    let _ = niri_move_window(wid, 0, 0);
+    std::thread::sleep(Duration::from_millis(340));
+    let windows = niri_windows().ok_or("niri msg windows failed")?;
+    let target = windows
+        .iter()
+        .find(|win| win.get("id").and_then(|v| v.as_i64()) == Some(wid))
+        .ok_or("window disappeared")?;
+    let (ox, oy) = window_float_rect(target)
+        .map(|(x, y, _, _)| (x, y))
+        .unwrap_or((0.0, 0.0));
+    let (win_w, win_h) = window_float_rect(target)
+        .map(|(_, _, ww, hh)| (ww, hh))
+        .unwrap_or((w, h));
+    let output = niri_output(&["msg", "--json", "focused-output"]).ok_or("niri output failed")?;
+    let output: serde_json::Value =
+        serde_json::from_str(&output).map_err(|e| format!("bad niri output JSON: {e}"))?;
+    let out_w = output
+        .pointer("/logical/width")
+        .and_then(|v| v.as_f64())
+        .ok_or("missing logical width")? as f32;
+    let out_h = output
+        .pointer("/logical/height")
+        .and_then(|v| v.as_f64())
+        .ok_or("missing logical height")? as f32;
+    let desired_x = ((out_w - win_w) / 2.0).clamp(
+        PLACE_MARGIN,
+        (out_w - win_w - PLACE_MARGIN).max(PLACE_MARGIN),
+    );
+    let desired_y = ((out_h - win_h) / 2.0).clamp(
+        PLACE_MARGIN,
+        (out_h - win_h - PLACE_MARGIN).max(PLACE_MARGIN),
+    );
+    let req_x = ((desired_x - ox).round() as i64).max(0);
+    let req_y = ((desired_y - oy).round() as i64).max(0);
+    if !niri_move_window(wid, req_x, req_y) {
+        return Err("niri move-floating-window failed".into());
+    }
+    std::thread::sleep(Duration::from_millis(260));
+    let final_pos = niri_windows()
+        .and_then(|ws| {
+            ws.into_iter()
+                .find(|win| win.get("id").and_then(|v| v.as_i64()) == Some(wid))
+        })
+        .and_then(|win| window_float_rect(&win))
+        .map(|(x, y, _, _)| (x, y))
+        .unwrap_or((desired_x, desired_y));
+    Ok(final_pos)
 }
 
 fn niri_output(args: &[&str]) -> Option<String> {

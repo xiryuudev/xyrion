@@ -1,12 +1,16 @@
 //! Voice I/O for Xyrion: microphone capture, local STT (whisper.cpp via `whisper-rs`)
-//! and local TTS (Piper sidecar + cpal playback with a `pw-play`/`paplay`/`aplay` fallback).
+//! and TTS. Speech output supports three providers, tried in fallback order:
+//! free online Google Translate TTS (`google:*`), online `edge-tts` (`edge:*`) and
+//! local Piper (`piper:*` / legacy `tts_model`), with cpal playback and a
+//! `pw-play`/`paplay`/`aplay` fallback.
 //!
 //! Public surface used by the backend worker:
 //!
 //! * [`record_utterance`] — records one spoken utterance (mono 16 kHz f32 samples) and
 //!   drives `shared.level` with the microphone RMS while recording.
 //! * [`transcribe`] — turns those 16 kHz samples into trimmed text using Whisper.
-//! * [`speak`] — synthesises `text` with Piper and plays it, driving `shared.level` with
+//! * [`speak`] — synthesises `text` with the configured TTS voice (Google → Edge →
+//!   Piper fallback for online voices) and plays it, driving `shared.level` with
 //!   the playback amplitude. Honours `shared.cancel` (barge-in / stop button).
 //! * [`stt_model_path`], [`tts_model_path`], [`find_piper`] — path resolution helpers used
 //!   by prompts, the settings UI and `xyrion selftest`.
@@ -27,7 +31,7 @@ use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
@@ -254,15 +258,18 @@ pub fn transcribe(
     transcribe_inner(paths, voice, samples)
 }
 
-/// Text-to-speech with Piper and playback through cpal, falling back to an external
-/// player (`pw-play`, `paplay`, `aplay`) when cpal playback cannot be used.
+/// Text-to-speech with the configured voice and playback through cpal, falling
+/// back to an external player (`pw-play`, `paplay`, `aplay`) when cpal playback
+/// cannot be used.
 ///
-/// Piper receives `text` on stdin and writes a temporary WAV (removed on every exit
-/// path). While the audio plays, `shared.level` is updated from the output RMS so
-/// the orb reacts to speech; it is reset to `0` before returning. `shared.cancel`
-/// is checked throughout synthesis and playback: when set, the child process/stream
-/// is stopped promptly and `Ok(())` is returned. `shared.cancel` is never cleared
-/// here — the backend resets it at the start of the next turn.
+/// Online voices (`google:*`, `edge:*`) fall back Google → Edge → local Piper when
+/// nothing was played (see [`speak_google_with_fallback`]); Piper receives `text` on
+/// stdin and writes a temporary WAV (removed on every exit path). While the audio
+/// plays, `shared.level` is updated from the output RMS so the orb reacts to speech;
+/// it is reset to `0` before returning. `shared.cancel` is checked throughout
+/// synthesis and playback: when set, the child process/stream is stopped promptly
+/// and `Ok(())` is returned. `shared.cancel` is never cleared here — the backend
+/// resets it at the start of the next turn.
 pub fn speak(
     shared: &Shared,
     paths: &AppPaths,
@@ -1216,6 +1223,11 @@ impl Drop for TempPath {
 struct PlaybackState {
     samples: Vec<f32>,
     pos: usize,
+    /// `true` once no more samples will be appended: static playback sets it up
+    /// front, streaming playback only when the producer has finished. Until then
+    /// `pos >= samples.len()` just means the callback outputs silence while the
+    /// next chunk is still downloading; it does not signal completion.
+    finished: bool,
 }
 
 enum PlaybackOutcome {
@@ -1309,7 +1321,18 @@ fn speak_inner(
     }
     match resolve_voice(voice, paths, language) {
         ResolvedVoice::Piper(model) => speak_piper(shared, voice, audio, clean_text, &model),
+        ResolvedVoice::Google(fixed_lang) => speak_google_with_fallback(
+            shared,
+            paths,
+            voice,
+            audio,
+            clean_text,
+            language,
+            fixed_lang.as_deref(),
+        ),
         ResolvedVoice::Edge(name) => {
+            // Existing Edge → local Piper fallback, unchanged: log the Edge error, then
+            // try the local Piper model (when both binary and model are present).
             match speak_edge(shared, paths, voice, audio, clean_text, &name) {
                 Ok(()) => Ok(()),
                 Err(edge_err) => {
@@ -1322,39 +1345,147 @@ fn speak_inner(
                         );
                     }
                     crate::backend::log_tool_error(paths, "tts-edge-failed", &edge_err);
-                    let model = tts_model_path(paths, voice);
-                    if model.is_file() && find_piper(&voice.tts_binary).is_some() {
-                        match speak_piper(shared, voice, audio, clean_text, &model) {
-                            Ok(()) => {
-                                if tts_debug() {
-                                    eprintln!("xyrion tts: local Piper fallback OK");
-                                }
-                                crate::state::with_shared(shared, |s| {
-                                    s.toast(
-                                        "TTS online gagal; beralih ke suara lokal Piper",
-                                        false,
-                                    );
-                                });
-                                Ok(())
-                            }
-                            Err(piper_err) => {
-                                let combined = format!(
-                                    "{edge_err} | fallback Piper lokal juga gagal: {piper_err}"
-                                );
-                                crate::backend::log_tool_error(
-                                    paths,
-                                    "tts-fallback-failed",
-                                    &combined,
-                                );
-                                Err(combined)
-                            }
+                    match try_piper_fallback(shared, paths, voice, audio, clean_text) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(edge_err),
+                        Err(piper_err) => {
+                            let combined = format!(
+                                "{edge_err} | fallback Piper lokal juga gagal: {piper_err}"
+                            );
+                            crate::backend::log_tool_error(paths, "tts-fallback-failed", &combined);
+                            Err(combined)
                         }
-                    } else {
-                        Err(edge_err)
                     }
                 }
             }
         }
+    }
+}
+
+/// Google → Edge → local Piper fallback chain for `google:*` voices.
+///
+/// Fallback only happens when nothing was played. [`speak_google`] returns `Err`
+/// only when the first chunk could not be fetched/decoded, or when playback failed
+/// before any audio reached the device (`played == false`). Once the first chunk is
+/// playing, a later chunk failure ends playback gracefully with `Ok(())`, so the
+/// reply is never restarted or spoken twice by a fallback provider.
+fn speak_google_with_fallback(
+    shared: &Shared,
+    paths: &AppPaths,
+    voice: &VoiceConfig,
+    audio: &AudioConfig,
+    clean_text: &str,
+    language: &str,
+    fixed_lang: Option<&str>,
+) -> Result<(), String> {
+    let google_lang = google_language_for(fixed_lang, language);
+    let reply_lang = if language.trim().is_empty() {
+        "und"
+    } else {
+        language.trim()
+    };
+    match speak_google(shared, paths, voice, audio, clean_text, &google_lang) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if is_cancelled(shared) {
+                return Ok(());
+            }
+            let google_detail = format!(
+                "lang={google_lang} reply_lang={reply_lang} voice=google:{}: {}",
+                fixed_lang.unwrap_or("auto"),
+                err.message
+            );
+            crate::backend::log_tool_error(paths, "tts-google-failed", &google_detail);
+            if err.played {
+                // Some audio already reached the device: replaying the reply through
+                // Edge/Piper would double-speak it, so surface the failure instead.
+                if tts_debug() {
+                    eprintln!(
+                        "xyrion tts: google playback failed after audio started; not falling back: {}",
+                        err.message
+                    );
+                }
+                return Err(format!(
+                    "Google TTS playback failed after audio started: {}",
+                    err.message
+                ));
+            }
+            if tts_debug() {
+                eprintln!(
+                    "xyrion tts: google failed: {}; trying Edge fallback (reply lang={reply_lang})",
+                    err.message
+                );
+            }
+            // Pick the Edge fallback for the language actually being spoken: for
+            // google:auto that is the normalized reply language; for a fixed voice
+            // (e.g. google:en-US) it is the voice's pinned language, so an English
+            // reply is not handed to an Indonesian fallback voice.
+            let edge_voice = edge_fallback_voice(&google_lang);
+            match speak_edge(shared, paths, voice, audio, clean_text, &edge_voice) {
+                Ok(()) => Ok(()),
+                Err(edge_err) => {
+                    if is_cancelled(shared) {
+                        return Ok(());
+                    }
+                    let edge_detail = format!(
+                        "fallback after Google failure: voice=edge:{edge_voice} reply_lang={reply_lang}: {edge_err}"
+                    );
+                    crate::backend::log_tool_error(paths, "tts-edge-failed", &edge_detail);
+                    if tts_debug() {
+                        eprintln!(
+                            "xyrion tts: edge fallback failed ({edge_voice}): {edge_err}; trying local Piper fallback"
+                        );
+                    }
+                    match try_piper_fallback(shared, paths, voice, audio, clean_text) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => {
+                            let combined = format!(
+                                "Google TTS gagal (lang={google_lang}): {} | Edge TTS ({edge_voice}) juga gagal: {edge_err} | suara lokal Piper tidak tersedia",
+                                err.message
+                            );
+                            crate::backend::log_tool_error(paths, "tts-fallback-failed", &combined);
+                            Err(combined)
+                        }
+                        Err(piper_err) => {
+                            let combined = format!(
+                                "Google TTS gagal (lang={google_lang}): {} | Edge TTS ({edge_voice}) juga gagal: {edge_err} | fallback Piper lokal juga gagal: {piper_err}",
+                                err.message
+                            );
+                            crate::backend::log_tool_error(paths, "tts-fallback-failed", &combined);
+                            Err(combined)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Try the local Piper voice after online TTS failed. Returns `Ok(true)` when
+/// Piper spoke the text (and shows the info toast), `Ok(false)` when no local
+/// Piper binary/model is available, and `Err` when Piper was attempted and failed.
+fn try_piper_fallback(
+    shared: &Shared,
+    paths: &AppPaths,
+    voice: &VoiceConfig,
+    audio: &AudioConfig,
+    clean_text: &str,
+) -> Result<bool, String> {
+    let model = tts_model_path(paths, voice);
+    if !(model.is_file() && find_piper(&voice.tts_binary).is_some()) {
+        return Ok(false);
+    }
+    match speak_piper(shared, voice, audio, clean_text, &model) {
+        Ok(()) => {
+            if tts_debug() {
+                eprintln!("xyrion tts: local Piper fallback OK");
+            }
+            crate::state::with_shared(shared, |s| {
+                s.toast("TTS online gagal; beralih ke suara lokal Piper", false);
+            });
+            Ok(true)
+        }
+        Err(piper_err) => Err(piper_err),
     }
 }
 
@@ -1494,12 +1625,16 @@ fn play_mono_with_fallback(
 }
 
 // ===========================================================================
-// Multi-provider voice resolution (Piper local / edge-tts online)
+// Multi-provider voice resolution (Piper local / edge-tts online / Google TTS)
 // ===========================================================================
 
 enum ResolvedVoice {
     Piper(PathBuf),
     Edge(String),
+    /// Google Translate TTS. `Some(tl)` is a fixed Google language code
+    /// (`google:id-ID` → `id`, `google:en-US` → `en`); `None` is `google:auto`,
+    /// which follows the reply language at speak time.
+    Google(Option<String>),
 }
 
 fn resolve_voice(voice: &VoiceConfig, paths: &AppPaths, language: &str) -> ResolvedVoice {
@@ -1532,6 +1667,9 @@ fn resolve_voice(voice: &VoiceConfig, paths: &AppPaths, language: &str) -> Resol
 
 fn parse_voice_id(id: &str, paths: &AppPaths) -> ResolvedVoice {
     let id = id.trim();
+    if let Some(spec) = id.strip_prefix("google:") {
+        return parse_google_voice_id(spec);
+    }
     if let Some(name) = id.strip_prefix("edge:") {
         return ResolvedVoice::Edge(name.trim().to_string());
     }
@@ -1541,6 +1679,19 @@ fn parse_voice_id(id: &str, paths: &AppPaths) -> ResolvedVoice {
     // A bare id (absolute/relative path, `~/...`, `*.onnx` or a known voice name)
     // is treated as a Piper voice.
     ResolvedVoice::Piper(piper_voice_path(paths, id))
+}
+
+/// Parse the part after `google:`. `auto` (or an empty suffix) follows the reply
+/// language; anything else pins a Google Translate `tl` code normalized by
+/// [`normalize_google_language`] (`google:id-ID` → `id`, `google:en-US` → `en`,
+/// `google:zh-CN` / `google:zh-TW` preserved).
+fn parse_google_voice_id(spec: &str) -> ResolvedVoice {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.eq_ignore_ascii_case("auto") {
+        ResolvedVoice::Google(None)
+    } else {
+        ResolvedVoice::Google(Some(normalize_google_language(spec)))
+    }
 }
 
 /// True when `name` should be used verbatim as a path instead of being looked up
@@ -1928,13 +2079,24 @@ fn edge_bridge_synth(
 
 /// Start the persistent edge-tts helper in the background at app start (and
 /// after settings changes) so the first spoken reply does not pay Python's
-/// import cost. Safe to call repeatedly; does nothing when no edge voice is
+/// import cost. Safe to call repeatedly; does nothing when no online voice is
 /// configured or the edge binary is unavailable.
+///
+/// The helper is also warmed when a `google:*` voice is selected: Google is the
+/// primary online voice and Edge is its fallback, so a warm helper keeps
+/// Google-failure fallback fast. Google itself needs no prewarm (the HTTP client
+/// is built lazily and its connection is reused across chunks/replies).
 pub fn prewarm_edge(voice: &VoiceConfig) {
     if !voice.enabled {
         return;
     }
-    let wants_edge = voice.default_voice.trim().starts_with("edge:")
+    let uses_google = voice.default_voice.trim().starts_with("google:")
+        || voice
+            .language_voices
+            .values()
+            .any(|v| v.trim().starts_with("google:"));
+    let wants_edge = uses_google
+        || voice.default_voice.trim().starts_with("edge:")
         || voice
             .language_voices
             .values()
@@ -2407,15 +2569,55 @@ fn rewrite_wav_mono16(
     writer.finalize().map_err(|e| e.to_string())
 }
 
-/// Play decoded mono samples through cpal, updating `shared.level` from the actual
-/// output block RMS while the stream is running.
-fn play_samples_via_cpal(
-    shared: &Shared,
-    audio: &AudioConfig,
+/// Append decoded mono `samples` to the playback buffer, resampled to the output
+/// device rate and scaled by `volume`.
+fn append_playback_samples(
+    state: &Arc<Mutex<PlaybackState>>,
     samples: &[f32],
     source_rate: u32,
+    device_rate: u32,
     volume: f32,
-) -> Result<PlaybackOutcome, PlaybackError> {
+) {
+    let mut play: Vec<f32> = resample_audio(samples, source_rate, device_rate);
+    for sample in &mut play {
+        let scaled = *sample * volume;
+        *sample = if scaled.is_finite() {
+            scaled.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+    if play.is_empty() {
+        return;
+    }
+    let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    guard.samples.extend_from_slice(&play);
+}
+
+/// An opened cpal output stream together with the shared playback state and
+/// orb-level slots. Holding it keeps the stream alive; dropping it stops audio.
+struct OutputSession {
+    _stream: Stream,
+    state: Arc<Mutex<PlaybackState>>,
+    done: Arc<AtomicBool>,
+    level_bits: Arc<AtomicU32>,
+    stream_error: Arc<Mutex<Option<String>>>,
+    device_rate: u32,
+}
+
+/// Open a cpal output stream at the device's default format and start playing
+/// `initial` (resampled to the device rate and scaled by `volume`).
+///
+/// `initial_finished` marks the buffer as complete up front for static playback;
+/// streaming playback passes `false` and flips `finished` once the producer has
+/// appended its last chunk.
+fn open_output_session(
+    audio: &AudioConfig,
+    source_rate: u32,
+    volume: f32,
+    initial: &[f32],
+    initial_finished: bool,
+) -> Result<OutputSession, PlaybackError> {
     let host = cpal::default_host();
     let device = select_output_device(&host, &audio.output_device)?;
     let supported = device.default_output_config().map_err(|e| {
@@ -2433,26 +2635,21 @@ fn play_samples_via_cpal(
     }
     let stream_config = supported.config();
 
-    // Resample to the device rate and apply `voice.volume` up front; the callback then
-    // only copies samples and computes RMS.
-    let mut play: Vec<f32> = resample_audio(samples, source_rate, device_rate);
-    if play.is_empty() {
-        return Ok(PlaybackOutcome::Completed);
-    }
-    for sample in &mut play {
-        let scaled = *sample * volume;
-        *sample = if scaled.is_finite() {
-            scaled.clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
-    }
-    let total_frames = play.len();
-
     let state = Arc::new(Mutex::new(PlaybackState {
-        samples: play,
+        samples: Vec::new(),
         pos: 0,
+        finished: initial_finished,
     }));
+    append_playback_samples(&state, initial, source_rate, device_rate, volume);
+    {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.samples.is_empty() {
+            // Nothing to play at all: complete immediately.
+            guard.finished = true;
+        }
+    }
     let done = Arc::new(AtomicBool::new(false));
     let level_bits = Arc::new(AtomicU32::new(0));
     let stream_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -2470,9 +2667,42 @@ fn play_samples_via_cpal(
     stream
         .play()
         .map_err(|e| PlaybackError::recoverable(format!("could not start audio playback: {e}")))?;
+    Ok(OutputSession {
+        _stream: stream,
+        state,
+        done,
+        level_bits,
+        stream_error,
+        device_rate,
+    })
+}
+
+/// Play decoded mono samples through cpal, updating `shared.level` from the actual
+/// output block RMS while the stream is running.
+fn play_samples_via_cpal(
+    shared: &Shared,
+    audio: &AudioConfig,
+    samples: &[f32],
+    source_rate: u32,
+    volume: f32,
+) -> Result<PlaybackOutcome, PlaybackError> {
+    if samples.is_empty() {
+        return Ok(PlaybackOutcome::Completed);
+    }
+    let session = open_output_session(audio, source_rate, volume, samples, true)?;
+    let total_frames = {
+        let guard = session
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.samples.len()
+    };
+    if total_frames == 0 {
+        return Ok(PlaybackOutcome::Completed);
+    }
 
     // Allow a little extra time beyond the audio length for device latency, capped at 120 s.
-    let audio_secs = total_frames as f64 / device_rate as f64;
+    let audio_secs = total_frames as f64 / session.device_rate as f64;
     let timeout = Duration::from_secs(
         (audio_secs.ceil() as u64)
             .saturating_add(15)
@@ -2489,7 +2719,7 @@ fn play_samples_via_cpal(
 
     loop {
         // Orb level from the RMS of the last output block; smoothed for a nicer pulse.
-        let block_rms = f32::from_bits(level_bits.load(Ordering::Relaxed));
+        let block_rms = f32::from_bits(session.level_bits.load(Ordering::Relaxed));
         let target = rms_to_level(block_rms);
         smoothed_level = smoothed_level * 0.55 + target * 0.45;
         if set_level_and_check_cancel(shared, smoothed_level) {
@@ -2499,7 +2729,8 @@ fn play_samples_via_cpal(
 
         // Fatal output stream errors (busy/disconnected device, ...) abort playback so
         // the external-player fallback can take over.
-        let fatal = stream_error
+        let fatal = session
+            .stream_error
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
@@ -2510,7 +2741,8 @@ fn play_samples_via_cpal(
             break;
         }
 
-        let pos_now = state
+        let pos_now = session
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pos;
@@ -2518,7 +2750,7 @@ fn play_samples_via_cpal(
             last_pos = pos_now;
             last_progress = Instant::now();
         }
-        let finished = done.load(Ordering::Acquire) || pos_now >= total_frames;
+        let finished = session.done.load(Ordering::Acquire) || pos_now >= total_frames;
         if done_at.is_none() && finished {
             done_at = Some(Instant::now());
         }
@@ -2546,8 +2778,8 @@ fn play_samples_via_cpal(
         std::thread::sleep(Duration::from_millis(PLAYBACK_POLL_MS));
     }
 
-    // Dropping the stream stops the audio thread; then hand back the outcome.
-    drop(stream);
+    // Dropping the session stops the audio thread; then hand back the outcome.
+    drop(session);
     if cancelled {
         return Ok(PlaybackOutcome::Cancelled);
     }
@@ -2624,6 +2856,7 @@ where
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let total = guard.samples.len();
+        let finished = guard.finished;
         let mut pos = guard.pos;
         let mut energy = 0.0f64;
         let mut frames = 0usize;
@@ -2645,7 +2878,7 @@ where
         }
 
         guard.pos = pos;
-        if pos >= total {
+        if finished && pos >= total {
             done.store(true, Ordering::Release);
         }
         let rms = if frames > 0 {
@@ -2790,6 +3023,1104 @@ fn play_via_external(
         Err("no external audio player was found in PATH (tried pw-play, paplay, aplay)".to_string())
     } else {
         Err(errors.join("; "))
+    }
+}
+
+// ===========================================================================
+// Google Translate TTS (free online voice; chunked download + streamed playback)
+// ===========================================================================
+//
+// Google's public `translate_tts` endpoint speaks one short phrase per request
+// (empirically at most 200 characters; 201 returns HTTP 400). Longer replies are
+// split into <= 180-character sentence/word chunks. A producer thread fetches
+// and decodes each chunk (MP3 → ffmpeg → mono WAV) in order while the first
+// decoded chunk is already playing through one continuous cpal stream, so later
+// chunks arrive while the current audio plays and there is no download pause
+// between chunks. `google:auto` maps the answer's language to the Google `tl`
+// code; failures fall back Google → Edge → Piper (see
+// [`speak_google_with_fallback`]).
+
+/// Maximum characters per Google Translate TTS request. The endpoint accepts up
+/// to 200; 180 leaves headroom and lets whole short sentences be packed.
+const GOOGLE_TTS_MAX_CHARS: usize = 180;
+/// Public Google Translate TTS endpoint (no API key; `client=tw-ob` returns MP3).
+const GOOGLE_TTS_ENDPOINT: &str = "https://translate.google.com/translate_tts";
+/// Browser-like User-Agent: the endpoint rejects or throttles bare HTTP clients.
+const GOOGLE_TTS_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+/// Whole-request budget for one chunk (a chunk takes ~0.2–1 s in practice).
+const GOOGLE_TTS_TIMEOUT: Duration = Duration::from_secs(8);
+/// Connection/TLS budget for one chunk.
+const GOOGLE_TTS_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+/// Outer deadline for waiting on a chunk download. The blocking request runs on a
+/// helper thread so cancellation is observed every 25 ms; this bounds the wait if
+/// the helper wedges (reqwest's own timeout is 8 s).
+const GOOGLE_TTS_FETCH_DEADLINE: Duration = Duration::from_secs(10);
+/// Budget for ffmpeg decoding one chunk.
+const GOOGLE_TTS_DECODE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Google Translate TTS returns 24 kHz mono MP3; ffmpeg resamples to this rate.
+const GOOGLE_TTS_SAMPLE_RATE: u32 = 24_000;
+
+/// Curated Google Translate TTS voices: (id, label, catalog language).
+/// `google:auto` follows the reply language at speak time; the explicit voices pin
+/// Indonesian / English. All are online-only (`installed = true`, nothing to
+/// download).
+const GOOGLE_VOICES: &[(&str, &str, &str)] = &[
+    (
+        "google:auto",
+        "Google Translate Auto — follows reply language (female)",
+        "id",
+    ),
+    (
+        "google:id-ID",
+        "Google Translate — Indonesian (female)",
+        "id",
+    ),
+    ("google:en-US", "Google Translate — English (female)", "en"),
+];
+
+/// Normalize a reply/locale language tag into a Google Translate `tl` code.
+///
+/// * `id-ID` / `id_*` → `id`; `en-US` / `en_GB` → `en`
+/// * `zh-CN` and `zh-TW` are preserved (Google distinguishes Simplified and
+///   Traditional); any other Chinese region falls back to `zh`
+/// * any other region/locale falls back to its base language (`ja-JP` → `ja`)
+/// * empty, `auto`, `und`, `unknown` → `id` (Xyrion's primary language)
+fn normalize_google_language(language: &str) -> String {
+    let raw = language.trim();
+    if raw.is_empty() {
+        return "id".into();
+    }
+    let cleaned = raw.replace('_', "-");
+    let mut parts = cleaned.split('-');
+    let base = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    if base.is_empty() || matches!(base.as_str(), "auto" | "und" | "unknown" | "c") {
+        return "id".into();
+    }
+    // Legacy ISO 639-1 code for Indonesian; Google expects `id`.
+    if base == "in" {
+        return "id".into();
+    }
+    if base == "zh" {
+        let region = parts.next().unwrap_or("").trim().to_ascii_uppercase();
+        return match region.as_str() {
+            "CN" => "zh-CN".into(),
+            "TW" => "zh-TW".into(),
+            _ => "zh".into(),
+        };
+    }
+    base
+}
+
+/// `google:auto` follows the reply language; explicit `google:<lang>` voices pin
+/// their own normalized language.
+fn google_language_for(fixed_lang: Option<&str>, reply_language: &str) -> String {
+    match fixed_lang {
+        Some(lang) => normalize_google_language(lang),
+        None => normalize_google_language(reply_language),
+    }
+}
+
+/// Pick an Edge voice for the Google-failure fallback: curated picks for the
+/// spoken language (`id` → Ardi, `en` → Aria), otherwise the first matching
+/// entry in [`EDGE_VOICES`], and Indonesian when the language is unknown.
+fn edge_fallback_voice(language: &str) -> String {
+    let tl = normalize_google_language(language);
+    match tl.as_str() {
+        "id" => return "id-ID-ArdiNeural".to_string(),
+        "en" => return "en-US-AriaNeural".to_string(),
+        _ => {}
+    }
+    let base = tl.split('-').next().unwrap_or("").to_ascii_lowercase();
+    EDGE_VOICES
+        .iter()
+        .find(|(_, _, lang)| *lang == base)
+        .map(|(name, _, _)| (*name).to_string())
+        .unwrap_or_else(|| "id-ID-ArdiNeural".to_string())
+}
+
+/// Normalize text for speech: collapse any whitespace run (newlines, tabs,
+/// multiple spaces) into one space and trim the ends.
+fn normalize_tts_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_sentence_end(c: char) -> bool {
+    matches!(c, '.' | '!' | '?' | '…' | '。' | '！' | '？')
+}
+
+/// Closing punctuation that stays attached to the sentence it closes.
+fn is_closing_punct(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\'' | '”' | '’' | ')' | ']' | '»' | '」' | '』' | '》' | '）'
+    )
+}
+
+/// Split normalized text into sentence-ish units, keeping terminal punctuation
+/// (and any closing quotes/brackets) attached. Boundaries only occur at a
+/// whitespace position, so joining the units with one space reproduces the text.
+fn split_sentences(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut sentences = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if is_sentence_end(chars[i]) {
+            let mut end = i + 1;
+            while end < chars.len() && (is_sentence_end(chars[end]) || is_closing_punct(chars[end]))
+            {
+                end += 1;
+            }
+            // Only break when followed by whitespace or the end of the text; this
+            // keeps decimals ("3.14") and other unspaced punctuation intact.
+            if end >= chars.len() || chars[end].is_whitespace() {
+                let sentence: String = chars[start..end].iter().collect();
+                let sentence = sentence.trim();
+                if !sentence.is_empty() {
+                    sentences.push(sentence.to_string());
+                }
+                start = end;
+                i = end;
+                continue;
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    if start < chars.len() {
+        let sentence: String = chars[start..].iter().collect();
+        let sentence = sentence.trim();
+        if !sentence.is_empty() {
+            sentences.push(sentence.to_string());
+        }
+    }
+    sentences
+}
+
+/// Split one over-long sentence at word boundaries into pieces <= `max_chars`
+/// characters. Returns every finished piece plus the final piece so the caller
+/// can pack a following short sentence into it. A single token longer than
+/// `max_chars` is hard-split on UTF-8 char boundaries.
+fn split_long_sentence(sentence: &str, max_chars: usize) -> (Vec<String>, String) {
+    let max_chars = max_chars.max(1);
+    let mut finished: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+    let flush = |finished: &mut Vec<String>, current: &mut String, current_len: &mut usize| {
+        if !current.is_empty() {
+            finished.push(std::mem::take(current));
+            *current_len = 0;
+        }
+    };
+    for word in sentence.split(' ') {
+        if word.is_empty() {
+            continue;
+        }
+        let word_len = word.chars().count();
+        if word_len > max_chars {
+            // A single token longer than the request limit: flush what we have and
+            // hard-split the token at char boundaries (UTF-8 safe).
+            flush(&mut finished, &mut current, &mut current_len);
+            let mut piece = String::new();
+            let mut piece_len = 0usize;
+            for ch in word.chars() {
+                if piece_len == max_chars {
+                    finished.push(std::mem::take(&mut piece));
+                    piece_len = 0;
+                }
+                piece.push(ch);
+                piece_len += 1;
+            }
+            current = piece;
+            current_len = piece_len;
+            continue;
+        }
+        if current.is_empty() {
+            current.push_str(word);
+            current_len = word_len;
+        } else if current_len + 1 + word_len <= max_chars {
+            current.push(' ');
+            current.push_str(word);
+            current_len += 1 + word_len;
+        } else {
+            flush(&mut finished, &mut current, &mut current_len);
+            current.push_str(word);
+            current_len = word_len;
+        }
+    }
+    (finished, current)
+}
+
+/// Split `text` into chunks of at most `max_chars` characters for one TTS request.
+///
+/// The text is whitespace-normalized first. Sentence boundaries (`. ! ? …` and
+/// CJK `。！？`, plus closing quotes/brackets) are preferred; short sentences are
+/// packed together up to the limit and over-long sentences are broken at word
+/// boundaries. Lengths count Unicode scalar values, so multi-byte text
+/// (accented Indonesian, Chinese, emoji) is never split mid-codepoint. Joining
+/// the returned chunks with one space reproduces the normalized text, except
+/// when a single token is longer than `max_chars` (it is hard-split; for such a
+/// token, concatenating the chunks reproduces it).
+fn split_tts_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(1);
+    let normalized = normalize_tts_text(text);
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+    let flush = |chunks: &mut Vec<String>, current: &mut String, current_len: &mut usize| {
+        if !current.is_empty() {
+            chunks.push(std::mem::take(current));
+            *current_len = 0;
+        }
+    };
+    for sentence in split_sentences(&normalized) {
+        let sentence_len = sentence.chars().count();
+        if sentence_len > max_chars {
+            flush(&mut chunks, &mut current, &mut current_len);
+            let (finished, tail) = split_long_sentence(&sentence, max_chars);
+            chunks.extend(finished);
+            current = tail;
+            current_len = current.chars().count();
+            continue;
+        }
+        if current.is_empty() {
+            current = sentence;
+            current_len = sentence_len;
+        } else if current_len + 1 + sentence_len <= max_chars {
+            current.push(' ');
+            current.push_str(&sentence);
+            current_len += 1 + sentence_len;
+        } else {
+            flush(&mut chunks, &mut current, &mut current_len);
+            current = sentence;
+            current_len = sentence_len;
+        }
+    }
+    flush(&mut chunks, &mut current, &mut current_len);
+    chunks
+}
+
+/// Chunks for Google Translate TTS (<= [`GOOGLE_TTS_MAX_CHARS`] chars each).
+fn split_google_tts_chunks(text: &str) -> Vec<String> {
+    split_tts_chunks(text, GOOGLE_TTS_MAX_CHARS)
+}
+
+/// Build the Google Translate TTS request URL. `textlen` is the character count;
+/// the endpoint accepts up to 200 characters per request.
+fn google_tts_url(lang: &str, text: &str) -> String {
+    let mut url = reqwest::Url::parse(GOOGLE_TTS_ENDPOINT).expect("valid Google TTS endpoint URL");
+    url.query_pairs_mut()
+        .append_pair("ie", "UTF-8")
+        .append_pair("client", "tw-ob")
+        .append_pair("tl", lang)
+        .append_pair("q", text)
+        .append_pair("total", "1")
+        .append_pair("idx", "0")
+        .append_pair("textlen", &text.chars().count().to_string())
+        .append_pair("ttsspeed", "1");
+    url.to_string()
+}
+
+fn is_audio_mpeg_content_type(content_type: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    ct.starts_with("audio/mpeg") || ct.starts_with("audio/mp3") || ct.contains("mpeg")
+}
+
+/// MP3 streams start with an ID3 tag or an MPEG audio frame sync (`0xFFEx`).
+fn looks_like_mp3(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"ID3") {
+        return true;
+    }
+    bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0
+}
+
+/// Short printable snippet of a non-audio response body (e.g. Google's HTML
+/// error page) for debug logging and the tool-error log.
+fn response_snippet(bytes: &[u8]) -> String {
+    let body = String::from_utf8_lossy(bytes);
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        "<empty>".to_string()
+    } else {
+        tail_chars(trimmed, 160)
+    }
+}
+
+/// Shared blocking HTTP client for Google Translate TTS. Cached so the TLS
+/// connection to `translate.google.com` can be reused across chunks and replies
+/// instead of paying a handshake on every spoken answer.
+fn google_tts_client() -> Result<&'static reqwest::blocking::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(GOOGLE_TTS_TIMEOUT)
+                .connect_timeout(GOOGLE_TTS_CONNECT_TIMEOUT)
+                .user_agent(GOOGLE_TTS_USER_AGENT)
+                .build()
+                .map_err(|e| format!("could not build the Google TTS HTTP client: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+/// Download the MP3 bytes for one chunk. Requires HTTP 200 and a non-empty
+/// `audio/mpeg` payload starting with MP3 frame data; HTTP errors (e.g. 400 for
+/// a >200-char request) and HTML error pages are reported with a short snippet.
+fn google_fetch_mp3(
+    client: &reqwest::blocking::Client,
+    lang: &str,
+    text: &str,
+) -> Result<Vec<u8>, String> {
+    let url = google_tts_url(lang, text);
+    let response = client
+        .get(&url)
+        .send()
+        .map_err(|e| format!("request failed: {e}"))?;
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let bytes = response
+        .bytes()
+        .map_err(|e| format!("could not read response body: {e}"))?;
+    let content_type_label = if content_type.is_empty() {
+        "?"
+    } else {
+        content_type.as_str()
+    };
+    if status != reqwest::StatusCode::OK {
+        return Err(format!(
+            "HTTP {status} (content-type: {content_type_label}; {} chars; body: {})",
+            text.chars().count(),
+            response_snippet(&bytes)
+        ));
+    }
+    if bytes.is_empty() {
+        return Err(format!(
+            "empty response body (content-type: {content_type_label})"
+        ));
+    }
+    let audio_type = is_audio_mpeg_content_type(&content_type);
+    if !audio_type && !looks_like_mp3(&bytes) {
+        return Err(format!(
+            "unexpected response (content-type: {content_type_label}; {} bytes; body: {})",
+            bytes.len(),
+            response_snippet(&bytes)
+        ));
+    }
+    if audio_type && !looks_like_mp3(&bytes) {
+        return Err(format!(
+            "response was not MP3 audio (content-type: {content_type_label}; {} bytes; body: {})",
+            bytes.len(),
+            response_snippet(&bytes)
+        ));
+    }
+    Ok(bytes.to_vec())
+}
+
+enum GoogleChunkError {
+    Cancelled,
+    Failed(String),
+}
+
+/// Download one chunk while staying responsive to `shared.cancel`: the blocking
+/// reqwest call runs on a short-lived helper thread and is polled every 25 ms.
+/// Cancelling abandons the helper (its request still times out within 8 s).
+fn google_fetch_chunk_cancellable(
+    shared: &Shared,
+    client: &reqwest::blocking::Client,
+    lang: &str,
+    text: &str,
+) -> Result<Vec<u8>, GoogleChunkError> {
+    let fetch_client = client.clone();
+    let fetch_lang = lang.to_string();
+    let fetch_text = text.to_string();
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("xyrion-google-fetch".into())
+        .spawn(move || {
+            let result = google_fetch_mp3(&fetch_client, &fetch_lang, &fetch_text);
+            let _ = tx.send(result);
+        });
+    if let Err(e) = spawned {
+        if tts_debug() {
+            eprintln!("xyrion tts: google fetch thread spawn failed ({e}); fetching inline");
+        }
+        let result = google_fetch_mp3(client, lang, text).map_err(GoogleChunkError::Failed)?;
+        if is_cancelled(shared) {
+            return Err(GoogleChunkError::Cancelled);
+        }
+        return Ok(result);
+    }
+    let wait_started = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(result) => {
+                if is_cancelled(shared) {
+                    return Err(GoogleChunkError::Cancelled);
+                }
+                return result.map_err(GoogleChunkError::Failed);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if is_cancelled(shared) {
+                    return Err(GoogleChunkError::Cancelled);
+                }
+                if wait_started.elapsed() >= GOOGLE_TTS_FETCH_DEADLINE {
+                    return Err(GoogleChunkError::Failed(format!(
+                        "Google TTS request timed out after {}s",
+                        GOOGLE_TTS_FETCH_DEADLINE.as_secs()
+                    )));
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(GoogleChunkError::Failed(
+                    "Google TTS request thread stopped unexpectedly".to_string(),
+                ));
+            }
+        }
+    }
+}
+
+/// One decoded Google TTS chunk: mono samples at `rate` plus timing metadata for
+/// the `XYRION_TTS_DEBUG` log lines.
+struct GoogleChunkAudio {
+    chars: usize,
+    samples: Vec<f32>,
+    rate: u32,
+    download_ms: u128,
+    decode_ms: u128,
+    ready_at_ms: u128,
+}
+
+enum GoogleChunkMsg {
+    Audio(GoogleChunkAudio),
+    Failed {
+        index: usize,
+        chars: usize,
+        error: String,
+    },
+}
+
+/// A chunk failure observed after playback already started.
+struct GoogleChunkFailure {
+    index: usize,
+    chars: usize,
+    error: String,
+}
+
+/// Fetch + decode one chunk: HTTP MP3 → temp file → ffmpeg mono WAV → samples.
+fn google_chunk_audio(
+    shared: &Shared,
+    client: &reqwest::blocking::Client,
+    ffmpeg: &Path,
+    lang: &str,
+    text: &str,
+    started: Instant,
+) -> Result<GoogleChunkAudio, GoogleChunkError> {
+    let chunk_started = Instant::now();
+    let mp3_bytes = google_fetch_chunk_cancellable(shared, client, lang, text)?;
+    let download_ms = chunk_started.elapsed().as_millis();
+    if is_cancelled(shared) {
+        return Err(GoogleChunkError::Cancelled);
+    }
+
+    let decode_started = Instant::now();
+    let mp3 = TempPath::new("xyrion-google", "mp3");
+    let wav = TempPath::new("xyrion-google", "wav");
+    fs::write(mp3.path(), &mp3_bytes)
+        .map_err(|e| GoogleChunkError::Failed(format!("could not write temp MP3: {e}")))?;
+    let ff_args: Vec<OsString> = vec![
+        "-v".into(),
+        "error".into(),
+        "-y".into(),
+        "-i".into(),
+        mp3.path().as_os_str().to_os_string(),
+        "-ac".into(),
+        "1".into(),
+        "-ar".into(),
+        GOOGLE_TTS_SAMPLE_RATE.to_string().into(),
+        "-f".into(),
+        "wav".into(),
+        wav.path().as_os_str().to_os_string(),
+    ];
+    match run_polled_command(
+        shared,
+        ffmpeg,
+        &ff_args,
+        GOOGLE_TTS_DECODE_TIMEOUT,
+        "ffmpeg",
+    ) {
+        Ok(()) => {}
+        Err(PolledCommandError::Cancelled) => return Err(GoogleChunkError::Cancelled),
+        Err(PolledCommandError::Failed(e)) => {
+            return Err(GoogleChunkError::Failed(format!(
+                "ffmpeg could not decode Google TTS audio: {e}"
+            )));
+        }
+    }
+    let (samples, rate) = decode_wav_mono(wav.path()).map_err(|e| {
+        GoogleChunkError::Failed(format!(
+            "Google TTS audio could not be decoded after ffmpeg: {e}"
+        ))
+    })?;
+    if samples.is_empty() || rate == 0 {
+        return Err(GoogleChunkError::Failed(
+            "Google TTS returned an empty audio chunk".to_string(),
+        ));
+    }
+    Ok(GoogleChunkAudio {
+        chars: text.chars().count(),
+        samples,
+        rate,
+        download_ms,
+        decode_ms: decode_started.elapsed().as_millis(),
+        ready_at_ms: started.elapsed().as_millis(),
+    })
+}
+
+/// Spawn the producer that fetches + decodes chunks sequentially and sends each
+/// decoded chunk as soon as it is ready. On the first failure it sends `Failed`
+/// and stops, so nothing after a gap is spoken.
+fn spawn_google_producer(
+    shared: Shared,
+    client: reqwest::blocking::Client,
+    ffmpeg: PathBuf,
+    lang: String,
+    chunks: Vec<String>,
+    started: Instant,
+) -> Result<mpsc::Receiver<GoogleChunkMsg>, String> {
+    let (tx, rx) = mpsc::channel::<GoogleChunkMsg>();
+    let total = chunks.len();
+    std::thread::Builder::new()
+        .name("xyrion-google-tts".into())
+        .spawn(move || {
+            for (index, chunk) in chunks.into_iter().enumerate() {
+                if is_cancelled(&shared) {
+                    return;
+                }
+                let chars = chunk.chars().count();
+                match google_chunk_audio(&shared, &client, &ffmpeg, &lang, &chunk, started) {
+                    Ok(audio) => {
+                        if tts_debug() {
+                            eprintln!(
+                                "xyrion tts: google chunk {}/{}: {} chars, download {}ms, decode {}ms, {:.2}s audio, ready at +{}ms",
+                                index + 1,
+                                total,
+                                chars,
+                                audio.download_ms,
+                                audio.decode_ms,
+                                audio.samples.len() as f64 / audio.rate as f64,
+                                audio.ready_at_ms
+                            );
+                        }
+                        if tx.send(GoogleChunkMsg::Audio(audio)).is_err() {
+                            return; // consumer stopped (cancel / playback error)
+                        }
+                    }
+                    Err(GoogleChunkError::Cancelled) => return,
+                    Err(GoogleChunkError::Failed(error)) => {
+                        if tts_debug() {
+                            eprintln!(
+                                "xyrion tts: google chunk {}/{} ({} chars) failed at +{}ms: {}",
+                                index + 1,
+                                total,
+                                chars,
+                                started.elapsed().as_millis(),
+                                error
+                            );
+                        }
+                        let _ = tx.send(GoogleChunkMsg::Failed {
+                            index,
+                            chars,
+                            error,
+                        });
+                        return;
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("could not start Google TTS worker thread: {e}"))?;
+    Ok(rx)
+}
+
+/// One streaming playback attempt over cpal. `samples`/`rate` hold every chunk
+/// decoded so far (at the source rate) so the external-player fallback can play
+/// the combined reply when cpal is unavailable.
+struct StreamAttempt {
+    outcome: Result<PlaybackOutcome, PlaybackError>,
+    samples: Vec<f32>,
+    rate: u32,
+    received: usize,
+    producer_done: bool,
+    /// `true` when some audio reached the output device (used to avoid replays).
+    played: bool,
+    later_failure: Option<GoogleChunkFailure>,
+}
+
+/// Stream Google TTS chunks through a single cpal output stream.
+///
+/// The first chunk starts playing immediately; chunks arriving from the producer
+/// are appended to the same playback buffer while the previous audio plays, so
+/// there is no pause or stream restart between chunks. A later-chunk failure ends
+/// playback gracefully once the chunks already received have been spoken.
+fn play_google_stream_via_cpal(
+    shared: &Shared,
+    audio: &AudioConfig,
+    volume: f32,
+    rx: &mpsc::Receiver<GoogleChunkMsg>,
+    first: GoogleChunkAudio,
+    total_chunks: usize,
+    started: Instant,
+) -> StreamAttempt {
+    let volume = normalize_volume(volume);
+    let first_rate = first.rate.max(1);
+    let total_chunks = total_chunks.max(1);
+    let mut collected = Vec::with_capacity(first.samples.len());
+    collected.extend_from_slice(&first.samples);
+
+    let session =
+        match open_output_session(audio, first_rate, volume, &first.samples, total_chunks <= 1) {
+            Ok(session) => session,
+            Err(error) => {
+                return StreamAttempt {
+                    outcome: Err(error),
+                    samples: collected,
+                    rate: first_rate,
+                    received: 1,
+                    producer_done: total_chunks <= 1,
+                    played: false,
+                    later_failure: None,
+                };
+            }
+        };
+
+    let mut received = 1usize;
+    let mut producer_done = total_chunks <= 1;
+    let mut later_failure: Option<GoogleChunkFailure> = None;
+    let mut cancelled = false;
+    let mut outcome: Result<PlaybackOutcome, PlaybackError> = Ok(PlaybackOutcome::Completed);
+    let mut last_pos = 0usize;
+    let mut last_progress = Instant::now();
+    let mut done_at: Option<Instant> = None;
+    let mut smoothed_level = 0.0f32;
+
+    if tts_debug() {
+        eprintln!(
+            "xyrion tts: google playback started at +{}ms (device {}Hz, {} chunk(s), {:.2}s buffered)",
+            started.elapsed().as_millis(),
+            session.device_rate,
+            total_chunks,
+            first.samples.len() as f64 / first_rate as f64
+        );
+    }
+
+    loop {
+        // Append any chunks that finished decoding while the previous buffer plays.
+        while !producer_done {
+            match rx.try_recv() {
+                Ok(GoogleChunkMsg::Audio(chunk)) => {
+                    if chunk.rate == 0 || chunk.samples.is_empty() {
+                        continue;
+                    }
+                    append_playback_samples(
+                        &session.state,
+                        &chunk.samples,
+                        chunk.rate,
+                        session.device_rate,
+                        volume,
+                    );
+                    collected.extend_from_slice(&chunk.samples);
+                    received += 1;
+                    if tts_debug() {
+                        eprintln!(
+                            "xyrion tts: google chunk {}/{} appended to playback at +{}ms ({:.2}s audio, download {}ms, decode {}ms)",
+                            received,
+                            total_chunks,
+                            started.elapsed().as_millis(),
+                            chunk.samples.len() as f64 / chunk.rate as f64,
+                            chunk.download_ms,
+                            chunk.decode_ms
+                        );
+                    }
+                    if received >= total_chunks {
+                        producer_done = true;
+                        break;
+                    }
+                }
+                Ok(GoogleChunkMsg::Failed {
+                    index,
+                    chars,
+                    error,
+                }) => {
+                    producer_done = true;
+                    later_failure = Some(GoogleChunkFailure {
+                        index,
+                        chars,
+                        error,
+                    });
+                    if tts_debug() {
+                        eprintln!(
+                            "xyrion tts: google chunk {}/{} failed at +{}ms after playback started; ending after the already-received audio",
+                            index + 1,
+                            total_chunks,
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    producer_done = true;
+                    if later_failure.is_none() && received < total_chunks {
+                        later_failure = Some(GoogleChunkFailure {
+                            index: received,
+                            chars: 0,
+                            error: "Google TTS worker stopped unexpectedly".to_string(),
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+
+        if producer_done {
+            let mut guard = session
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.finished = true;
+        }
+
+        // Orb level from the RMS of the last output block; smoothed for a nicer pulse.
+        let block_rms = f32::from_bits(session.level_bits.load(Ordering::Relaxed));
+        let target = rms_to_level(block_rms);
+        smoothed_level = smoothed_level * 0.55 + target * 0.45;
+        if set_level_and_check_cancel(shared, smoothed_level) {
+            cancelled = true;
+            break;
+        }
+
+        // Fatal output stream errors (busy/disconnected device, ...) abort playback so
+        // the external-player fallback can take over.
+        let fatal = session
+            .stream_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(err) = fatal {
+            outcome = Err(PlaybackError::recoverable(format!(
+                "audio output stream error: {err}"
+            )));
+            break;
+        }
+
+        let (pos_now, total_frames, finished) = {
+            let guard = session
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (guard.pos, guard.samples.len(), guard.finished)
+        };
+        if pos_now > last_pos {
+            last_pos = pos_now;
+            last_progress = Instant::now();
+        }
+        if done_at.is_none() && finished && pos_now >= total_frames {
+            done_at = Some(Instant::now());
+        }
+        if let Some(drained_at) = done_at {
+            // Keep the stream alive briefly so the device can flush its queued buffer.
+            if drained_at.elapsed() >= PLAYBACK_DRAIN_GRACE {
+                break;
+            }
+        }
+
+        // Budget: the audio buffered so far plus 45 s of slack (growing as later
+        // chunks arrive), capped at 600 s. The slack covers the first-chunk download
+        // and slow later chunks (each fetch/decode is bounded by ~8 s/15 s); a stuck
+        // output device is caught separately by the stall check once the producer is
+        // done, so this only guards against a wedged stream.
+        let audio_secs = total_frames as f64 / session.device_rate.max(1) as f64;
+        let budget = (audio_secs.ceil() as u64).saturating_add(45).clamp(15, 600);
+        if started.elapsed() >= Duration::from_secs(budget) {
+            outcome = Err(PlaybackError::fatal(format!(
+                "audio playback timed out after {budget}s"
+            )));
+            break;
+        }
+        // Once the producer is done, a stream that consumes nothing is stuck; let
+        // the fallback try. While chunks are still downloading, waiting is expected.
+        if finished && done_at.is_none() && last_progress.elapsed() >= PLAYBACK_STALL_TIMEOUT {
+            outcome = Err(PlaybackError::recoverable(
+                "audio playback stalled: the output device consumed no audio",
+            ));
+            break;
+        }
+
+        std::thread::sleep(Duration::from_millis(PLAYBACK_POLL_MS));
+    }
+
+    let played = {
+        let guard = session
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.pos > 0
+    };
+    // Dropping the session stops the audio thread.
+    drop(session);
+    if cancelled {
+        outcome = Ok(PlaybackOutcome::Cancelled);
+    }
+    StreamAttempt {
+        outcome,
+        samples: collected,
+        rate: first_rate,
+        received,
+        producer_done,
+        played,
+        later_failure,
+    }
+}
+
+/// Error from [`speak_google`]. `played == true` means audio already reached the
+/// output device, so the caller must not replay the reply through another
+/// provider (that would double-speak it).
+struct GoogleSpeakError {
+    message: String,
+    played: bool,
+}
+
+impl GoogleSpeakError {
+    fn before_playback(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            played: false,
+        }
+    }
+}
+
+impl From<String> for GoogleSpeakError {
+    fn from(message: String) -> Self {
+        Self::before_playback(message)
+    }
+}
+
+/// Speak `clean_text` with Google Translate TTS: chunk → fetch/decode in a
+/// producer thread → stream the chunks through one cpal output stream.
+fn speak_google(
+    shared: &Shared,
+    paths: &AppPaths,
+    voice: &VoiceConfig,
+    audio: &AudioConfig,
+    clean_text: &str,
+    lang: &str,
+) -> Result<(), GoogleSpeakError> {
+    let started = Instant::now();
+    let lang = normalize_google_language(lang);
+    let chunks = split_google_tts_chunks(clean_text);
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    if is_cancelled(shared) {
+        return Ok(());
+    }
+    let ffmpeg = find_piper("ffmpeg").ok_or_else(|| {
+        "ffmpeg was not found; it is needed to decode Google Translate TTS MP3 audio. Install ffmpeg (./install.sh can do it) and retry.".to_string()
+    })?;
+    let client = google_tts_client()?;
+    let total = chunks.len();
+    let total_chars: usize = chunks.iter().map(|c| c.chars().count()).sum();
+    if tts_debug() {
+        let sizes: Vec<String> = chunks
+            .iter()
+            .map(|c| c.chars().count().to_string())
+            .collect();
+        eprintln!(
+            "xyrion tts: google: lang={lang}, {total_chars} chars in {total} chunk(s) [{}]",
+            sizes.join(", ")
+        );
+    }
+    let rx = spawn_google_producer(
+        shared.clone(),
+        client.clone(),
+        ffmpeg,
+        lang,
+        chunks,
+        started,
+    )?;
+
+    // Wait for the first decoded chunk. Nothing has been played before this point,
+    // so an error here is safe to fall back on (Google → Edge → Piper).
+    let first = loop {
+        if is_cancelled(shared) {
+            return Ok(());
+        }
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(GoogleChunkMsg::Audio(audio)) => break audio,
+            Ok(GoogleChunkMsg::Failed {
+                index,
+                chars,
+                error,
+            }) => {
+                return Err(GoogleSpeakError::before_playback(format!(
+                    "Google TTS failed on chunk {}/{} ({} chars): {error}",
+                    index + 1,
+                    total,
+                    chars
+                )));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if is_cancelled(shared) {
+                    return Ok(());
+                }
+                return Err(GoogleSpeakError::before_playback(format!(
+                    "Google TTS stopped before producing audio (chunk 1/{total})"
+                )));
+            }
+        }
+    };
+    if is_cancelled(shared) {
+        return Ok(());
+    }
+    if tts_debug() {
+        eprintln!(
+            "xyrion tts: google first audio ready at +{}ms (chunk 1/{total}, {} chars, {:.2}s audio, download {}ms, decode {}ms)",
+            started.elapsed().as_millis(),
+            first.chars,
+            first.samples.len() as f64 / first.rate.max(1) as f64,
+            first.download_ms,
+            first.decode_ms
+        );
+    }
+
+    // Play the first chunk immediately; later chunks are appended to the same
+    // output stream as they finish decoding.
+    let attempt =
+        play_google_stream_via_cpal(shared, audio, voice.volume, &rx, first, total, started);
+    let cancelled = matches!(&attempt.outcome, Ok(PlaybackOutcome::Cancelled));
+    let mut samples = attempt.samples;
+    let mut received = attempt.received;
+    let rate = attempt.rate;
+    let producer_done = attempt.producer_done;
+    let mut later_failure = attempt.later_failure;
+    let played_before_fallback = attempt.played;
+
+    let outcome: Result<PlaybackOutcome, GoogleSpeakError> = match attempt.outcome {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => {
+            // cpal could not play (or stopped mid-stream). When the external player
+            // fallback is allowed, collect any remaining chunks first so it gets the
+            // whole reply, then replay the combined buffer through pw-play/paplay/aplay.
+            if error.allow_fallback && !producer_done {
+                loop {
+                    if is_cancelled(shared) {
+                        return Ok(());
+                    }
+                    match rx.recv_timeout(Duration::from_millis(25)) {
+                        Ok(GoogleChunkMsg::Audio(audio)) => {
+                            if audio.rate != 0 && !audio.samples.is_empty() {
+                                samples.extend_from_slice(&audio.samples);
+                                received += 1;
+                            }
+                        }
+                        Ok(GoogleChunkMsg::Failed {
+                            index,
+                            chars,
+                            error,
+                        }) => {
+                            later_failure = Some(GoogleChunkFailure {
+                                index,
+                                chars,
+                                error,
+                            });
+                            break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            }
+            if !error.allow_fallback {
+                Err(GoogleSpeakError {
+                    message: format!("TTS audio playback failed: {}", error.message),
+                    played: played_before_fallback,
+                })
+            } else {
+                if tts_debug() {
+                    eprintln!(
+                        "xyrion tts: google cpal playback failed: {}; replaying the collected audio via external player",
+                        error.message
+                    );
+                }
+                let wav = TempPath::new("xyrion-google", "wav");
+                let volume = normalize_volume(voice.volume);
+                rewrite_wav_mono16(wav.path(), &samples, rate, volume).map_err(|e| {
+                    GoogleSpeakError {
+                        message: format!(
+                            "could not write Google TTS WAV for external playback: {e}"
+                        ),
+                        played: played_before_fallback,
+                    }
+                })?;
+                match play_via_external(shared, wav.path(), &samples, rate, 1.0) {
+                    Ok(()) => {
+                        if tts_debug() {
+                            eprintln!("xyrion tts: google external player fallback OK");
+                        }
+                        Ok(PlaybackOutcome::Completed)
+                    }
+                    Err(fallback_error) => Err(GoogleSpeakError {
+                        message: format!(
+                            "TTS audio playback failed: {} External player fallback also failed: {fallback_error}.",
+                            error.message
+                        ),
+                        played: played_before_fallback,
+                    }),
+                }
+            }
+        }
+    };
+
+    if !cancelled {
+        if let Some(failure) = &later_failure {
+            let detail = format!(
+                "chunk {}/{} ({} chars) failed after playback started; ended gracefully without replaying earlier chunks: {}",
+                failure.index + 1,
+                total,
+                failure.chars,
+                failure.error
+            );
+            if tts_debug() {
+                eprintln!("xyrion tts: google {detail}");
+            }
+            crate::backend::log_tool_error(paths, "tts-google-failed", &detail);
+        }
+    }
+    match outcome {
+        Ok(PlaybackOutcome::Cancelled) => Ok(()),
+        Ok(PlaybackOutcome::Completed) => {
+            if tts_debug() {
+                eprintln!(
+                    "xyrion tts: google done at +{}ms ({} chunk(s) played, {:.2}s audio, {} chars requested)",
+                    started.elapsed().as_millis(),
+                    received,
+                    samples.len() as f64 / rate.max(1) as f64,
+                    total_chars
+                );
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -3168,6 +4499,374 @@ mod tests {
         assert!(cfg.voice.enabled);
         assert_eq!(cfg.voice.stt_language, "auto");
     }
+
+    #[test]
+    fn google_chunk_split_respects_limit_and_roundtrips() {
+        // Short text stays in one chunk and keeps its punctuation intact.
+        let short = "Halo! Apa kabar? Saya baik.";
+        assert_eq!(
+            split_google_tts_chunks(short),
+            vec!["Halo! Apa kabar? Saya baik.".to_string()]
+        );
+        assert!(split_google_tts_chunks("").is_empty());
+        assert!(split_google_tts_chunks("   \n\t ").is_empty());
+
+        // Short sentences are packed together up to the limit.
+        assert_eq!(
+            split_tts_chunks("Satu. Dua. Tiga.", 20),
+            vec!["Satu. Dua. Tiga.".to_string()]
+        );
+        assert_eq!(
+            split_tts_chunks("Halo! Apa kabar? Saya baik.", 20),
+            vec!["Halo! Apa kabar?".to_string(), "Saya baik.".to_string()]
+        );
+
+        // A multi-sentence Indonesian reply over 180 chars splits at sentence
+        // boundaries, every chunk fits, and joining with spaces restores the text.
+        let long = "Halo, saya Xyrion, asisten suara kamu. Hari ini saya sudah membantumu mengerjakan beberapa tugas penting. \
+                    Jangan lupa istirahat dan minum air putih ya! Kalau ada pertanyaan lain, tanyakan saja kapan pun. Terima kasih sudah mengobrol.";
+        let chunks = split_google_tts_chunks(long);
+        assert!(chunks.len() >= 2, "expected split, got {chunks:?}");
+        for chunk in &chunks {
+            assert!(!chunk.is_empty());
+            assert!(
+                chunk.chars().count() <= GOOGLE_TTS_MAX_CHARS,
+                "chunk too long ({}): {chunk}",
+                chunk.chars().count()
+            );
+        }
+        assert_eq!(chunks.join(" "), normalize_tts_text(long));
+        // Everything except the tail keeps its sentence punctuation at the end.
+        for chunk in &chunks[..chunks.len() - 1] {
+            let last = chunk.chars().last().unwrap();
+            assert!(
+                matches!(last, '.' | '!' | '?' | '"' | ')' | ']'),
+                "chunk does not end on punctuation: {chunk:?}"
+            );
+        }
+
+        // Whitespace (newlines, tabs, repeated spaces) is normalized before splitting.
+        let multiline = "Halo!\n\n  Apa kabar?\tSaya   baik.  ";
+        let normalized = normalize_tts_text(multiline);
+        assert_eq!(normalized, "Halo! Apa kabar? Saya baik.");
+        assert_eq!(split_google_tts_chunks(multiline).join(" "), normalized);
+
+        // An over-long sentence without punctuation wraps at word boundaries.
+        let no_punct = "kata ".repeat(80);
+        let chunks = split_google_tts_chunks(&no_punct);
+        assert!(
+            chunks.len() >= 3,
+            "expected 3+ chunks, got {}",
+            chunks.len()
+        );
+        for chunk in &chunks {
+            assert!(chunk.chars().count() <= GOOGLE_TTS_MAX_CHARS);
+            assert!(!chunk.starts_with(' ') && !chunk.ends_with(' '));
+        }
+        assert_eq!(chunks.join(" "), normalize_tts_text(&no_punct));
+
+        // Closing quotes/brackets stay attached to their sentence and no break is
+        // introduced inside a decimal.
+        let quoted = "Dia bilang, \"Halo!\" lalu pergi. Nilainya 3.14 poin. (Selesai.)";
+        let chunks = split_tts_chunks(quoted, 30);
+        assert_eq!(
+            chunks,
+            vec![
+                "Dia bilang, \"Halo!\"".to_string(),
+                "lalu pergi.".to_string(),
+                "Nilainya 3.14 poin. (Selesai.)".to_string(),
+            ]
+        );
+        assert_eq!(chunks.join(" "), quoted);
+    }
+
+    #[test]
+    fn google_chunk_split_is_utf8_safe() {
+        // Multibyte Chinese without spaces: the whole reply is one "token", so it
+        // is hard-split on char boundaries (never mid-codepoint); concatenating the
+        // chunks reproduces the original text exactly.
+        let chinese = "你好，世界！这是一个测试句子。".repeat(13);
+        assert_eq!(chinese.chars().count(), 195);
+        let chunks = split_google_tts_chunks(&chinese);
+        assert!(chunks.len() >= 2, "expected split, got {}", chunks.len());
+        for chunk in &chunks {
+            assert!(!chunk.is_empty());
+            assert!(chunk.chars().count() <= GOOGLE_TTS_MAX_CHARS);
+            assert!(!chunk.contains('\u{FFFD}'));
+        }
+        assert_eq!(chunks.concat(), chinese);
+        assert_eq!(chunks[0].chars().count(), GOOGLE_TTS_MAX_CHARS);
+
+        // Chinese with spaces after sentences splits at sentence boundaries and
+        // round-trips through the normalized text.
+        let chinese_spaced = "你好，世界！ 这是一个测试句子。 ".repeat(12);
+        let chunks = split_google_tts_chunks(&chinese_spaced);
+        assert!(chunks.len() >= 2, "expected split, got {}", chunks.len());
+        for chunk in &chunks {
+            assert!(chunk.chars().count() <= GOOGLE_TTS_MAX_CHARS);
+        }
+        assert_eq!(chunks.join(" "), normalize_tts_text(&chinese_spaced));
+
+        // Accents and emoji in Indonesian/English text.
+        let accented = "Halo, dunia! Ini tes suara dengan aksen é, à, ü, ñ, dan emoji 😀🎉 yang panjang sekali. ".repeat(5);
+        let chunks = split_google_tts_chunks(&accented);
+        assert!(chunks.len() >= 2);
+        for chunk in &chunks {
+            assert!(chunk.chars().count() <= GOOGLE_TTS_MAX_CHARS);
+        }
+        assert_eq!(chunks.join(" "), normalize_tts_text(&accented));
+
+        // A single multibyte token longer than the limit is hard-split on char
+        // boundaries (no panic, no mid-codepoint slicing).
+        let token = "é".repeat(400);
+        let chunks = split_google_tts_chunks(&token);
+        assert!(chunks.len() >= 3);
+        for chunk in &chunks {
+            assert!(chunk.chars().count() <= GOOGLE_TTS_MAX_CHARS);
+        }
+        assert_eq!(chunks.concat(), token);
+
+        let emoji = "😀".repeat(200);
+        let chunks = split_google_tts_chunks(&emoji);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].chars().count(), 180);
+        assert_eq!(chunks[1].chars().count(), 20);
+        assert_eq!(chunks.concat(), emoji);
+        assert!(chunks.iter().all(|c| !c.contains('\u{FFFD}')));
+    }
+
+    #[test]
+    fn google_language_normalization_and_fallbacks() {
+        assert_eq!(normalize_google_language("id-ID"), "id");
+        assert_eq!(normalize_google_language("id_ID"), "id");
+        assert_eq!(normalize_google_language("  ID-id  "), "id");
+        assert_eq!(normalize_google_language("id"), "id");
+        assert_eq!(normalize_google_language("en-US"), "en");
+        assert_eq!(normalize_google_language("en_GB"), "en");
+        assert_eq!(normalize_google_language("zh-CN"), "zh-CN");
+        assert_eq!(normalize_google_language("zh-TW"), "zh-TW");
+        assert_eq!(normalize_google_language("zh-HK"), "zh");
+        assert_eq!(normalize_google_language("ja-JP"), "ja");
+        assert_eq!(normalize_google_language("ms-MY"), "ms");
+        assert_eq!(normalize_google_language(""), "id");
+        assert_eq!(normalize_google_language("   "), "id");
+        assert_eq!(normalize_google_language("und"), "id");
+        assert_eq!(normalize_google_language("auto"), "id");
+
+        // google:auto follows the reply language; explicit voices pin theirs.
+        assert_eq!(google_language_for(None, "id-ID"), "id");
+        assert_eq!(google_language_for(None, "en-US"), "en");
+        assert_eq!(google_language_for(None, "zh-CN"), "zh-CN");
+        assert_eq!(google_language_for(None, "zh-TW"), "zh-TW");
+        assert_eq!(google_language_for(None, "und"), "id");
+        assert_eq!(google_language_for(Some("id"), "en-US"), "id");
+        assert_eq!(google_language_for(Some("en-US"), "id-ID"), "en");
+
+        // Edge fallback picks a curated voice per reply language.
+        assert_eq!(edge_fallback_voice("id"), "id-ID-ArdiNeural");
+        assert_eq!(edge_fallback_voice("id-ID"), "id-ID-ArdiNeural");
+        assert_eq!(edge_fallback_voice("en"), "en-US-AriaNeural");
+        assert_eq!(edge_fallback_voice("en-US"), "en-US-AriaNeural");
+        assert_eq!(edge_fallback_voice("ja-JP"), "ja-JP-NanamiNeural");
+        assert_eq!(edge_fallback_voice("zh-CN"), "zh-CN-XiaoxiaoNeural");
+        assert_eq!(edge_fallback_voice("zh-TW"), "zh-CN-XiaoxiaoNeural");
+        assert_eq!(edge_fallback_voice("ms-MY"), "ms-MY-YasminNeural");
+        assert_eq!(edge_fallback_voice(""), "id-ID-ArdiNeural");
+        assert_eq!(edge_fallback_voice("und"), "id-ID-ArdiNeural");
+        // Every mapped reply language picks a real curated Edge voice.
+        for lang in [
+            "id", "en", "ja", "zh-CN", "zh-TW", "ko", "fr", "de", "es", "ru", "pt", "hi", "th",
+            "vi", "ar", "tr", "ms",
+        ] {
+            let voice = edge_fallback_voice(lang);
+            assert!(
+                EDGE_VOICES.iter().any(|(name, _, _)| *name == voice),
+                "{lang} -> {voice}"
+            );
+        }
+    }
+
+    #[test]
+    fn google_request_url_encodes_text_and_validation_helpers() {
+        let text = "Halo, apa kabar? 100% & selesai — ya!";
+        let url = google_tts_url("id", text);
+        assert!(url.starts_with("https://translate.google.com/translate_tts?"));
+        assert!(!url.contains(' '));
+        let pairs: HashMap<String, String> = reqwest::Url::parse(&url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        assert_eq!(pairs.get("ie").map(String::as_str), Some("UTF-8"));
+        assert_eq!(pairs.get("client").map(String::as_str), Some("tw-ob"));
+        assert_eq!(pairs.get("tl").map(String::as_str), Some("id"));
+        assert_eq!(pairs.get("q").map(String::as_str), Some(text));
+        assert_eq!(pairs.get("total").map(String::as_str), Some("1"));
+        assert_eq!(pairs.get("idx").map(String::as_str), Some("0"));
+        assert_eq!(
+            pairs.get("textlen"),
+            Some(&text.chars().count().to_string())
+        );
+        assert_eq!(pairs.get("ttsspeed").map(String::as_str), Some("1"));
+
+        // Multibyte text: `textlen` is the character count, not bytes.
+        let zh = google_tts_url("zh-CN", "你好世界");
+        let zh_pairs: HashMap<String, String> = reqwest::Url::parse(&zh)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        assert_eq!(zh_pairs.get("tl").map(String::as_str), Some("zh-CN"));
+        assert_eq!(zh_pairs.get("q").map(String::as_str), Some("你好世界"));
+        assert_eq!(zh_pairs.get("textlen").map(String::as_str), Some("4"));
+
+        // MP3 / content-type validation rejects HTML error pages.
+        assert!(looks_like_mp3(&[0xFF, 0xF3, 0x84, 0xC4, 0x00]));
+        assert!(looks_like_mp3(b"ID3\x04\x00\x00"));
+        assert!(!looks_like_mp3(b"<html><body>error</body></html>"));
+        assert!(!looks_like_mp3(&[0xFF]));
+        assert!(!looks_like_mp3(&[]));
+        assert!(is_audio_mpeg_content_type("audio/mpeg"));
+        assert!(is_audio_mpeg_content_type("audio/mpeg; charset=utf-8"));
+        assert!(is_audio_mpeg_content_type("audio/mp3"));
+        assert!(!is_audio_mpeg_content_type("text/html; charset=utf-8"));
+        assert!(!is_audio_mpeg_content_type(""));
+        assert_eq!(response_snippet(b"  \n\t "), "<empty>");
+        assert!(response_snippet(b"<html>bad request</html>").contains("bad request"));
+    }
+
+    #[test]
+    fn google_voice_ids_resolve_and_language_overrides_work() {
+        let (paths, base) = temp_paths("googlevoice");
+        assert!(matches!(
+            parse_voice_id("google:auto", &paths),
+            ResolvedVoice::Google(None)
+        ));
+        assert!(matches!(
+            parse_voice_id("google:", &paths),
+            ResolvedVoice::Google(None)
+        ));
+        assert!(matches!(
+            parse_voice_id(" google:AUTO ", &paths),
+            ResolvedVoice::Google(None)
+        ));
+        for (id, expected) in [
+            ("google:id-ID", "id"),
+            ("google:en-US", "en"),
+            ("google:zh-CN", "zh-CN"),
+            ("google:zh-TW", "zh-TW"),
+            ("google:ja-JP", "ja"),
+        ] {
+            match parse_voice_id(id, &paths) {
+                ResolvedVoice::Google(Some(lang)) => assert_eq!(lang, expected, "{id}"),
+                _ => panic!("expected Google voice for {id}"),
+            }
+        }
+        // Existing providers still parse as before.
+        assert!(matches!(
+            parse_voice_id("edge:id-ID-ArdiNeural", &paths),
+            ResolvedVoice::Edge(name) if name == "id-ID-ArdiNeural"
+        ));
+        match parse_voice_id("piper:indo_goreng", &paths) {
+            ResolvedVoice::Piper(path) => {
+                assert_eq!(path, paths.piper_voices_dir().join("indo_goreng.onnx"))
+            }
+            _ => panic!("expected Piper"),
+        }
+
+        // Default `google:auto` follows the reply language; per-language overrides
+        // still win for their language and the default is used otherwise.
+        let mut voice = VoiceConfig::default();
+        voice.default_voice = "google:auto".into();
+        assert!(matches!(
+            resolve_voice(&voice, &paths, "id-ID"),
+            ResolvedVoice::Google(None)
+        ));
+        assert!(matches!(
+            resolve_voice(&voice, &paths, ""),
+            ResolvedVoice::Google(None)
+        ));
+        voice
+            .language_voices
+            .insert("en".into(), "google:en-US".into());
+        match resolve_voice(&voice, &paths, "en-US") {
+            ResolvedVoice::Google(Some(lang)) => assert_eq!(lang, "en"),
+            _ => panic!("expected google:en-US override"),
+        }
+        assert!(matches!(
+            resolve_voice(&voice, &paths, "id-ID"),
+            ResolvedVoice::Google(None)
+        ));
+        // A mapping can still route a language to Piper or Edge (catch-all `*`).
+        voice
+            .language_voices
+            .insert("id".into(), "piper:id_ID-news_tts-medium".into());
+        assert!(matches!(
+            resolve_voice(&voice, &paths, "id-ID"),
+            ResolvedVoice::Piper(_)
+        ));
+        voice
+            .language_voices
+            .insert("*".into(), "edge:id-ID-ArdiNeural".into());
+        assert!(matches!(
+            resolve_voice(&voice, &paths, "ja-JP"),
+            ResolvedVoice::Edge(name) if name == "id-ID-ArdiNeural"
+        ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn catalog_includes_google_voices_near_top_for_id_and_en() {
+        let (paths, base) = temp_paths("googlecatalog");
+        let voice = VoiceConfig::default();
+        let cat = catalog(&paths, &voice);
+
+        for (id, lang) in [
+            ("google:auto", "id"),
+            ("google:id-ID", "id"),
+            ("google:en-US", "en"),
+        ] {
+            let found = cat
+                .iter()
+                .find(|v| v.id == id)
+                .unwrap_or_else(|| panic!("missing catalog entry for {id}"));
+            assert_eq!(found.provider, "google", "{id}");
+            assert_eq!(found.language, lang, "{id}");
+            assert!(found.installed, "{id} should be installed");
+            assert!(!found.downloadable, "{id} should not be downloadable");
+            assert!(found.label.contains("Google Translate"), "{}", found.label);
+        }
+
+        // Google entries sit at the top of the Indonesian and English groups,
+        // ahead of Edge and Piper voices.
+        assert_eq!(cat.first().map(|v| v.id.as_str()), Some("google:auto"));
+        let id_group: Vec<&str> = cat
+            .iter()
+            .filter(|v| v.language == "id")
+            .map(|v| v.id.as_str())
+            .collect();
+        assert_eq!(&id_group[..2], &["google:auto", "google:id-ID"]);
+        let en_group: Vec<&str> = cat
+            .iter()
+            .filter(|v| v.language == "en")
+            .map(|v| v.id.as_str())
+            .collect();
+        assert_eq!(en_group.first().copied(), Some("google:en-US"));
+        // Existing providers are still present in the catalog.
+        assert!(cat
+            .iter()
+            .any(|v| v.id == "edge:id-ID-ArdiNeural" && v.provider == "edge"));
+        assert!(cat
+            .iter()
+            .any(|v| v.id == "piper:id_ID-news_tts-medium" && v.provider == "piper"));
+        assert!(cat.iter().any(|v| v.id == "edge:en-US-AriaNeural"));
+        assert!(cat.iter().any(|v| v.id == "piper:en_US-lessac-medium"));
+
+        // `google:auto` needs no download and is accepted by download_voice.
+        let shared = crate::state::new_shared(Config::default());
+        assert!(download_voice(&shared, &paths, &voice, "google:auto").is_ok());
+        let _ = fs::remove_dir_all(&base);
+    }
 }
 
 // ===========================================================================
@@ -3344,6 +5043,18 @@ pub fn catalog(paths: &AppPaths, voice: &VoiceConfig) -> Vec<VoiceOption> {
     }
 
     let edge_ok = edge_available(voice);
+    for (id, label, lang) in GOOGLE_VOICES {
+        out.push(VoiceOption {
+            id: (*id).to_string(),
+            label: (*label).to_string(),
+            language: (*lang).to_string(),
+            provider: "google".into(),
+            // Online Google Translate voices need no installation; ffmpeg + internet
+            // are checked at speak time.
+            installed: true,
+            downloadable: false,
+        });
+    }
     for (name, label, lang) in EDGE_VOICES {
         out.push(VoiceOption {
             id: format!("edge:{name}"),
@@ -3365,8 +5076,18 @@ pub fn catalog(paths: &AppPaths, voice: &VoiceConfig) -> Vec<VoiceOption> {
                 2
             }
         };
+        // Within a language, online voices come first in fallback order: Google
+        // (default), then Edge, then local Piper. This puts `google:auto` at the
+        // top of the Indonesian group and `google:en-US` at the top of English.
+        let provider_rank = |p: &str| match p {
+            "google" => 0,
+            "edge" => 1,
+            "piper" => 2,
+            _ => 3,
+        };
         rank(&a.language)
             .cmp(&rank(&b.language))
+            .then_with(|| provider_rank(&a.provider).cmp(&provider_rank(&b.provider)))
             .then_with(|| a.language.cmp(&b.language))
             .then_with(|| a.provider.cmp(&b.provider))
             .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
@@ -3422,6 +5143,11 @@ pub fn download_voice(
         let dir = paths.piper_voices_dir();
         download_file(&client, entry.onnx_url, &dir.join(entry.onnx_file))?;
         download_file(&client, entry.json_url, &dir.join(entry.json_file))?;
+        return Ok(());
+    }
+    if id.starts_with("google:") {
+        // Google voices are online-only; the catalog marks them installed=true and
+        // downloadable=false, so there is nothing to fetch (safety net only).
         return Ok(());
     }
     if id.starts_with("edge:") {

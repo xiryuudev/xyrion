@@ -259,8 +259,9 @@ pub struct VoiceConfig {
     pub tts_model: String,
     pub tts_speed: f32,
     pub volume: f32,
-    /// Default voice id, e.g. "piper:id_ID-news_tts-medium" or "edge:id-ID-GadisNeural".
-    /// Empty = legacy Piper `tts_model`.
+    /// Default voice id, e.g. "google:auto" (free Google Translate TTS, falls
+    /// back Google → Edge → Piper), "piper:id_ID-news_tts-medium" (fully local)
+    /// or "edge:id-ID-GadisNeural". Empty = legacy Piper `tts_model`.
     pub default_voice: String,
     /// edge-tts executable (only used when an edge:* voice is selected).
     pub edge_binary: String,
@@ -279,7 +280,10 @@ impl Default for VoiceConfig {
             tts_model: String::new(),
             tts_speed: 1.0,
             volume: 1.0,
-            default_voice: "piper:id_ID-news_tts-medium".into(),
+            // Free Google Translate TTS is the default online voice (no API
+            // key); it falls back to Edge then local Piper. Pick
+            // "piper:id_ID-news_tts-medium" for fully local/offline speech.
+            default_voice: "google:auto".into(),
             edge_binary: "edge-tts".into(),
             language_voices: BTreeMap::new(),
         }

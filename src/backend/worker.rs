@@ -1381,12 +1381,16 @@ impl Worker {
         let args_text = serde_json::to_string(args).unwrap_or_else(|_| args.to_string());
         let args_summary = truncate_exact(&args_text, 90);
         let full_summary = format!("{} → {}", args_summary, truncate_exact(summary, 130));
+        // Password/secret fields returned by `minta_input` must never reach the
+        // Activity detail or the on-disk error log; only the LLM tool message
+        // carries the real values.
+        let safe_content = tools::input::redact_for_log(name, args, content);
         let detail = format!(
             "tool: {}\n\nargs:\n{}\n\nresult ({}):\n{}",
             name,
             truncate_chars(&args_text, 2500),
             if ok { "ok" } else { "error" },
-            truncate_chars(content, 6000)
+            truncate_chars(&safe_content, 6000)
         );
         let title = name.to_string();
         if !ok {
@@ -1396,7 +1400,7 @@ impl Worker {
                 &format!(
                     "{} | {}",
                     truncate_exact(&args_text, 160),
-                    truncate_exact(content, 400)
+                    truncate_exact(&safe_content, 400)
                 ),
             );
         }

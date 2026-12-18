@@ -332,7 +332,7 @@ fn message(
     }
 }
 
-pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut ChatUi) {
+pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut ChatUi, input_ui: &mut super::input::InputUi) {
     let theme = ctx.theme;
     let snap = ctx.snap;
     let msgs: &[ChatMessage] = &snap.conversation;
@@ -370,14 +370,202 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut ChatUi) {
     });
     ui.add_space(8.0);
 
-    let total = ui.available_size();
-    let bottom_h = 104.0;
-    let scroll_h = (total.y - bottom_h).max(80.0);
-    let max_w = (total.x - 8.0).max(160.0);
+    // Bottom area (input/question panel + state hint + composer). Using a
+    // bottom panel lets the transcript above shrink/grow dynamically when the
+    // assistant asks for input, without hard-coded heights.
+    let confirm_pending = snap.confirm.is_some();
+    let input_pending = snap.input_request.is_some();
+    let listening = snap.state == AssistantState::Listening;
+    let active = !matches!(
+        snap.state,
+        AssistantState::Idle | AssistantState::Error | AssistantState::Offline
+    );
+    // While listening, Enter anywhere (or Send) ends the recording and sends the
+    // spoken transcript (typed text is kept in the box for later).
+    let finish_enter = listening
+        && !confirm_pending
+        && !input_pending
+        && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+    let mut finish_requested = false;
 
+    egui::Panel::bottom("xyrion_chat_bottom")
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(Frame::NONE)
+        .show(ui, |ui| {
+            // User input / questions requested by the assistant (dashboard
+            // mode): card above the composer. In compact mode this renders as
+            // a separate floating window instead (see ui::input).
+            if input_pending {
+                input_ui.show_dashboard(ui, ctx);
+                ui.add_space(6.0);
+            }
+
+            // State hint row (talking / listening / thinking…), always localized.
+            let hint = state_hint(ctx.lang, snap.state);
+            let (hint_rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), egui::Sense::hover());
+            {
+                let col = theme.state_color(snap.state);
+                let pulse = 0.55 + 0.45 * (ctx.time * 5.0).sin();
+                let p = ui.painter();
+                let c = egui::pos2(hint_rect.min.x + 8.0, hint_rect.center().y);
+                p.circle_filled(
+                    c,
+                    5.0,
+                    crate::ui::theme::with_alpha(col, 0.18 * pulse + 0.12),
+                );
+                p.circle_filled(c, 2.6, col);
+                p.text(
+                    egui::pos2(c.x + 12.0, c.y),
+                    egui::Align2::LEFT_CENTER,
+                    hint,
+                    egui::FontId::new(11.5, egui::FontFamily::Proportional),
+                    if snap.state == AssistantState::Idle {
+                        theme.muted
+                    } else {
+                        col
+                    },
+                );
+            }
+            ui.add_space(4.0);
+
+            // Composer.
+            let composer_locked = confirm_pending || input_pending;
+            Frame::new()
+                .fill(theme.card)
+                .stroke(Stroke::new(1.0, theme.border))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let mut send_requested = false;
+                    let mut enter = false;
+                    let mut shift = false;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let btn_w = 78.0;
+                        let mic_w = 66.0;
+                        let te_w = (ui.available_width() - btn_w - mic_w - 16.0).max(120.0);
+
+                        // Mic / Stop toggle (matches the compact orb's controls).
+                        // Stop stays available while the assistant waits for
+                        // input, so it can also cancel the request.
+                        let (mic_label, mic_tip) = if active {
+                            (ctx.t("btn_stop"), ctx.t("btn_stop_tip"))
+                        } else {
+                            (ctx.t("btn_trigger"), ctx.t("btn_trigger_tip"))
+                        };
+                        let mic =
+                            egui::Button::new(RichText::new(mic_label).size(12.0).strong().color(
+                                if active {
+                                    theme.text
+                                } else {
+                                    Color32::from_rgb(3, 12, 20)
+                                },
+                            ))
+                            .fill(if active { theme.card_hi } else { theme.accent })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if active {
+                                    theme.border
+                                } else {
+                                    theme::lighten(theme.accent, 0.25)
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(9))
+                            .min_size(Vec2::new(mic_w, 38.0));
+                        if ui
+                            .add_enabled(!confirm_pending, mic)
+                            .on_hover_text(mic_tip)
+                            .clicked()
+                        {
+                            if active {
+                                snap.cancel.store(true, Ordering::SeqCst);
+                                let _ = ctx.tx.send(BackendMsg::Stop);
+                            } else {
+                                let _ = ctx.tx.send(BackendMsg::StartListening);
+                            }
+                        }
+
+                        let hint = if input_pending {
+                            super::input::tr(ctx.lang, "answer_wait_hint")
+                        } else if listening {
+                            ctx.t("chat_input_hint_listening")
+                        } else {
+                            ctx.t("chat_input_hint")
+                        };
+                        let te = TextEdit::multiline(&mut state.input)
+                            .hint_text(RichText::new(hint).size(12.5).color(theme.faint))
+                            .desired_width(te_w)
+                            .desired_rows(2)
+                            .return_key(None)
+                            .font(egui::FontId::new(13.5, egui::FontFamily::Proportional))
+                            .margin(Margin::symmetric(8, 7))
+                            .text_color(theme.text);
+                        let resp = ui.add_enabled(!composer_locked, te);
+                        let focused = resp.has_focus();
+                        let key =
+                            ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift));
+                        enter = key.0;
+                        shift = key.1;
+                        let can_send =
+                            (!state.input.trim().is_empty() || listening) && !composer_locked;
+                        let send_label = if listening {
+                            ctx.t("chat_send_voice")
+                        } else {
+                            ctx.t("chat_send")
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(send_label)
+                                .color(Color32::from_rgb(3, 12, 20))
+                                .strong(),
+                        )
+                        .fill(if can_send {
+                            theme.accent
+                        } else {
+                            theme::mix(theme.accent, theme.card, 0.72)
+                        })
+                        .stroke(Stroke::new(1.0, theme.accent_border))
+                        .corner_radius(CornerRadius::same(9))
+                        .min_size(Vec2::new(btn_w, 38.0));
+                        let btn = ui.add_enabled(can_send, btn);
+                        let send_tip = if listening {
+                            ctx.t("chat_send_voice_tip")
+                        } else {
+                            ctx.t("chat_send_tip")
+                        };
+                        if btn.on_hover_text(send_tip).clicked() {
+                            send_requested = true;
+                        }
+                        // Enter sends; Shift+Enter inserts a newline (return_key is disabled
+                        // so the widget itself never inserts newlines).
+                        if focused && enter && !composer_locked {
+                            if shift {
+                                state.input.push('\n');
+                            } else {
+                                send_requested = true;
+                            }
+                        }
+                    });
+                    if send_requested && !composer_locked {
+                        if listening {
+                            finish_requested = true;
+                        } else {
+                            let text = state.input.trim().to_string();
+                            if !text.is_empty() {
+                                state.input.clear();
+                                let _ = ctx.tx.send(BackendMsg::UserText { text, speak: true });
+                            }
+                        }
+                    }
+                });
+        });
+
+    let max_w = (ui.available_width() - 8.0).max(160.0);
     ScrollArea::vertical()
         .id_salt("chat_scroll")
-        .max_height(scroll_h)
+        .max_height(ui.available_height().max(80.0))
         .auto_shrink([false, false])
         .stick_to_bottom(true)
         .show(ui, |ui| {
@@ -393,8 +581,9 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut ChatUi) {
                 for idx in 0..msgs.len() {
                     message(ui, ctx, idx, msgs, &mut state.markdown);
                 }
-                // Live thinking preview while the model reasons.
-                if snap.thinking.active {
+                // Live thinking preview while the model reasons (hidden while
+                // waiting for user input so the input panel is the focus).
+                if snap.thinking.active && snap.state != AssistantState::AwaitingInput {
                     let elapsed = snap
                         .thinking
                         .started
@@ -446,169 +635,6 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut ChatUi) {
             }
         });
 
-    // State hint row (talking / listening / thinking…), always localized.
-    let hint = state_hint(ctx.lang, snap.state);
-    let (hint_rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), egui::Sense::hover());
-    {
-        let col = theme.state_color(snap.state);
-        let pulse = 0.55 + 0.45 * (ctx.time * 5.0).sin();
-        let p = ui.painter();
-        let c = egui::pos2(hint_rect.min.x + 8.0, hint_rect.center().y);
-        p.circle_filled(
-            c,
-            5.0,
-            crate::ui::theme::with_alpha(col, 0.18 * pulse + 0.12),
-        );
-        p.circle_filled(c, 2.6, col);
-        p.text(
-            egui::pos2(c.x + 12.0, c.y),
-            egui::Align2::LEFT_CENTER,
-            hint,
-            egui::FontId::new(11.5, egui::FontFamily::Proportional),
-            if snap.state == AssistantState::Idle {
-                theme.muted
-            } else {
-                col
-            },
-        );
-    }
-    ui.add_space(4.0);
-
-    // Composer.
-    let confirm_pending = snap.confirm.is_some();
-    let listening = snap.state == AssistantState::Listening;
-    let active = !matches!(
-        snap.state,
-        AssistantState::Idle | AssistantState::Error | AssistantState::Offline
-    );
-    // While listening, Enter anywhere (or Send) ends the recording and sends the
-    // spoken transcript (typed text is kept in the box for later).
-    let finish_enter = listening
-        && !confirm_pending
-        && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-    let mut finish_requested = false;
-    Frame::new()
-        .fill(theme.card)
-        .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let mut send_requested = false;
-            let mut enter = false;
-            let mut shift = false;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let btn_w = 78.0;
-                let mic_w = 66.0;
-                let te_w = (ui.available_width() - btn_w - mic_w - 16.0).max(120.0);
-
-                // Mic / Stop toggle (matches the compact orb's controls).
-                let (mic_label, mic_tip) = if active {
-                    (ctx.t("btn_stop"), ctx.t("btn_stop_tip"))
-                } else {
-                    (ctx.t("btn_trigger"), ctx.t("btn_trigger_tip"))
-                };
-                let mic = egui::Button::new(RichText::new(mic_label).size(12.0).strong().color(
-                    if active {
-                        theme.text
-                    } else {
-                        Color32::from_rgb(3, 12, 20)
-                    },
-                ))
-                .fill(if active { theme.card_hi } else { theme.accent })
-                .stroke(Stroke::new(
-                    1.0,
-                    if active {
-                        theme.border
-                    } else {
-                        theme::lighten(theme.accent, 0.25)
-                    },
-                ))
-                .corner_radius(CornerRadius::same(9))
-                .min_size(Vec2::new(mic_w, 38.0));
-                if ui
-                    .add_enabled(!confirm_pending, mic)
-                    .on_hover_text(mic_tip)
-                    .clicked()
-                {
-                    if active {
-                        snap.cancel.store(true, Ordering::SeqCst);
-                        let _ = ctx.tx.send(BackendMsg::Stop);
-                    } else {
-                        let _ = ctx.tx.send(BackendMsg::StartListening);
-                    }
-                }
-
-                let hint = if listening {
-                    ctx.t("chat_input_hint_listening")
-                } else {
-                    ctx.t("chat_input_hint")
-                };
-                let te = TextEdit::multiline(&mut state.input)
-                    .hint_text(RichText::new(hint).size(12.5).color(theme.faint))
-                    .desired_width(te_w)
-                    .desired_rows(2)
-                    .return_key(None)
-                    .font(egui::FontId::new(13.5, egui::FontFamily::Proportional))
-                    .margin(Margin::symmetric(8, 7))
-                    .text_color(theme.text);
-                let resp = ui.add(te);
-                let focused = resp.has_focus();
-                let key = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift));
-                enter = key.0;
-                shift = key.1;
-                let can_send = (!state.input.trim().is_empty() || listening) && !confirm_pending;
-                let send_label = if listening {
-                    ctx.t("chat_send_voice")
-                } else {
-                    ctx.t("chat_send")
-                };
-                let btn = egui::Button::new(
-                    RichText::new(send_label)
-                        .color(Color32::from_rgb(3, 12, 20))
-                        .strong(),
-                )
-                .fill(if can_send {
-                    theme.accent
-                } else {
-                    theme::mix(theme.accent, theme.card, 0.72)
-                })
-                .stroke(Stroke::new(1.0, theme.accent_border))
-                .corner_radius(CornerRadius::same(9))
-                .min_size(Vec2::new(btn_w, 38.0));
-                let btn = ui.add_enabled(can_send, btn);
-                let send_tip = if listening {
-                    ctx.t("chat_send_voice_tip")
-                } else {
-                    ctx.t("chat_send_tip")
-                };
-                if btn.on_hover_text(send_tip).clicked() {
-                    send_requested = true;
-                }
-                // Enter sends; Shift+Enter inserts a newline (return_key is disabled
-                // so the widget itself never inserts newlines).
-                if focused && enter && !confirm_pending {
-                    if shift {
-                        state.input.push('\n');
-                    } else {
-                        send_requested = true;
-                    }
-                }
-            });
-            if send_requested && !confirm_pending {
-                if listening {
-                    finish_requested = true;
-                } else {
-                    let text = state.input.trim().to_string();
-                    if !text.is_empty() {
-                        state.input.clear();
-                        let _ = ctx.tx.send(BackendMsg::UserText { text, speak: true });
-                    }
-                }
-            }
-        });
     if finish_requested || finish_enter {
         let _ = ctx.tx.send(BackendMsg::FinishListening);
     }

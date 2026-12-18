@@ -22,6 +22,7 @@ pub fn hint_key(state: AssistantState) -> &'static str {
         AssistantState::Executing => "hint_executing",
         AssistantState::Speaking => "hint_speaking",
         AssistantState::AwaitingConfirm => "hint_awaiting",
+        AssistantState::AwaitingInput => "hint_awaiting_input",
         AssistantState::Error => "hint_error",
         AssistantState::Offline => "hint_offline",
     }

@@ -82,7 +82,8 @@ WHAT IT DOES:
      else Python venv) and links it on PATH as ~/.local/bin/edge-tts
   8. Optionally installs helper tools: ffmpeg (needed by edge-tts voices),
      grim, wl-clipboard, playerctl, pipewire (pw-cli), libnotify (notify-send)
-  9. Installs the desktop entry and icon; --autostart adds the autostart entry
+  9. Installs the desktop entry and PNG icon set (16-512px); --autostart adds
+     the autostart entry
 
 The script is idempotent and never deletes user data. Network downloads use
 curl (or wget); model, voice, Piper and edge-tts failures are warnings, not
@@ -659,8 +660,9 @@ fi
 log "Installing desktop integration"
 
 APPS_DIR="$DATA_HOME/applications"
-ICON_DIR="$DATA_HOME/icons/hicolor/scalable/apps"
-mkdir -p "$APPS_DIR" "$ICON_DIR"
+ICON_ROOT="$DATA_HOME/icons/hicolor"
+ICON_SRC_DIR="$SCRIPT_DIR/assets/icons"
+mkdir -p "$APPS_DIR"
 
 if [ -f "$SCRIPT_DIR/packaging/xyrion.desktop" ]; then
     cp -f "$SCRIPT_DIR/packaging/xyrion.desktop" "$APPS_DIR/xyrion.desktop"
@@ -669,12 +671,24 @@ else
     warn "packaging/xyrion.desktop not found; skipping desktop entry."
 fi
 
-if [ -f "$SCRIPT_DIR/assets/xyrion.svg" ]; then
-    cp -f "$SCRIPT_DIR/assets/xyrion.svg" "$ICON_DIR/xyrion.svg"
-    ok "Icon: $ICON_DIR/xyrion.svg"
+# Full-color PNG icon theme sizes. The old scalable SVG is no longer installed,
+# and any stale copy left by a previous install is removed.
+installed_icons=0
+for size in 16 24 32 48 64 128 256 512; do
+    src_icon="$ICON_SRC_DIR/xyrion-${size}.png"
+    if [ -f "$src_icon" ]; then
+        mkdir -p "$ICON_ROOT/${size}x${size}/apps"
+        cp -f "$src_icon" "$ICON_ROOT/${size}x${size}/apps/xyrion.png"
+        installed_icons=$((installed_icons + 1))
+    fi
+done
+if [ "$installed_icons" -gt 0 ]; then
+    ok "Icons: $ICON_ROOT/<size>x<size>/apps/xyrion.png ($installed_icons PNG sizes)"
 else
-    warn "assets/xyrion.svg not found; skipping icon."
+    warn "assets/icons/xyrion-*.png not found; skipping icons."
 fi
+rm -f "$ICON_ROOT/scalable/apps/xyrion.svg"
+rmdir "$ICON_ROOT/scalable/apps" "$ICON_ROOT/scalable" 2>/dev/null || true
 
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
@@ -733,11 +747,13 @@ ${C_GREEN}${C_RESET}Xyrion is installed. Next steps:
   4. Bind a hotkey for push-to-talk (niri example, in ~/.config/niri/config.kdl):
        Mod+Space { spawn "xyrion" "trigger"; }
      Other CLI commands: xyrion toggle | xyrion ask "..." | xyrion stop
-  5. Voices: Settings -> Voice lists local Piper voices (News TTS female,
-     Indo Goreng male, and any other .onnx voices in $PIPER_DIR) plus online
-     edge-tts voices. The default is the local Indonesian voice
-     piper:id_ID-news_tts-medium. Edge voices need edge-tts + ffmpeg and send
-     the spoken text to Microsoft; local Piper voices work offline.
+  5. Voices: Settings -> Voice lists the free online Google Translate voices
+     (google:auto / google:id-ID / google:en-US), local Piper voices (News TTS
+     female, Indo Goreng male, and any other .onnx voices in $PIPER_DIR), and
+     online edge-tts voices. The default is google:auto: spoken text goes to
+     Google (no API key), falling back automatically to Edge TTS (edge-tts +
+     ffmpeg; text goes to Microsoft) and then to local Piper. Set
+     default_voice = "piper:id_ID-news_tts-medium" for fully offline speech.
   6. Speech check: say "hey xiryuu" while idle or run `xyrion trigger` and watch
      the Activity panel. If STT/TTS model paths differ, set them in Settings.
 
