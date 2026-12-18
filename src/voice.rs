@@ -1309,7 +1309,52 @@ fn speak_inner(
     }
     match resolve_voice(voice, paths, language) {
         ResolvedVoice::Piper(model) => speak_piper(shared, voice, audio, clean_text, &model),
-        ResolvedVoice::Edge(name) => speak_edge(shared, paths, voice, audio, clean_text, &name),
+        ResolvedVoice::Edge(name) => {
+            match speak_edge(shared, paths, voice, audio, clean_text, &name) {
+                Ok(()) => Ok(()),
+                Err(edge_err) => {
+                    if is_cancelled(shared) {
+                        return Ok(());
+                    }
+                    if tts_debug() {
+                        eprintln!(
+                            "xyrion tts: edge failed: {edge_err}; trying local Piper fallback"
+                        );
+                    }
+                    crate::backend::log_tool_error(paths, "tts-edge-failed", &edge_err);
+                    let model = tts_model_path(paths, voice);
+                    if model.is_file() && find_piper(&voice.tts_binary).is_some() {
+                        match speak_piper(shared, voice, audio, clean_text, &model) {
+                            Ok(()) => {
+                                if tts_debug() {
+                                    eprintln!("xyrion tts: local Piper fallback OK");
+                                }
+                                crate::state::with_shared(shared, |s| {
+                                    s.toast(
+                                        "TTS online gagal; beralih ke suara lokal Piper",
+                                        false,
+                                    );
+                                });
+                                Ok(())
+                            }
+                            Err(piper_err) => {
+                                let combined = format!(
+                                    "{edge_err} | fallback Piper lokal juga gagal: {piper_err}"
+                                );
+                                crate::backend::log_tool_error(
+                                    paths,
+                                    "tts-fallback-failed",
+                                    &combined,
+                                );
+                                Err(combined)
+                            }
+                        }
+                    } else {
+                        Err(edge_err)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1587,7 +1632,7 @@ fn run_polled_command(
         let detail: String = stderr
             .lines()
             .rev()
-            .take(3)
+            .take(8)
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
@@ -1616,17 +1661,32 @@ fn run_polled_command(
 // the helper cannot be started (non-script install, missing module, crash).
 
 const EDGE_BRIDGE_SCRIPT: &str = r#"
-import asyncio, json, sys
+import asyncio, json, os, sys
 try:
     import edge_tts
 except Exception as e:
     print(json.dumps({"ok": False, "error": "import failed: %s" % e}), flush=True)
     raise SystemExit(1)
+async def _attempt(text, voice, out):
+    try:
+        os.unlink(out)
+    except FileNotFoundError:
+        pass
+    await edge_tts.Communicate(text, voice).save(out)
 async def _synth(req):
     text = req.get("text") or ""
     voice = req.get("voice") or ""
     out = req.get("out") or ""
-    await edge_tts.Communicate(text, voice).save(out)
+    last = None
+    for attempt in range(2):
+        try:
+            await asyncio.wait_for(_attempt(text, voice, out), timeout=10)
+            return
+        except Exception as e:
+            last = e
+            if attempt == 0:
+                await asyncio.sleep(0.6)
+    raise RuntimeError("2 attempts failed: %s: %s" % (type(last).__name__, last))
 async def main():
     for line in sys.stdin:
         line = line.strip()
@@ -1694,8 +1754,12 @@ fn edge_python_for(edge_bin: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(prog))
 }
 
-/// Budget for a single helper request before falling back to the CLI.
-const EDGE_HELPER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Budget for one helper request (the helper itself retries twice with a 10 s
+/// per-attempt timeout, so this also covers backoff/protocol overhead).
+const EDGE_HELPER_TIMEOUT: Duration = Duration::from_secs(26);
+/// Budget for the one-shot `edge-tts` CLI fallback (used when the helper cannot
+/// be started/imported; slow service failures fall back to local Piper instead).
+const EDGE_CLI_TIMEOUT: Duration = Duration::from_secs(25);
 
 fn spawn_edge_bridge(python: &Path) -> Result<EdgeBridge, String> {
     let mut child = Command::new(python)
@@ -1811,9 +1875,12 @@ fn edge_bridge_synth(
                             .and_then(|e| e.as_str())
                             .unwrap_or("unknown error")
                             .to_string();
-                        // A failed synthesis may leave the helper unhealthy; drop it so
-                        // the next request starts clean (CLI fallback handles this one).
-                        *guard = None;
+                        // The helper loop stays alive after a failed synthesis (it already
+                        // retried transient service errors), so the next spoken reply can
+                        // reuse the warm process. Import failures are fatal to the helper.
+                        if err.starts_with("import failed") {
+                            *guard = None;
+                        }
                         return Err(PolledCommandError::Failed(format!(
                             "edge-tts helper error: {err}"
                         )));
@@ -1947,13 +2014,22 @@ fn speak_edge(
             Err(PolledCommandError::Cancelled) => return Ok(()),
             Err(PolledCommandError::Failed(e)) => {
                 if tts_debug() {
-                    eprintln!("xyrion tts: edge helper failed, falling back to CLI: {e}");
+                    eprintln!("xyrion tts: edge helper failed: {e}");
                 }
                 bridge_failure = Some(e);
             }
         }
     }
-    if !bridge_used {
+    // When the helper already retried and still got a service error (or timed out),
+    // the CLI would hit the same flaky service and add another long wait. Let the
+    // caller fall back to local Piper instead. If the helper simply could not be
+    // started/imported/parsed, the one-shot CLI is still worth trying.
+    let skip_cli = bridge_failure
+        .as_deref()
+        .map(|e| e.starts_with("edge-tts helper error:") || e.contains("timed out"))
+        .unwrap_or(false);
+    if !bridge_used && !skip_cli {
+        let _ = fs::remove_file(mp3.path());
         let edge_args: Vec<OsString> = vec![
             "-v".into(),
             edge_voice.into(),
@@ -1963,13 +2039,7 @@ fn speak_edge(
             mp3.path().as_os_str().to_os_string(),
             "--no-progress".into(),
         ];
-        match run_polled_command(
-            shared,
-            &edge_bin,
-            &edge_args,
-            PIPER_SYNTHESIS_TIMEOUT,
-            "edge-tts",
-        ) {
+        match run_polled_command(shared, &edge_bin, &edge_args, EDGE_CLI_TIMEOUT, "edge-tts") {
             Ok(()) => {}
             Err(PolledCommandError::Cancelled) => return Ok(()),
             Err(PolledCommandError::Failed(e)) => {
@@ -1978,6 +2048,14 @@ fn speak_edge(
                 ));
             }
         }
+    }
+    if !bridge_used && skip_cli {
+        let detail = bridge_failure
+            .take()
+            .unwrap_or_else(|| "edge-tts service error".to_string());
+        return Err(format!(
+            "edge-tts synthesis failed: {detail}. The online Edge TTS service did not respond after retries."
+        ));
     }
     if tts_debug() {
         eprintln!(

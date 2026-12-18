@@ -1258,6 +1258,7 @@ impl Worker {
             Err(e) => failed = Some(format!("gagal membuat thread TTS: {e}")),
         }
         if let Some(e) = failed {
+            crate::backend::tools::log_tool_error(&self.paths, "tts", &e);
             crate::state::with_shared(&self.shared, |s| {
                 s.add_activity(
                     ActivityKind::Error,

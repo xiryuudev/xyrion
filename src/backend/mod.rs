@@ -30,6 +30,12 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
 
+/// Append a diagnostics line to `~/.local/share/xyrion/logs/tool-errors.log`.
+/// Public within the crate so the voice module can log TTS/edge failures too.
+pub(crate) fn log_tool_error(paths: &AppPaths, kind: &str, detail: &str) {
+    tools::log_tool_error(paths, kind, detail);
+}
+
 /// Spawn the backend worker thread and return the channel used to talk to it.
 ///
 /// The worker owns the SQLite connection, the skill registry, the MCP clients and
