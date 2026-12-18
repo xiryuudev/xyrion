@@ -167,18 +167,32 @@ pub fn run(paths: &AppPaths) -> Result<(), String> {
     let infos = skills::skill_infos(&reg, &last_used);
     let default_cfg = Config::default();
     let sys_prompt = prompt::build_system_prompt(&default_cfg, &infos, &[], &[], false);
-    for needle in [
-        "KEBIJAKAN SKILLS-FIRST",
-        "`time` (v1, python, builtin)",
-        "`waktu_salat` (v1, python, builtin)",
-        "`cuaca` (v1, python, builtin)",
-        "`dadu` (v1, rhai, builtin)",
-        "skill_<slug>",
-        "ingat",
-        "buat_skill",
-        "update_skill",
-    ] {
-        if !sys_prompt.contains(needle) {
+    // Built-in skills can be auto-upgraded in the user's config dir (version > 1),
+    // so assert against the versions actually present in the registry rather than
+    // hardcoding v1.
+    let version_of = |slug: &str| -> u32 {
+        infos
+            .iter()
+            .find(|s| s.slug == slug)
+            .map(|s| s.version)
+            .unwrap_or(1)
+    };
+    let needles: Vec<String> = vec![
+        "KEBIJAKAN SKILLS-FIRST".into(),
+        format!("`time` (v{}, python, builtin)", version_of("time")),
+        format!(
+            "`waktu_salat` (v{}, python, builtin)",
+            version_of("waktu_salat")
+        ),
+        format!("`cuaca` (v{}, python, builtin)", version_of("cuaca")),
+        format!("`dadu` (v{}, rhai, builtin)", version_of("dadu")),
+        "skill_<slug>".into(),
+        "ingat".into(),
+        "buat_skill".into(),
+        "update_skill".into(),
+    ];
+    for needle in &needles {
+        if !sys_prompt.contains(needle.as_str()) {
             return Err(fail(format!(
                 "system prompt tidak memuat '{}' (katalog/policy skill)",
                 needle
