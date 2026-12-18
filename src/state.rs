@@ -280,6 +280,9 @@ pub enum BackendMsg {
         speak: bool,
     },
     StartListening,
+    /// End the current recording now (keeping the captured audio) and transcribe/send
+    /// it; sent by Enter/Send while the chat is listening.
+    FinishListening,
     Stop,
     Confirm {
         id: u64,

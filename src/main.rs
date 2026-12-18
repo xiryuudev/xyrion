@@ -87,6 +87,14 @@ fn run_gui(paths: &AppPaths) -> ExitCode {
     // Wake-word listener (VAD-gated Whisper tiny). It watches shared.config so
     // toggling wake_enabled in Settings applies immediately.
     xyrion::voice::spawn_wake_listener(shared.clone(), paths.clone(), tx.clone());
+    // Warm the persistent edge-tts helper so the first spoken answer starts fast.
+    {
+        let voice = shared
+            .lock()
+            .map(|s| s.config.voice.clone())
+            .unwrap_or_default();
+        xyrion::voice::prewarm_edge(&voice);
+    }
     match xyrion::ui::run(shared, tx, paths.clone()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

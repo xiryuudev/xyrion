@@ -468,6 +468,35 @@ pub(crate) enum ConfirmOutcome {
     Cancelled,
 }
 
+/// Append a tool-block/failure line to `~/.local/share/xyrion/logs/tool-errors.log`
+/// (rotated at ~512 KB) so "blocked/failed" reports can be diagnosed after the fact.
+pub(crate) fn log_tool_error(paths: &crate::config::AppPaths, kind: &str, detail: &str) {
+    use std::io::Write;
+    let dir = paths.data_dir.join("logs");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("tool-errors.log");
+    if std::fs::metadata(&path)
+        .map(|m| m.len() > 512 * 1024)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(
+            file,
+            "{} [{kind}] {}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            detail.replace('\n', " ")
+        );
+    }
+}
+
 pub(crate) fn permission_mode(cfg: &Config, category: &str) -> PermissionMode {
     match category {
         "file_read" => cfg.permissions.file_read,

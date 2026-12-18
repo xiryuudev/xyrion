@@ -848,6 +848,13 @@ impl Worker {
                     format!("Skill '{}' gagal: {}", slug, truncate_exact(&first, 100)),
                     true,
                 );
+                let paths = self.paths.clone();
+                let log_line = format!(
+                    "{} | {}",
+                    truncate_exact(&detail, 200),
+                    truncate_exact(&outcome.output, 400)
+                );
+                crate::backend::tools::log_tool_error(&paths, "skill-test", &log_line);
             }
         });
     }

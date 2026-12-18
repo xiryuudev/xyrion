@@ -23,7 +23,7 @@ use cpal::{Device, FromSample, Host, Sample, SampleFormat, SizedSample, Stream, 
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -57,6 +57,143 @@ const LEVEL_GAIN: f32 = 6.0;
 
 const PIPER_SEARCH_HINT: &str = "PATH, ~/.local/bin, ~/.cargo/bin, ~/.local/share/xyrion/piper-venv/bin and ~/.local/share/xyrion/bin";
 
+// ---------------------------------------------------------------------------
+// Adaptive noise floor VAD
+// ---------------------------------------------------------------------------
+//
+// A fixed RMS threshold is fragile: mics with AGC or audible ambient noise can
+// sit above `audio.vad_threshold` (default 0.02) all the time, so the wake
+// listener treats noise as speech forever and push-to-talk never sees silence.
+//
+// Each capture starts with a ~240 ms calibration window whose two quietest
+// chunks estimate the ambient noise floor; the effective threshold is
+// `max(vad_threshold, low2avg * 1.8 + 0.005)` capped so a noisy calibration
+// (e.g. speech already in progress) cannot hide the speech. The estimate adapts
+// slowly while waiting and freezes once speech starts. The captured buffer
+// always includes the calibration window, so speech that starts immediately is
+// still transcribed.
+
+/// Number of ~30 ms non-silent chunks used for the start-of-capture calibration window.
+const CALIBRATION_CHUNKS: u32 = 8;
+/// Upper bound (in polls) for calibration while the capture stream delivers
+/// startup silence/zeros (e.g. 100–300 ms before PipeWire/ALSA starts flowing).
+const CALIBRATION_MAX_CHUNKS: u32 = 40;
+/// Chunks quieter than this during calibration are treated as stream startup /
+/// digital silence rather than as an ambient measurement of zero.
+const CALIBRATION_SILENCE_RMS: f32 = 0.0008;
+/// Debug logging for recording/transcription latency when set to a non-zero value.
+fn record_debug() -> bool {
+    std::env::var("XYRION_VOICE_DEBUG")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false)
+}
+
+/// Effective VAD threshold for a measured ambient noise floor. The configured
+/// `vad_threshold` is treated as a minimum; the noise floor lifts it above the
+/// ambient RMS while a cap keeps a noisy calibration chunk from drowning speech.
+fn vad_threshold_for(base: f32, noise: Option<f32>) -> f32 {
+    let base = if base.is_finite() {
+        base.clamp(0.001, 1.0)
+    } else {
+        0.02
+    };
+    match noise {
+        Some(n) if n.is_finite() && n > 0.0 => {
+            let adaptive = n * 1.8 + 0.005;
+            let cap = (base + 0.06).max(n * 1.35 + 0.004);
+            base.max(adaptive.min(cap)).clamp(0.001, 1.0)
+        }
+        _ => base,
+    }
+}
+
+/// Tracks the ambient noise floor for one capture. Each capture begins with a
+/// ~240 ms calibration window whose lowest chunks estimate the noise floor; this
+/// avoids both stale cached floors and a noisy calibration hiding speech. While
+/// waiting for speech the estimate adapts slowly; once speech starts it freezes.
+struct NoiseTracker {
+    value: Option<f32>,
+    samples: u32,
+    seen: u32,
+    lowest: [f32; 2],
+    peak: f32,
+}
+
+impl NoiseTracker {
+    fn new() -> Self {
+        Self {
+            value: None,
+            samples: 0,
+            seen: 0,
+            lowest: [f32::INFINITY; 2],
+            peak: 0.0,
+        }
+    }
+
+    fn is_calibrating(&self) -> bool {
+        self.value.is_none()
+    }
+
+    /// Peak chunk RMS seen during calibration (used to notice speech that began
+    /// inside the calibration window; the captured buffer still contains it).
+    fn calibration_peak(&self) -> f32 {
+        self.peak
+    }
+
+    /// Accumulate the initial calibration chunks; returns true once calibrated.
+    /// Startup silence/zeros are skipped so a new stream (whose audio takes a few
+    /// polls to start flowing) does not calibrate the noise floor to zero; if the
+    /// stream stays silent for `CALIBRATION_MAX_CHUNKS` we fall back to silence.
+    fn calibrate(&mut self, rms: f32) -> bool {
+        let rms = if rms.is_finite() { rms.max(0.0) } else { 0.0 };
+        self.seen += 1;
+        if rms >= CALIBRATION_SILENCE_RMS {
+            self.samples += 1;
+            self.peak = self.peak.max(rms);
+            // Track the two quietest chunks; their average estimates the ambient floor
+            // even when speech starts inside the calibration window.
+            if rms < self.lowest[0] {
+                self.lowest[1] = self.lowest[0];
+                self.lowest[0] = rms;
+            } else if rms < self.lowest[1] {
+                self.lowest[1] = rms;
+            }
+        }
+        if self.samples >= CALIBRATION_CHUNKS || self.seen >= CALIBRATION_MAX_CHUNKS {
+            let (a, b) = (self.lowest[0], self.lowest[1]);
+            let low = if b.is_finite() {
+                (a + b) * 0.5
+            } else if a.is_finite() {
+                a
+            } else {
+                0.0005
+            };
+            let value = low.clamp(0.0005, 0.5);
+            self.value = Some(value);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Feed a chunk measured while nobody is speaking.
+    fn observe_ambient(&mut self, rms: f32) {
+        if let Some(v) = self.value {
+            let next = if rms < v {
+                v * 0.6 + rms * 0.4
+            } else {
+                v * 0.96 + rms * 0.04
+            };
+            let next = next.clamp(0.0005, 0.5);
+            self.value = Some(next);
+        }
+    }
+
+    fn threshold(&self, base: f32) -> f32 {
+        vad_threshold_for(base, self.value)
+    }
+}
+
 // ===========================================================================
 // Public API
 // ===========================================================================
@@ -79,9 +216,22 @@ pub fn record_utterance(
     paths: &AppPaths,
     audio: &AudioConfig,
 ) -> Result<Vec<f32>, String> {
+    record_utterance_until(shared, paths, audio, Arc::new(AtomicBool::new(false)))
+}
+
+/// Like [`record_utterance`], but stops early (keeping the audio captured so far)
+/// when `finish` becomes true. Used by the backend's `FinishListening` message
+/// (Enter/Send while still listening): recording ends, the recorded audio is
+/// transcribed and sent automatically.
+pub fn record_utterance_until(
+    shared: &Shared,
+    paths: &AppPaths,
+    audio: &AudioConfig,
+    finish: Arc<AtomicBool>,
+) -> Result<Vec<f32>, String> {
     // Kept for API symmetry with the other voice entry points; recording needs no paths.
     let _ = paths;
-    let result = record_utterance_inner(shared, audio);
+    let result = record_utterance_inner(shared, audio, Some(&finish));
     // Always leave the orb at rest, including on errors and cancellation.
     set_level(shared, 0.0);
     result
@@ -589,7 +739,11 @@ fn tail_chars(text: &str, max: usize) -> String {
 // Recording
 // ===========================================================================
 
-fn record_utterance_inner(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f32>, String> {
+fn record_utterance_inner(
+    shared: &Shared,
+    audio: &AudioConfig,
+    finish: Option<&AtomicBool>,
+) -> Result<Vec<f32>, String> {
     let host = cpal::default_host();
     let device = select_input_device(&host, &audio.input_device)?;
     let label = device_label(&device);
@@ -630,7 +784,7 @@ fn record_utterance_inner(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f3
         .play()
         .map_err(|e| format!("Could not start microphone capture on '{label}': {e}"))?;
 
-    let vad_threshold = if audio.vad_threshold.is_finite() {
+    let vad_base = if audio.vad_threshold.is_finite() {
         audio.vad_threshold.clamp(0.001, 1.0)
     } else {
         0.02
@@ -639,12 +793,15 @@ fn record_utterance_inner(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f3
     let max_record_ms = audio.max_record_ms;
 
     let started = Instant::now();
+    let mut noise = NoiseTracker::new();
+    let mut effective_threshold = noise.threshold(vad_base);
     let mut has_speech = false;
     let mut last_speech = started;
     let mut processed = 0usize;
     let mut last_measured_rms = 0.0f32;
     let mut smoothed_level = 0.0f32;
     let mut loop_error: Option<String> = None;
+    let mut finish_requested = false;
 
     // The loop yields `true` when `shared.cancel` requested cancellation.
     let cancelled: bool = loop {
@@ -667,8 +824,38 @@ fn record_utterance_inner(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f3
         let elapsed = now.duration_since(started);
 
         // Speech detection uses only freshly arrived samples, so a stalled callback can
-        // never keep resetting `last_speech`.
-        if got_new && new_rms > vad_threshold {
+        // never keep resetting `last_speech`. Ambient noise raises the effective
+        // threshold above the configured minimum.
+        if got_new {
+            if noise.is_calibrating() {
+                if noise.calibrate(new_rms) {
+                    effective_threshold = noise.threshold(vad_base);
+                    // Speech may have started inside the calibration window; the
+                    // captured buffer has it, so mark speech and let the silence
+                    // timer run from here.
+                    if noise.calibration_peak() > effective_threshold {
+                        has_speech = true;
+                        last_speech = now;
+                    }
+                    if record_debug() {
+                        eprintln!(
+                            "xyrion record: calibrated noise={:.4} threshold={:.4} peak={:.4} speech={} after {}ms",
+                            noise.value.unwrap_or(0.0),
+                            effective_threshold,
+                            noise.calibration_peak(),
+                            has_speech,
+                            elapsed.as_millis()
+                        );
+                    }
+                } else {
+                    effective_threshold = noise.threshold(vad_base);
+                }
+            } else if !has_speech {
+                noise.observe_ambient(new_rms);
+                effective_threshold = noise.threshold(vad_base);
+            }
+        }
+        if got_new && !noise.is_calibrating() && new_rms > effective_threshold {
             has_speech = true;
             last_speech = now;
         }
@@ -685,6 +872,12 @@ fn record_utterance_inner(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f3
         smoothed_level = smoothed_level * 0.55 + target * 0.45;
         if set_level_and_check_cancel(shared, smoothed_level) {
             break true;
+        }
+        // "Finish listening" (Enter/Send while still listening): stop capturing but
+        // keep the audio we already have; the caller transcribes & sends it.
+        if finish.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+            finish_requested = true;
+            break false;
         }
 
         // Fatal stream errors are recorded by the error callback.
@@ -717,9 +910,22 @@ fn record_utterance_inner(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f3
         std::mem::take(&mut *guard)
     };
 
+    if record_debug() {
+        eprintln!(
+            "xyrion record: stop cancelled={} finish={} speech={} elapsed={}ms samples={} threshold={:.4}",
+            cancelled,
+            finish_requested,
+            has_speech,
+            started.elapsed().as_millis(),
+            interleaved_data.len(),
+            effective_threshold
+        );
+    }
     if let Some(err) = loop_error {
         return Err(format!("Microphone capture on '{label}' failed: {err}"));
     }
+    // `finish_requested` only shortens a recording that already contains speech;
+    // pressing Enter on a silent recording must not transcribe ambient noise.
     if cancelled || !has_speech {
         return Ok(Vec::new());
     }
@@ -733,7 +939,7 @@ fn record_utterance_inner(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f3
     if mono_16k.is_empty() {
         return Ok(Vec::new());
     }
-    let trim_threshold = (vad_threshold * 0.5).max(0.003);
+    let trim_threshold = (effective_threshold * 0.55).max(0.006);
     let trimmed = trim_near_silence(&mono_16k, TARGET_SAMPLE_RATE, trim_threshold);
     if trimmed.len() < MIN_UTTERANCE_SAMPLES {
         return Ok(Vec::new());
@@ -1399,6 +1605,299 @@ fn run_polled_command(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Persistent edge-tts helper
+// ---------------------------------------------------------------------------
+//
+// The `edge-tts` CLI is a Python program whose import (~1.5 s here) dominates
+// latency: the actual Edge synthesis round-trip is only ~0.5–0.9 s. Keeping one
+// Python process alive that imports `edge_tts` once and synthesizes requests
+// from stdin removes that startup cost. The CLI remains the fallback whenever
+// the helper cannot be started (non-script install, missing module, crash).
+
+const EDGE_BRIDGE_SCRIPT: &str = r#"
+import asyncio, json, sys
+try:
+    import edge_tts
+except Exception as e:
+    print(json.dumps({"ok": False, "error": "import failed: %s" % e}), flush=True)
+    raise SystemExit(1)
+async def _synth(req):
+    text = req.get("text") or ""
+    voice = req.get("voice") or ""
+    out = req.get("out") or ""
+    await edge_tts.Communicate(text, voice).save(out)
+async def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            await _synth(json.loads(line))
+            print(json.dumps({"ok": True}), flush=True)
+        except Exception as e:
+            print(json.dumps({"ok": False, "error": str(e)}), flush=True)
+asyncio.run(main())
+"#;
+
+struct EdgeBridge {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    rx: std::sync::mpsc::Receiver<Result<String, String>>,
+}
+
+/// One persistent helper process. Guarded by a mutex because TTS requests are
+/// serialized anyway; the lock also protects the request/response pairing.
+static EDGE_BRIDGE: Mutex<Option<EdgeBridge>> = Mutex::new(None);
+
+fn tts_debug() -> bool {
+    std::env::var("XYRION_TTS_DEBUG")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false)
+}
+
+/// Resolve the Python interpreter from an `edge-tts` script's shebang (uv/pipx
+/// installs put it in a dedicated venv). Returns `None` for non-Python launchers
+/// (shell wrappers, binaries) so we go straight to the CLI fallback instead of
+/// feeding Python code to the wrong interpreter.
+fn edge_python_for(edge_bin: &Path) -> Option<PathBuf> {
+    let resolved = fs::canonicalize(edge_bin).unwrap_or_else(|_| edge_bin.to_path_buf());
+    let content = fs::read_to_string(&resolved).ok()?;
+    let first = content.lines().next()?;
+    let shebang = first.strip_prefix("#!")?.trim();
+    let parts: Vec<&str> = shebang.split_whitespace().collect();
+    let (prog, extra) = (parts.first()?, parts.get(1).copied());
+    let name = Path::new(prog).file_name()?.to_string_lossy();
+    let is_python = |s: &str| {
+        let base = Path::new(s)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        base.starts_with("python")
+    };
+    if name == "env" || name.starts_with("env") {
+        // Skip `env -S` style flags to find the interpreter token.
+        let py = parts
+            .iter()
+            .skip(1)
+            .find(|p| !p.starts_with('-'))
+            .copied()?;
+        if !is_python(py) {
+            return None;
+        }
+        return find_in_path(py).or_else(|| Some(PathBuf::from(py)));
+    }
+    let _ = extra;
+    if !is_python(prog) {
+        return None;
+    }
+    Some(PathBuf::from(prog))
+}
+
+/// Budget for a single helper request before falling back to the CLI.
+const EDGE_HELPER_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn spawn_edge_bridge(python: &Path) -> Result<EdgeBridge, String> {
+    let mut child = Command::new(python)
+        .args(["-u", "-c", EDGE_BRIDGE_SCRIPT])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "could not start edge-tts helper ({}): {e}",
+                python.display()
+            )
+        })?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "edge-tts helper has no stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "edge-tts helper has no stdout".to_string())?;
+    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    std::thread::Builder::new()
+        .name("xyrion-edge-reader".into())
+        .spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Err("edge-tts helper exited".into()));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(line.trim_end().to_string())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("edge-tts helper read failed: {e}")));
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("could not start edge-tts reader thread: {e}"))?;
+    Ok(EdgeBridge { child, stdin, rx })
+}
+
+fn ensure_edge_bridge(python: &Path) -> Result<(), String> {
+    let mut guard = EDGE_BRIDGE.lock().unwrap_or_else(|p| p.into_inner());
+    let alive = guard
+        .as_mut()
+        .map(|b| b.child.try_wait().ok().flatten().is_none())
+        .unwrap_or(false);
+    if alive {
+        return Ok(());
+    }
+    *guard = None;
+    *guard = Some(spawn_edge_bridge(python)?);
+    Ok(())
+}
+
+/// Synthesize with the persistent helper. `Err(Cancelled)` means the caller
+/// asked to stop; `Err(Failed)` lets `speak_edge` fall back to the CLI.
+fn edge_bridge_synth(
+    shared: &Shared,
+    python: &Path,
+    voice: &str,
+    text: &str,
+    out: &Path,
+    timeout: Duration,
+) -> Result<(), PolledCommandError> {
+    let req = serde_json::json!({
+        "voice": voice,
+        "text": text,
+        "out": out.to_string_lossy(),
+    });
+    let mut guard = EDGE_BRIDGE.lock().unwrap_or_else(|p| p.into_inner());
+    let alive = guard
+        .as_mut()
+        .map(|b| b.child.try_wait().ok().flatten().is_none())
+        .unwrap_or(false);
+    if !alive {
+        *guard = None;
+        match spawn_edge_bridge(python) {
+            Ok(b) => *guard = Some(b),
+            Err(e) => return Err(PolledCommandError::Failed(e)),
+        }
+    }
+    let bridge = guard.as_mut().expect("bridge just ensured");
+    let write_result = writeln!(bridge.stdin, "{req}").and_then(|_| bridge.stdin.flush());
+    if let Err(e) = write_result {
+        *guard = None;
+        return Err(PolledCommandError::Failed(format!(
+            "edge-tts helper write failed: {e}"
+        )));
+    }
+    let started = Instant::now();
+    loop {
+        match bridge.rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(Ok(line)) => {
+                let parsed = serde_json::from_str::<serde_json::Value>(&line);
+                match parsed {
+                    Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => {
+                        return Ok(());
+                    }
+                    Ok(v) => {
+                        let err = v
+                            .get("error")
+                            .and_then(|e| e.as_str())
+                            .unwrap_or("unknown error")
+                            .to_string();
+                        // A failed synthesis may leave the helper unhealthy; drop it so
+                        // the next request starts clean (CLI fallback handles this one).
+                        *guard = None;
+                        return Err(PolledCommandError::Failed(format!(
+                            "edge-tts helper error: {err}"
+                        )));
+                    }
+                    Err(e) => {
+                        *guard = None;
+                        return Err(PolledCommandError::Failed(format!(
+                            "edge-tts helper returned invalid JSON: {e}"
+                        )));
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                *guard = None;
+                return Err(PolledCommandError::Failed(e));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if is_cancelled(shared) {
+                    if let Some(mut b) = guard.take() {
+                        let _ = b.child.kill();
+                        let _ = b.child.wait();
+                    }
+                    return Err(PolledCommandError::Cancelled);
+                }
+                if started.elapsed() >= timeout {
+                    if let Some(mut b) = guard.take() {
+                        let _ = b.child.kill();
+                        let _ = b.child.wait();
+                    }
+                    return Err(PolledCommandError::Failed(format!(
+                        "edge-tts helper timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                *guard = None;
+                return Err(PolledCommandError::Failed(
+                    "edge-tts helper disconnected".into(),
+                ));
+            }
+        }
+    }
+}
+
+/// Start the persistent edge-tts helper in the background at app start (and
+/// after settings changes) so the first spoken reply does not pay Python's
+/// import cost. Safe to call repeatedly; does nothing when no edge voice is
+/// configured or the edge binary is unavailable.
+pub fn prewarm_edge(voice: &VoiceConfig) {
+    if !voice.enabled {
+        return;
+    }
+    let wants_edge = voice.default_voice.trim().starts_with("edge:")
+        || voice
+            .language_voices
+            .values()
+            .any(|v| v.trim().starts_with("edge:"))
+        || voice.tts_model.trim().starts_with("edge:");
+    if !wants_edge {
+        return;
+    }
+    let wanted = if voice.edge_binary.trim().is_empty() {
+        "edge-tts"
+    } else {
+        voice.edge_binary.trim()
+    };
+    let Some(edge_bin) = find_piper(wanted) else {
+        return;
+    };
+    let Some(python) = edge_python_for(&edge_bin) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("xyrion-edge-prewarm".into())
+        .spawn(move || {
+            if let Err(e) = ensure_edge_bridge(&python) {
+                if tts_debug() {
+                    eprintln!("xyrion tts: edge prewarm failed: {e}");
+                }
+            }
+        });
+}
+
 fn speak_edge(
     shared: &Shared,
     _paths: &AppPaths,
@@ -1427,32 +1926,69 @@ fn speak_edge(
     let txt = TempPath::new("xyrion-edge", "txt");
     let mp3 = TempPath::new("xyrion-edge", "mp3");
     let wav = TempPath::new("xyrion-edge", "wav");
+    let _ = fs::remove_file(mp3.path());
     fs::write(txt.path(), clean_text)
         .map_err(|e| format!("Could not write edge-tts text file: {e}"))?;
 
-    let edge_args: Vec<OsString> = vec![
-        "-v".into(),
-        edge_voice.into(),
-        "-f".into(),
-        txt.path().as_os_str().to_os_string(),
-        "--write-media".into(),
-        mp3.path().as_os_str().to_os_string(),
-        "--no-progress".into(),
-    ];
-    match run_polled_command(
-        shared,
-        &edge_bin,
-        &edge_args,
-        PIPER_SYNTHESIS_TIMEOUT,
-        "edge-tts",
-    ) {
-        Ok(()) => {}
-        Err(PolledCommandError::Cancelled) => return Ok(()),
-        Err(PolledCommandError::Failed(e)) => {
-            return Err(format!(
-                "edge-tts synthesis failed: {e}. Check the internet connection and the voice name '{edge_voice}'."
-            ));
+    let synth_started = Instant::now();
+    let python = edge_python_for(&edge_bin);
+    let mut bridge_used = false;
+    let mut bridge_failure: Option<String> = None;
+    if let Some(py) = &python {
+        match edge_bridge_synth(
+            shared,
+            py,
+            edge_voice,
+            clean_text,
+            mp3.path(),
+            EDGE_HELPER_TIMEOUT,
+        ) {
+            Ok(()) => bridge_used = true,
+            Err(PolledCommandError::Cancelled) => return Ok(()),
+            Err(PolledCommandError::Failed(e)) => {
+                if tts_debug() {
+                    eprintln!("xyrion tts: edge helper failed, falling back to CLI: {e}");
+                }
+                bridge_failure = Some(e);
+            }
         }
+    }
+    if !bridge_used {
+        let edge_args: Vec<OsString> = vec![
+            "-v".into(),
+            edge_voice.into(),
+            "-f".into(),
+            txt.path().as_os_str().to_os_string(),
+            "--write-media".into(),
+            mp3.path().as_os_str().to_os_string(),
+            "--no-progress".into(),
+        ];
+        match run_polled_command(
+            shared,
+            &edge_bin,
+            &edge_args,
+            PIPER_SYNTHESIS_TIMEOUT,
+            "edge-tts",
+        ) {
+            Ok(()) => {}
+            Err(PolledCommandError::Cancelled) => return Ok(()),
+            Err(PolledCommandError::Failed(e)) => {
+                return Err(format!(
+                    "edge-tts synthesis failed: {e}. Check the internet connection and the voice name '{edge_voice}'."
+                ));
+            }
+        }
+    }
+    if tts_debug() {
+        eprintln!(
+            "xyrion tts: edge synth via {} in {}ms{}",
+            if bridge_used { "helper" } else { "CLI" },
+            synth_started.elapsed().as_millis(),
+            bridge_failure
+                .as_deref()
+                .map(|e| format!(" (helper error: {e})"))
+                .unwrap_or_default()
+        );
     }
     if !mp3.path().is_file() {
         return Err(format!(
@@ -1463,6 +1999,7 @@ fn speak_edge(
         return Ok(());
     }
 
+    let ff_started = Instant::now();
     let ff_args: Vec<OsString> = vec![
         "-v".into(),
         "error".into(),
@@ -1488,6 +2025,12 @@ fn speak_edge(
     }
     if is_cancelled(shared) {
         return Ok(());
+    }
+    if tts_debug() {
+        eprintln!(
+            "xyrion tts: ffmpeg decode in {}ms",
+            ff_started.elapsed().as_millis()
+        );
     }
     let (mono, rate) = decode_wav_mono(wav.path())
         .map_err(|e| format!("edge-tts audio could not be decoded after ffmpeg: {e}"))?;
@@ -3214,7 +3757,7 @@ fn capture_wake_segment(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f32>
         );
     }
 
-    let threshold = if audio.vad_threshold.is_finite() {
+    let vad_base = if audio.vad_threshold.is_finite() {
         audio.vad_threshold.clamp(0.001, 1.0)
     } else {
         0.02
@@ -3224,6 +3767,8 @@ fn capture_wake_segment(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f32>
     // one segment (the next turn's transcription blocks capture briefly).
     let silence_ms = audio.silence_ms.max(1_500);
     let started = Instant::now();
+    let mut noise = NoiseTracker::new();
+    let mut threshold = noise.threshold(vad_base);
     let mut has_speech = false;
     let mut speech_started: Option<Instant> = None;
     let mut last_speech = started;
@@ -3241,20 +3786,55 @@ fn capture_wake_segment(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f32>
             stop_reason = Some(false);
             break;
         }
-        let (rms, total) = {
+        let (rms, total, got_new) = {
             let guard = interleaved.lock().unwrap_or_else(|p| p.into_inner());
             let total = guard.len();
             let start = processed.min(total);
-            (rms_interleaved(&guard[start..total], channels), total)
+            let got_new = total > start;
+            (
+                rms_interleaved(&guard[start..total], channels),
+                total,
+                got_new,
+            )
         };
         processed = total;
         let now = Instant::now();
-        if rms > max_rms {
+        if got_new && rms > max_rms {
             max_rms = rms;
         }
-        if rms > threshold {
+        // Learn the ambient noise floor while waiting for the wake phrase; freeze
+        // it once speech starts. Each segment calibrates over ~240 ms; the captured
+        // buffer includes audio from the start of the segment, so a phrase that
+        // began inside calibration still ends up in the transcript.
+        if !got_new {
+            // No new samples this poll; don't let a zero-length chunk poison the
+            // calibration window or look like silence.
+        } else if noise.is_calibrating() {
+            if noise.calibrate(rms) {
+                threshold = noise.threshold(vad_base);
+                if noise.calibration_peak() > threshold {
+                    has_speech = true;
+                    speech_started = Some(now);
+                    last_speech = now;
+                }
+            } else {
+                threshold = noise.threshold(vad_base);
+            }
+        } else if !has_speech {
+            noise.observe_ambient(rms);
+            threshold = noise.threshold(vad_base);
+        }
+        if got_new && !noise.is_calibrating() && rms > threshold {
             if speech_started.is_none() {
                 speech_started = Some(now);
+                if wake_debug() {
+                    eprintln!(
+                        "xyrion wake: speech start rms={:.4} threshold={:.4} noise={:.4}",
+                        rms,
+                        threshold,
+                        noise.value.unwrap_or(0.0)
+                    );
+                }
             }
             has_speech = true;
             last_speech = now;
@@ -3285,11 +3865,12 @@ fn capture_wake_segment(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f32>
     drop(stream);
     if wake_debug() {
         eprintln!(
-            "xyrion wake: segment stop={:?} elapsed={}ms max_rms={:.4} threshold={:.4} speech={}",
+            "xyrion wake: segment stop={:?} elapsed={}ms max_rms={:.4} threshold={:.4} noise={:.4} speech={}",
             stop_reason,
             started.elapsed().as_millis(),
             max_rms,
             threshold,
+            noise.value.unwrap_or(0.0),
             has_speech
         );
     }
@@ -3305,7 +3886,7 @@ fn capture_wake_segment(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f32>
         return Ok(Vec::new());
     }
     let mono_16k = resample_audio(&mono, input_rate, TARGET_SAMPLE_RATE);
-    let trim_threshold = (threshold * 0.5).max(0.003);
+    let trim_threshold = (threshold * 0.55).max(0.006);
     let trimmed = trim_near_silence(&mono_16k, TARGET_SAMPLE_RATE, trim_threshold);
     if trimmed.len() < MIN_UTTERANCE_SAMPLES {
         return Ok(Vec::new());
@@ -3395,6 +3976,41 @@ pub fn spawn_wake_listener(shared: Shared, paths: AppPaths, tx: BackendTx) {
 #[cfg(test)]
 mod v02_tests {
     use super::*;
+
+    #[test]
+    fn noise_tracker_skips_startup_silence_and_freezes_on_speech() {
+        // Startup zeros must not calibrate the floor to zero.
+        let mut n = NoiseTracker::new();
+        for _ in 0..12 {
+            assert!(!n.calibrate(0.0));
+        }
+        assert!(n.is_calibrating());
+        for _ in 0..8 {
+            n.calibrate(0.037);
+        }
+        assert!(!n.is_calibrating());
+        let t = n.threshold(0.02);
+        assert!(t > 0.06 && t < 0.09, "threshold={t}");
+        assert!(n.calibration_peak() < t);
+    }
+
+    #[test]
+    fn adaptive_vad_threshold_lifts_above_noise_floor() {
+        // Quiet mic keeps the configured minimum.
+        assert!((vad_threshold_for(0.02, None) - 0.02).abs() < 1e-6);
+        assert!((vad_threshold_for(0.02, Some(0.003)) - 0.02).abs() < 1e-6);
+        // The reported user's ambient noise floor (~0.037) must no longer trigger VAD.
+        let noisy = vad_threshold_for(0.02, Some(0.037));
+        assert!(noisy > 0.06 && noisy < 0.09, "threshold={noisy}");
+        // A user-configured higher minimum is respected.
+        assert!(vad_threshold_for(0.1, Some(0.037)) >= 0.1);
+        // Very loud ambient noise still gets a threshold above the floor.
+        let loud = vad_threshold_for(0.02, Some(0.12));
+        assert!(loud > 0.12, "threshold={loud}");
+        // Garbage inputs fall back to the default minimum.
+        assert!((vad_threshold_for(f32::NAN, None) - 0.02).abs() < 1e-6);
+        assert!((vad_threshold_for(0.02, Some(f32::NAN)) - 0.02).abs() < 1e-6);
+    }
 
     #[test]
     fn wake_phrase_matching_variants() {

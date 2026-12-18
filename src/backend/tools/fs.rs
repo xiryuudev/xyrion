@@ -115,14 +115,37 @@ pub fn is_sensitive_path(cfg: &WorkspaceConfig, raw: &str) -> bool {
     path_hits_sensitive(cfg, &p) || path_hits_sensitive(cfg, Path::new(raw.trim()))
 }
 
+/// True when the command contains a `..` path segment; used to refuse the
+/// skills-dir exception for traversal tricks like `~/.config/xyrion/skills/../config.toml`.
+fn has_parent_traversal(lower_cmd: &str) -> bool {
+    lower_cmd
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '/' | '\\' | ';' | '&' | '|' | '\'' | '"' | '`' | '(' | ')' | '$'
+                )
+        })
+        .any(|seg| seg == "..")
+}
+
 /// Conservative scan for bash commands that reference a sensitive directory.
 /// Matches the configured raw form, the expanded absolute path, `$HOME/...`,
 /// `~/...` and the bare relative path (e.g. `.ssh`).
+///
+/// Exception: commands may read/execute the managed skills directory
+/// (`~/.config/xyrion/skills/...`) so the assistant can debug skills with bash.
+/// The rest of the config dir (API key in config.toml, database, …) stays
+/// protected, and `..` traversal disables the exception.
 pub fn command_touches_sensitive(cfg: &WorkspaceConfig, command: &str) -> bool {
     let lower_cmd = command.to_ascii_lowercase();
     let home = std::env::var("HOME").unwrap_or_default();
+    let traversal = has_parent_traversal(&lower_cmd);
     for base in sensitive_bases(cfg) {
         let base_s = base.to_string_lossy().to_string();
+        let is_config_dir = !home.is_empty()
+            && (base_s == format!("{home}/.config/xyrion")
+                || base_s.trim_end_matches('/') == format!("{home}/.config/xyrion"));
         let mut tokens: Vec<String> = vec![base_s.clone()];
         if !home.is_empty() && base_s.starts_with(&home) {
             let rel = base_s[home.len()..].trim_start_matches('/').to_string();
@@ -147,7 +170,19 @@ pub fn command_touches_sensitive(cfg: &WorkspaceConfig, command: &str) -> bool {
             if t.len() < 4 {
                 continue;
             }
-            if lower_cmd.contains(&t) {
+            let mut from = 0usize;
+            while let Some(pos) = lower_cmd[from..].find(&t) {
+                let abs = from + pos;
+                let after = &lower_cmd[abs + t.len()..];
+                // `is_config_dir` + config base followed by `/skills` (or a token
+                // that ends with `/` followed by `skills`) is the allowed skills dir.
+                let skills_path = is_config_dir
+                    && (after.starts_with("/skills")
+                        || (t.ends_with('/') && after.starts_with("skills")));
+                if skills_path && !traversal {
+                    from = abs + t.len();
+                    continue;
+                }
                 return true;
             }
         }
@@ -655,5 +690,43 @@ impl Worker {
             Ok(o) => o,
             Err(e) => ToolOutcome::err(ActivityKind::File, e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::WorkspaceConfig;
+
+    fn cfg() -> WorkspaceConfig {
+        WorkspaceConfig::default()
+    }
+
+    #[test]
+    fn bash_sensitive_guard_allows_skills_dir_but_blocks_config() {
+        let c = cfg();
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(
+            command_touches_sensitive(
+                &c,
+                &format!("python3 {home}/.config/xyrion/skills/lokasi/run.py")
+            ) == false
+        );
+        assert!(command_touches_sensitive(&c, "ls ~/.config/xyrion/skills/lokasi") == false);
+        assert!(command_touches_sensitive(
+            &c,
+            "cat ~/.config/xyrion/config.toml"
+        ));
+        assert!(command_touches_sensitive(
+            &c,
+            "cat ~/.config/xyrion/skills/../config.toml"
+        ));
+        assert!(command_touches_sensitive(
+            &c,
+            "cp ~/.config/xyrion/skills/lokasi/run.py ~/.config/xyrion/config.toml"
+        ));
+        assert!(command_touches_sensitive(&c, "cat ~/.ssh/id_rsa"));
+        // Ordinary commands are untouched.
+        assert!(!command_touches_sensitive(&c, "ls -la /tmp && df -h"));
     }
 }

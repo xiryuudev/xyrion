@@ -163,4 +163,7 @@ pub(crate) struct Worker {
     pub(crate) last_update_check: Option<std::time::Instant>,
     /// Channel used by the most recent update check (detects channel changes).
     pub(crate) last_update_channel: String,
+    /// Set while a `record_utterance` helper thread is active; `FinishListening`
+    /// flips this flag so recording stops early and keeps the captured audio.
+    pub(crate) finish_listening: Option<Arc<AtomicBool>>,
 }

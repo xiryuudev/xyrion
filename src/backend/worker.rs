@@ -78,6 +78,7 @@ impl Worker {
             update_installing: false,
             last_update_check: None,
             last_update_channel: String::new(),
+            finish_listening: None,
         })
     }
 
@@ -127,6 +128,11 @@ impl Worker {
                 }
                 BackendMsg::Confirm { id, approved } => {
                     crate::state::resolve_confirm(&self.shared, id, approved);
+                }
+                BackendMsg::FinishListening => {
+                    if let Some(flag) = &self.finish_listening {
+                        flag.store(true, Ordering::SeqCst);
+                    }
                 }
                 BackendMsg::StartListening | BackendMsg::UserText { .. } if barge_in => {
                     // Barge-in: cut the current TTS and handle the new input next.
@@ -426,6 +432,9 @@ impl Worker {
         match msg {
             BackendMsg::UserText { text, speak } => self.handle_user_text(&text, speak),
             BackendMsg::StartListening => self.handle_start_listening(),
+            // Normally consumed by `pump_control` while a recording thread is active.
+            // If it arrives while idle it is simply a no-op.
+            BackendMsg::FinishListening => {}
             BackendMsg::Stop => {
                 self.cancel.store(true, Ordering::SeqCst);
                 self.mark_stopped();
@@ -570,6 +579,8 @@ impl Worker {
         let cfg = self.config();
         let catalog = crate::voice::catalog(&self.paths, &cfg.voice);
         crate::state::with_shared(&self.shared, |s| s.voice_catalog = catalog);
+        // If the user just switched to an edge voice, prewarm the helper now.
+        crate::voice::prewarm_edge(&cfg.voice);
     }
 
     fn handle_download_voice(&mut self, voice_id: &str) {
@@ -1046,20 +1057,36 @@ impl Worker {
         });
         // 1) record (helper thread so Stop stays responsive)
         let audio = cfg.audio.clone();
+        let voice_debug = std::env::var("XYRION_VOICE_DEBUG")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false);
+        let voice_t0 = std::time::Instant::now();
+        let finish = Arc::new(AtomicBool::new(false));
+        self.finish_listening = Some(finish.clone());
         let (tx, rx) = mpsc::channel();
         let shared = self.shared.clone();
         let paths = self.paths.clone();
         let spawned = thread::Builder::new()
             .name("xyrion-record".into())
             .spawn(move || {
-                let r = crate::voice::record_utterance(&shared, &paths, &audio);
+                let r = crate::voice::record_utterance_until(&shared, &paths, &audio, finish);
                 let _ = tx.send(r);
             });
         if spawned.is_err() {
+            self.finish_listening = None;
             self.voice_failure("Rekam gagal", "gagal membuat thread perekaman");
             return;
         }
-        let samples = match self.wait_result(&rx, false) {
+        let recorded = self.wait_result(&rx, false);
+        self.finish_listening = None;
+        if voice_debug {
+            eprintln!(
+                "xyrion voice: recording took {}ms (ok={})",
+                voice_t0.elapsed().as_millis(),
+                matches!(&recorded, Some(Ok(v)) if !v.is_empty())
+            );
+        }
+        let samples = match recorded {
             None => {
                 if self.cancelled() && !self.shutdown {
                     self.mark_stopped();
@@ -1107,6 +1134,7 @@ impl Worker {
         }
         // 2) transcribe
         self.set_state(AssistantState::Thinking, "Mentranskripsi...");
+        let stt_t0 = std::time::Instant::now();
         let voice = cfg.voice.clone();
         let (tx, rx) = mpsc::channel();
         let shared = self.shared.clone();
@@ -1142,6 +1170,13 @@ impl Worker {
                 return;
             }
         };
+        if voice_debug {
+            eprintln!(
+                "xyrion voice: transcription took {}ms (chars={})",
+                stt_t0.elapsed().as_millis(),
+                text.chars().count()
+            );
+        }
         if self.cancelled() || self.shutdown {
             if !self.shutdown {
                 self.mark_stopped();
@@ -1353,6 +1388,17 @@ impl Worker {
             truncate_chars(content, 6000)
         );
         let title = name.to_string();
+        if !ok {
+            crate::backend::tools::log_tool_error(
+                &self.paths,
+                name,
+                &format!(
+                    "{} | {}",
+                    truncate_exact(&args_text, 160),
+                    truncate_exact(content, 400)
+                ),
+            );
+        }
         crate::state::with_shared(&self.shared, |s| {
             s.add_activity(kind, title, full_summary, Some(detail), ok);
         });

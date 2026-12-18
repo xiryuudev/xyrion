@@ -339,12 +339,22 @@ impl Worker {
             return ToolOutcome::err(ActivityKind::Bash, "Argumen 'command' wajib diisi.");
         }
         if let Err(reason) = check_command(&cfg.workspace, &command) {
+            let short_reason = truncate_exact(reason.lines().next().unwrap_or(""), 95);
             crate::state::with_shared(&self.shared, |s| {
                 s.toast(
-                    format!("Perintah bash diblokir: {}", truncate_exact(&command, 60)),
+                    format!(
+                        "Perintah bash diblokir: {} — {}",
+                        truncate_exact(&command, 48),
+                        short_reason
+                    ),
                     true,
                 );
             });
+            crate::backend::tools::log_tool_error(
+                &self.paths,
+                "bash-blocked",
+                &format!("{} | cmd: {}", reason.replace('\n', " "), command),
+            );
             return ToolOutcome::err(ActivityKind::Bash, format!("{reason}\nPerintah: {command}"));
         }
         let cwd = effective_cwd(&cfg.workspace);
