@@ -907,9 +907,8 @@ fn assemble_test_pdf(objects: Vec<Vec<u8>>, info_id: Option<usize>) -> Vec<u8> {
 
 // ───────────────────────────── tests ────────────────────────────────────────
 
-/// Serialises tests that touch real poppler tools and the temp directory so
-/// leftover-temp-file checks are deterministic. Shared with `files.rs` tests,
-/// which also render PDF pages through `media::pdf::render_page`.
+/// Serialises tests that touch real poppler tools. Shared with `files.rs`
+/// tests, which also render PDF pages through `media::pdf::render_page`.
 #[cfg(test)]
 pub(crate) static TEST_POPPLER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -954,25 +953,6 @@ mod tests {
         }
         eprintln!("skipping {test}: poppler-utils (pdfinfo/pdftoppm/pdftocairo) not installed");
         true
-    }
-
-    fn leftover_pdf_workdirs() -> Vec<PathBuf> {
-        let prefix = "xyrion-pdf-";
-        let pid_marker = format!("-{}-", std::process::id());
-        fs::read_dir(std::env::temp_dir())
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.file_name()
-                    .map(|n| {
-                        let n = n.to_string_lossy();
-                        n.starts_with(&prefix) && n.contains(&pid_marker)
-                    })
-                    .unwrap_or(false)
-            })
-            .collect()
     }
 
     // ---- pure parsing / planning tests (always run) ----
@@ -1161,15 +1141,11 @@ mod tests {
         )
         .unwrap();
 
-        let before = leftover_pdf_workdirs();
+        // Cleanup of render_page's temporary workdir is covered by the
+        // WorkDir RAII test (`workdir_is_removed_on_drop`); don't assert on
+        // global temp-dir counts here because other tests render in parallel
+        // and any leftover check would race with their in-flight workdirs.
         let data = render_page(&pdf, 2, 800).unwrap();
-        let after = leftover_pdf_workdirs();
-        assert_eq!(
-            before.len(),
-            after.len(),
-            "render_page left temporary directories behind: {after:?}"
-        );
-
         assert_eq!(data.format, "PNG");
         assert_eq!(data.frames.len(), 1);
         let frame = &data.frames[0];
