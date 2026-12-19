@@ -907,14 +907,16 @@ fn assemble_test_pdf(objects: Vec<Vec<u8>>, info_id: Option<usize>) -> Vec<u8> {
 
 // ───────────────────────────── tests ────────────────────────────────────────
 
+/// Serialises tests that touch real poppler tools and the temp directory so
+/// leftover-temp-file checks are deterministic. Shared with `files.rs` tests,
+/// which also render PDF pages through `media::pdf::render_page`.
+#[cfg(test)]
+pub(crate) static TEST_POPPLER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
+    use super::TEST_POPPLER_LOCK as POPPLER_LOCK;
     use super::*;
-    use std::sync::Mutex;
-
-    /// Serialises tests that touch real poppler tools and the temp directory
-    /// so leftover-temp-file checks are deterministic.
-    static POPPLER_LOCK: Mutex<()> = Mutex::new(());
 
     struct TestDir {
         path: PathBuf,

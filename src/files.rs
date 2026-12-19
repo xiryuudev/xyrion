@@ -4965,6 +4965,14 @@ mod tests {
         }
     }
 
+    /// Serialise PDF tests with `media::pdf` tests: both render pages through
+    /// poppler and `media::pdf`'s cleanup test checks the shared temp dir.
+    fn lock_pdf() -> std::sync::MutexGuard<'static, ()> {
+        crate::media::pdf::TEST_POPPLER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     fn opts(dir: &TempDir) -> ReadOptions {
         ReadOptions {
             cache_dir: dir.cache(),
@@ -5972,6 +5980,7 @@ Ini isi dokumen RTF sederhana.\par
             eprintln!("skipping pdf_text test: poppler-utils (pdfinfo/pdftotext) tidak tersedia");
             return;
         }
+        let _pdf = lock_pdf();
         let dir = TempDir::new("pdf-text");
         let o = opts(&dir);
         let pdf = build_pdf(&[
@@ -6028,6 +6037,7 @@ Ini isi dokumen RTF sederhana.\par
             eprintln!("skipping pdf_scan test: poppler-utils tidak tersedia");
             return;
         }
+        let _pdf = lock_pdf();
         let dir = TempDir::new("pdf-scan");
         let pdf = build_pdf(&[
             &pdf_text_page("Halaman pertama berisi teks yang cukup panjang untuk diuji."),
@@ -6151,6 +6161,7 @@ Ini isi dokumen RTF sederhana.\par
             eprintln!("skipping pdf_all_scan test: poppler-utils/pdf renderer tidak tersedia");
             return;
         }
+        let _pdf = lock_pdf();
         let dir = TempDir::new("pdf-all-scan");
         let pdf = build_pdf(&[&pdf_rect_page(), &pdf_rect_page(), &pdf_rect_page()]);
         let path = dir.write("scan.pdf", &pdf);
@@ -6213,6 +6224,7 @@ Ini isi dokumen RTF sederhana.\par
             );
             return;
         }
+        let _pdf = lock_pdf();
         let dir = TempDir::new("pdf-corrupt");
         let o = opts(&dir);
         let corrupt = dir.write("rusak.pdf", b"ini bukan pdf sama sekali");
