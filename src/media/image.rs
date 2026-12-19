@@ -1459,12 +1459,17 @@ fn decode_fallback(
     if (tw, th) != (w, h) {
         img = img.resize_exact(tw, th, image::imageops::FilterType::Lanczos3);
     }
-    let format = match detected {
-        Some(info) => info.format.to_string(),
-        None => probe_fallback(path, None)
-            .map(|p| p.format)
-            .unwrap_or_else(|_| "Image".to_string()),
-    };
+    // Report the same format that `probe_file` reports. For fallback formats
+    // the magic-brand guess and ImageMagick's container name can differ (e.g.
+    // an AVIF-encoded file with a generic HEIF `mif1` brand is reported as
+    // HEIC by some ImageMagick builds); reusing the probe keeps the info bar
+    // (`probe_file`) and decoded `ImageData` consistent.
+    let format = probe_fallback(path, detected)
+        .map(|p| p.format)
+        .unwrap_or_else(|_| match detected {
+            Some(info) => info.format.to_string(),
+            None => "Image".to_string(),
+        });
     let rgba = img.to_rgba8();
     let (fw, fh) = rgba.dimensions();
     Ok(ImageData {
