@@ -38,7 +38,7 @@ jobs:
             libasound2-dev libwayland-dev libxkbcommon-dev \
             libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
             libxext-dev libxfixes-dev libfontconfig1-dev libfreetype6-dev \
-            file
+            file poppler-utils
 
       - uses: dtolnay/rust-toolchain@stable
         with:

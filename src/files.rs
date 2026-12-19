@@ -6207,6 +6207,12 @@ Ini isi dokumen RTF sederhana.\par
 
     #[test]
     fn pdf_corrupt_file_errors_actionably() {
+        if !poppler_text_ready() {
+            eprintln!(
+                "skipping pdf_corrupt test: poppler-utils (pdfinfo/pdftotext) tidak tersedia"
+            );
+            return;
+        }
         let dir = TempDir::new("pdf-corrupt");
         let o = opts(&dir);
         let corrupt = dir.write("rusak.pdf", b"ini bukan pdf sama sekali");
