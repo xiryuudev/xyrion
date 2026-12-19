@@ -1,5 +1,5 @@
 //! Backend worker: startup, message handling, conversation turn loop (LLM +
-//! tools + screenshot vision attachment), voice turns, jobs, auto memory.
+//! tools + file/image vision attachments), voice turns, jobs, auto memory.
 
 use crate::backend::skills::{self, SkillRegistry};
 use crate::backend::tools::{self};
@@ -19,6 +19,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Maximum number of vision images attached per tool round (baca_file returns
+/// up to 6 per call; extra calls in the same round are capped here).
+const MAX_VISION_IMAGES_PER_ROUND: usize = 8;
 
 impl Worker {
     pub(crate) fn new(shared: Shared, paths: AppPaths, rx: Receiver<BackendMsg>) -> Option<Self> {
@@ -79,6 +83,7 @@ impl Worker {
             last_update_check: None,
             last_update_channel: String::new(),
             finish_listening: None,
+            pending_images: Vec::new(),
         })
     }
 
@@ -1781,6 +1786,7 @@ impl Worker {
                 Some(calls.clone()),
             ));
             let mut image_msgs: Vec<llm::OutgoingMessage> = Vec::new();
+            let mut round_images = 0usize;
             for tc in &calls {
                 if self.cancelled() || self.shutdown {
                     return Err(TurnError::Cancelled { steps });
@@ -1831,45 +1837,53 @@ impl Worker {
                 }
                 let outcome = self.execute_tool(&name, &args);
                 let mut tool_content = outcome.content.clone();
-                let mut image_msg: Option<llm::OutgoingMessage> = None;
-                // Screenshot: attach the PNG to the conversation for vision models.
-                if name == "screenshot" && outcome.ok {
-                    if let Some(path) = tools::system::extract_screenshot_path(&tool_content) {
-                        if profile.vision {
-                            match std::fs::read(&path) {
-                                Ok(bytes) if !bytes.is_empty() => {
-                                    use base64::Engine as _;
-                                    let b64 =
-                                        base64::engine::general_purpose::STANDARD.encode(&bytes);
-                                    tool_content = format!(
-                                        "Screenshot diambil dan dilampirkan ({} byte) dari {}. Lihat pesan gambar pengguna berikutnya.",
-                                        bytes.len(),
-                                        path
-                                    );
-                                    image_msg = Some(llm::OutgoingMessage::user_with_image(
-                                        "Screenshot layar terlampir (dari tool screenshot). Analisis gambar ini sesuai permintaan pengguna.",
-                                        &format!("data:image/png;base64,{b64}"),
-                                    ));
-                                }
-                                Ok(_) => {
-                                    tool_content =
-                                        "Screenshot kosong (0 byte); tidak ada gambar yang dilampirkan."
-                                            .into();
-                                }
-                                Err(e) => {
-                                    tool_content =
-                                        format!("Gagal membaca file screenshot '{}': {e}", path);
-                                }
+                // Images prepared by the tool (baca_file): attach them to a
+                // follow-up user message after all tool results of this round.
+                let pending = std::mem::take(&mut self.pending_images);
+                if outcome.ok && !pending.is_empty() {
+                    if profile.vision {
+                        let room = MAX_VISION_IMAGES_PER_ROUND.saturating_sub(round_images);
+                        if room > 0 {
+                            let take = pending.len().min(room);
+                            let labels: Vec<String> =
+                                pending.iter().take(take).map(|a| a.label.clone()).collect();
+                            let urls: Vec<String> = pending
+                                .iter()
+                                .take(take)
+                                .map(|a| a.data_url.clone())
+                                .collect();
+                            let text = format!(
+                                "Lampiran gambar dari tool {name} ({} gambar, berurutan):\n{}",
+                                take,
+                                labels
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, l)| format!("{}. {l}", i + 1))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            );
+                            image_msgs.push(llm::OutgoingMessage::user_with_images(&text, &urls));
+                            round_images += take;
+                            if take < pending.len() {
+                                tool_content.push_str(&format!(
+                                    "\n… ({} gambar tambahan tidak dilampirkan: batas {} gambar per putaran)",
+                                    pending.len() - take,
+                                    MAX_VISION_IMAGES_PER_ROUND
+                                ));
                             }
                         } else {
-                            tool_content = "Screenshot tidak bisa dilampirkan karena profil aktif vision=false.".into();
+                            tool_content.push_str(&format!(
+                                "\n… (gambar tidak dilampirkan: batas {} gambar per putaran tercapai)",
+                                MAX_VISION_IMAGES_PER_ROUND
+                            ));
                         }
+                    } else {
+                        tool_content.push_str(
+                            "\n… (gambar tidak dilampirkan karena profil aktif vision=false)",
+                        );
                     }
                 }
                 turn_msgs.push(llm::OutgoingMessage::tool(&tc.id, &name, &tool_content));
-                if let Some(img) = image_msg {
-                    image_msgs.push(img);
-                }
                 self.log_tool_activity(
                     &name,
                     &args,

@@ -1,5 +1,5 @@
-//! System tools: screenshot (grim + vision), sistem_info, app_kontrol (open app /
-//! volume / media), clipboard (wl-clipboard), catatan (notes), ingat/lupa (facts).
+//! System tools: sistem_info, app_kontrol (open app / volume / media),
+//! clipboard (wl-clipboard), catatan (notes), ingat/lupa (facts).
 
 use super::ToolOutcome;
 use crate::backend::proc::{self, EnvMode};
@@ -13,18 +13,6 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 const SYSTEM_TIMEOUT_S: u64 = 10;
-
-pub fn extract_screenshot_path(content: &str) -> Option<String> {
-    let marker = "SCREENSHOT_PATH:";
-    let pos = content.find(marker)?;
-    let rest = &content[pos + marker.len()..];
-    let line = rest.lines().next().unwrap_or("").trim();
-    if line.is_empty() {
-        None
-    } else {
-        Some(line.to_string())
-    }
-}
 
 fn value_as_string(v: Option<&Value>) -> String {
     match v {
@@ -90,89 +78,6 @@ fn err_text(out: &proc::ProcOutput) -> String {
 }
 
 impl Worker {
-    // ── screenshot ──────────────────────────────────────────────────────────
-
-    pub(crate) fn tool_screenshot(&mut self, cfg: &Config, _args: &Value) -> ToolOutcome {
-        let kind = ActivityKind::System;
-        let vision = cfg.active_profile().map(|p| p.vision).unwrap_or(false);
-        if !vision {
-            let profile_name = cfg
-                .active_profile()
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|_| "(tidak ada)".into());
-            return ToolOutcome::err(
-                kind,
-                format!(
-                    "Profil model aktif '{}' tidak mendukung vision (vision=false), jadi screenshot tidak bisa dikirim ke model. Minta user mengganti profil/ mengaktifkan vision di Settings → AI, atau jelaskan bahwa kamu tidak bisa melihat layar.",
-                    profile_name
-                ),
-            );
-        }
-        let title = "Ambil screenshot layar".to_string();
-        let detail = "Mengambil screenshot layar dengan grim (Wayland) lalu melampirkan gambar ke model vision profil aktif.".to_string();
-        if let Err(e) = self.require_permission(cfg, "screenshot", &title, &detail) {
-            return ToolOutcome::err(kind, e);
-        }
-        let Some(grim) = proc::resolve_binary("grim") else {
-            return ToolOutcome::err(
-                kind,
-                "`grim` tidak ditemukan di PATH. Screenshot di Wayland butuh grim (mis. install paket 'grim' lewat package manager).",
-            );
-        };
-        let cwd = std::env::var("HOME")
-            .ok()
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| PathBuf::from("/"));
-        let out = match proc::run_process(
-            &grim.to_string_lossy(),
-            &["-".to_string()],
-            &cwd,
-            EnvMode::InheritSanitized,
-            None,
-            Duration::from_secs(20),
-            &self.cancel,
-            80 * 1024 * 1024,
-        ) {
-            Ok(o) => o,
-            Err(e) => {
-                return ToolOutcome::err(kind, format!("Gagal menjalankan grim: {e}"));
-            }
-        };
-        if out.cancelled {
-            return ToolOutcome::err(kind, "Screenshot dibatalkan oleh pengguna.");
-        }
-        if out.timed_out {
-            return ToolOutcome::err(kind, "grim timeout setelah 20 dtk.");
-        }
-        if !out.success || out.stdout.is_empty() {
-            return ToolOutcome::err(
-                kind,
-                format!(
-                    "grim gagal mengambil screenshot (exit {:?}): {}",
-                    out.exit_code,
-                    truncate_exact(out.stderr.trim(), 300)
-                ),
-            );
-        }
-        let dir = self.paths.data_dir.join("screenshots");
-        if let Err(e) = fs::create_dir_all(&dir) {
-            return ToolOutcome::err(kind, format!("Gagal membuat folder screenshot: {e}"));
-        }
-        let name = format!("{}.png", chrono::Local::now().format("%Y%m%d-%H%M%S-%3f"));
-        let path = dir.join(&name);
-        if let Err(e) = fs::write(&path, &out.stdout) {
-            return ToolOutcome::err(kind, format!("Gagal menyimpan screenshot: {e}"));
-        }
-        let abs = path.to_string_lossy().to_string();
-        let kb = out.stdout.len() / 1024;
-        let content = format!(
-            "SCREENSHOT_PATH:{abs}\nScreenshot layar tersimpan ({} KB). Gambar akan dilampirkan ke model pada pesan berikutnya.",
-            kb
-        );
-        ToolOutcome::ok(kind, content, format!("screenshot {} ({} KB)", name, kb))
-    }
-
     // ── sistem_info ─────────────────────────────────────────────────────────
 
     pub(crate) fn tool_sistem_info(&mut self, cfg: &Config, _args: &Value) -> ToolOutcome {

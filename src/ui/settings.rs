@@ -2322,13 +2322,6 @@ fn permissions_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 perm_row(
                     ui,
                     ctx,
-                    "perm_screenshot",
-                    ctx.t("perm_screenshot"),
-                    &mut state.draft.permissions.screenshot,
-                );
-                perm_row(
-                    ui,
-                    ctx,
                     "perm_skill_run",
                     ctx.t("perm_skill_run"),
                     &mut state.draft.permissions.skill_run,

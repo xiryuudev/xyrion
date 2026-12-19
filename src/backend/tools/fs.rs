@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// Safety cap for whole-file text tools (keeps diff/backup intact & bounded).
 const MAX_TEXT_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -296,124 +297,233 @@ impl Worker {
     }
 
     pub(crate) fn tool_baca_file(&mut self, cfg: &Config, args: &Value) -> ToolOutcome {
-        let raw = args
-            .get("path")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if raw.is_empty() {
-            return ToolOutcome::err(ActivityKind::File, "Argumen 'path' wajib diisi.");
+        // Accept `path` (one file/folder) and/or `paths` (up to 6), deduped.
+        let mut raws: Vec<String> = Vec::new();
+        if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+            let p = p.trim();
+            if !p.is_empty() {
+                raws.push(p.to_string());
+            }
         }
-        let path = resolve_path(&cfg.workspace, &raw);
-        if is_sensitive_path(&cfg.workspace, &raw) || path_hits_sensitive(&cfg.workspace, &path) {
-            let msg = format!(
-                "Akses ditolak: '{}' berada di path sensitif yang diblokir oleh pengaturan.",
-                raw
+        if let Some(arr) = args.get("paths").and_then(|v| v.as_array()) {
+            for v in arr {
+                if let Some(p) = v.as_str() {
+                    let p = p.trim();
+                    if !p.is_empty() && !raws.iter().any(|x| x == p) {
+                        raws.push(p.to_string());
+                    }
+                }
+            }
+        }
+        if raws.is_empty() {
+            return ToolOutcome::err(
+                ActivityKind::File,
+                "Argumen 'path' atau 'paths' wajib diisi: satu path file/folder, atau array hingga 6 path.",
             );
-            crate::state::with_shared(&self.shared, |s| {
-                s.toast(format!("Akses file sensitif ditolak: {}", raw), true)
-            });
-            return ToolOutcome::err(ActivityKind::File, msg);
         }
+        if raws.len() > MAX_INGEST_FILES {
+            return ToolOutcome::err(
+                ActivityKind::File,
+                format!(
+                    "Terlalu banyak path ({}); maksimal {} file per panggilan baca_file. Bagi menjadi beberapa panggilan.",
+                    raws.len(),
+                    MAX_INGEST_FILES
+                ),
+            );
+        }
+        let raw_label = if raws.len() == 1 {
+            raws[0].clone()
+        } else {
+            format!("{} file", raws.len())
+        };
+        // Security: reject any sensitive path before reading anything.
+        for raw in &raws {
+            let path = resolve_path(&cfg.workspace, raw);
+            if is_sensitive_path(&cfg.workspace, raw) || path_hits_sensitive(&cfg.workspace, &path)
+            {
+                let msg = format!(
+                    "Akses ditolak: '{}' berada di path sensitif yang diblokir oleh pengaturan.",
+                    raw
+                );
+                crate::state::with_shared(&self.shared, |s| {
+                    s.toast(format!("Akses file sensitif ditolak: {}", raw), true)
+                });
+                return ToolOutcome::err(ActivityKind::File, msg);
+            }
+        }
+        let detail = if raws.len() == 1 {
+            format!(
+                "Path: {}\nAksi: baca isi file/folder (auto-deteksi format: teks, PDF, Office, gambar, EPUB, email, subtitle, arsip, audio/video)",
+                resolve_path(&cfg.workspace, &raws[0]).display()
+            )
+        } else {
+            format!(
+                "Path:\n{}\nAksi: baca isi {} file (auto-deteksi format)",
+                raws.iter()
+                    .map(|r| format!("- {r}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                raws.len()
+            )
+        };
         if let Err(e) = self.require_permission(
             cfg,
             "file_read",
-            &format!("Baca file: {}", raw),
-            &format!("Path: {}\nAksi: baca isi file/folder", path.display()),
+            &format!("Baca file: {}", raw_label),
+            &detail,
         ) {
             return ToolOutcome::err(ActivityKind::File, e);
         }
-        let max_chars = cfg.workspace.max_output_chars.max(1000);
-        let md = match fs::metadata(&path) {
-            Ok(md) => md,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return ToolOutcome::err(
-                    ActivityKind::File,
-                    format!("File tidak ditemukan: '{}' (path: {})", raw, path.display()),
-                );
-            }
-            Err(e) => {
-                return ToolOutcome::err(
-                    ActivityKind::File,
-                    format!("Gagal mengakses '{}': {e}", path.display()),
-                );
-            }
-        };
-        if md.is_dir() {
-            let mut entries: Vec<String> = Vec::new();
-            match fs::read_dir(&path) {
-                Ok(rd) => {
-                    for entry in rd.flatten() {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                        entries.push(if is_dir { format!("{name}/") } else { name });
-                    }
+        // Resolve and verify existence up front so a typo fails cleanly.
+        let mut resolved: Vec<(String, PathBuf, fs::Metadata)> = Vec::new();
+        for raw in &raws {
+            let path = resolve_path(&cfg.workspace, raw);
+            match fs::metadata(&path) {
+                Ok(md) => resolved.push((raw.clone(), path, md)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return ToolOutcome::err(
+                        ActivityKind::File,
+                        format!("File tidak ditemukan: '{}' (path: {})", raw, path.display()),
+                    );
                 }
                 Err(e) => {
                     return ToolOutcome::err(
                         ActivityKind::File,
-                        format!("Gagal membaca folder '{}': {e}", path.display()),
+                        format!("Gagal mengakses '{}': {e}", path.display()),
                     );
                 }
             }
-            entries.sort();
-            let total = entries.len();
-            let shown: Vec<String> = entries.iter().take(300).cloned().collect();
-            let mut out = format!(
-                "Direktori {} ({} entri):\n{}",
-                path.display(),
-                total,
-                shown.join("\n")
-            );
-            if total > shown.len() {
-                out.push_str(&format!(
-                    "\n… ({} entri lain tidak ditampilkan)",
-                    total - shown.len()
-                ));
+        }
+        let vision = cfg.active_profile().map(|p| p.vision).unwrap_or(false);
+        let opts = crate::files::ReadOptions {
+            allow_images: vision,
+            ..Default::default()
+        };
+        // Overall per-call character budget (each file is capped again by
+        // files::ReadOptions); generous enough for long reports/books while
+        // keeping tool output + context bounded.
+        const MAX_TOTAL_CHARS: usize = 220_000;
+        let mut total_chars = 0usize;
+        let mut pending: Vec<crate::backend::llm::VisionAttachment> = Vec::new();
+        let mut dropped_images = 0usize;
+        let mut sections: Vec<String> = Vec::new();
+        let mut summaries: Vec<String> = Vec::new();
+        let mut ok_count = 0usize;
+        let mut failed = 0usize;
+        for (raw, path, md) in &resolved {
+            if md.is_dir() {
+                match dir_listing_text(path) {
+                    Ok((total, out)) => {
+                        sections.push(format!("## {raw}\n{out}"));
+                        summaries.push(format!("folder {raw} ({total} entri)"));
+                        ok_count += 1;
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        sections.push(format!("## {raw}\nERROR: {e}"));
+                        summaries.push(format!("folder {raw}: gagal"));
+                    }
+                }
+                continue;
             }
-            return ToolOutcome::ok(
-                ActivityKind::File,
-                out,
-                format!("folder {} ({} entri)", raw, total),
-            );
+            // Audio/video: metadata + transcription via configured STT chain.
+            if av_kind(path).is_some() {
+                match self.read_av_for_model(cfg, path, raw) {
+                    Ok((body, summary)) => {
+                        sections.push(format!("## {raw}\n{body}"));
+                        summaries.push(summary);
+                        ok_count += 1;
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        sections.push(format!("## {raw}\nERROR: {e}"));
+                        summaries.push(format!("{raw}: gagal dibaca"));
+                    }
+                }
+                continue;
+            }
+            match crate::files::read_path(path, &opts) {
+                Ok(out) => {
+                    ok_count += 1;
+                    // files::ReadOutput.text already includes `Peringatan:` lines
+                    // for its warnings; don't duplicate them here.
+                    let body = out.text.clone();
+                    let mut sec = format!("## {raw}\n{body}");
+                    if total_chars + sec.chars().count() > MAX_TOTAL_CHARS {
+                        let remaining = MAX_TOTAL_CHARS.saturating_sub(total_chars);
+                        sec = crate::backend::truncate_chars(&sec, remaining.max(800));
+                        sec.push_str(
+                            "\n… (batas total karakter per panggilan baca_file tercapai; baca file ini terpisah untuk sisanya)",
+                        );
+                    }
+                    total_chars += sec.chars().count();
+                    sections.push(sec);
+                    summaries.push(out.summary.clone());
+                    for img in out.images {
+                        if pending.len() < MAX_INGEST_IMAGES {
+                            pending.push(crate::backend::llm::VisionAttachment {
+                                data_url: img.data_url,
+                                label: img.label,
+                            });
+                        } else {
+                            dropped_images += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    sections.push(format!("## {raw}\nERROR: {e}"));
+                    summaries.push(format!("{raw}: gagal dibaca"));
+                }
+            }
         }
-        let byte_cap = max_chars.saturating_mul(4).saturating_add(8192);
-        let (bytes, _truncated_bytes) = match read_limited(&path, byte_cap) {
-            Ok(v) => v,
-            Err(e) => return ToolOutcome::err(ActivityKind::File, e),
-        };
-        if bytes.iter().take(2048).any(|b| *b == 0) {
-            return ToolOutcome::err(
-                ActivityKind::File,
-                format!(
-                    "File '{}' tampak biner ({} byte) dan tidak ditampilkan sebagai teks.",
-                    raw,
-                    md.len()
-                ),
-            );
+        if ok_count == 0 {
+            return ToolOutcome::err(ActivityKind::File, sections.join("\n\n"));
         }
-        let text = String::from_utf8_lossy(&bytes).to_string();
-        let truncated = md.len() as usize > bytes.len();
-        let mut out = if text.trim().is_empty() {
-            "(file kosong)".to_string()
-        } else {
-            text
-        };
-        if truncated {
-            out = crate::backend::truncate_chars(&out, max_chars);
-            out.push_str(&format!(
-                "\n… (terpotong; ukuran file {} byte, batas output {} karakter)",
-                md.len(),
-                max_chars
+        let mut content = sections.join("\n\n");
+        if failed > 0 {
+            content.push_str(&format!(
+                "\n\nCatatan: {} dari {} item gagal dibaca (lihat ERROR di atas).",
+                failed,
+                resolved.len()
             ));
         }
-        let lines = out.lines().count();
-        ToolOutcome::ok(
-            ActivityKind::File,
-            out,
-            format!("{} ({} baris, {} byte)", raw, lines, md.len()),
-        )
+        if !pending.is_empty() && vision {
+            content.push_str(&format!(
+                "\n\nLampiran gambar ({}):\n{}",
+                pending.len(),
+                pending
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| format!("{}. {}", i + 1, a.label))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+            if dropped_images > 0 {
+                content.push_str(&format!(
+                    "\n… ({} gambar lain tidak dilampirkan: batas {} gambar per panggilan)",
+                    dropped_images, MAX_INGEST_IMAGES
+                ));
+            }
+            content.push_str(
+                "\nGambar-gambar tersebut dikirim ke model pada pesan berikutnya (urut sesuai daftar); gunakan untuk menjawab.",
+            );
+            self.pending_images = pending;
+        } else if !vision {
+            // `allow_images=false` already prevented attachments; never queue
+            // images for a model that cannot see them.
+            pending.clear();
+        }
+        let summary = if summaries.len() == 1 {
+            summaries[0].clone()
+        } else {
+            format!(
+                "{} file: {}",
+                summaries.len(),
+                crate::backend::truncate_exact(&summaries.join("; "), 180)
+            )
+        };
+        ToolOutcome::ok(ActivityKind::File, content, summary)
     }
 
     pub(crate) fn tool_tulis_file(&mut self, cfg: &Config, args: &Value) -> ToolOutcome {
@@ -690,6 +800,335 @@ impl Worker {
             Ok(o) => o,
             Err(e) => ToolOutcome::err(ActivityKind::File, e),
         }
+    }
+}
+
+/// Maximum files read in a single `baca_file(paths=[...])` call.
+const MAX_INGEST_FILES: usize = 6;
+/// Maximum vision images attached from one `baca_file` call.
+const MAX_INGEST_IMAGES: usize = 6;
+
+/// List a directory for `baca_file` (names, dirs with trailing slash, capped).
+fn dir_listing_text(path: &Path) -> Result<(usize, String), String> {
+    let mut entries: Vec<String> = Vec::new();
+    let rd = fs::read_dir(path)
+        .map_err(|e| format!("Gagal membaca folder '{}': {e}", path.display()))?;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        entries.push(if is_dir { format!("{name}/") } else { name });
+    }
+    entries.sort();
+    let total = entries.len();
+    let shown: Vec<String> = entries.iter().take(300).cloned().collect();
+    let mut out = format!(
+        "Direktori {} ({} entri):\n{}",
+        path.display(),
+        total,
+        shown.join("\n")
+    );
+    if total > shown.len() {
+        out.push_str(&format!(
+            "\n… ({} entri lain tidak ditampilkan)",
+            total - shown.len()
+        ));
+    }
+    Ok((total, out))
+}
+
+// ───────────────────────── audio/video ingestion helpers ──────────────────
+// Used by `baca_file` for audio and video files: metadata via the existing
+// ffprobe-backed media probes, audio extracted with ffmpeg to 16 kHz mono and
+// transcribed through the configured STT chain (Gemini → Groq → local
+// Whisper). Chunked so long recordings stay within cloud request sizes.
+
+/// Default transcription cap for one audio/video file (10 minutes).
+const MAX_AV_SECONDS: f64 = 600.0;
+/// Longest audio chunk sent per STT request (4 minutes ≈ 7.7 MB WAV).
+const AV_CHUNK_SECONDS: usize = 240;
+/// When only local Whisper is available (no cloud STT key), cap transcription
+/// to 2 minutes: CPU-only Whisper is far too slow for long recordings.
+const AV_LOCAL_ONLY_SECONDS: usize = 120;
+
+/// Classify a path as audio/video using content sniffing first, then extension.
+/// Returns `Some(true)` for video, `Some(false)` for audio, `None` otherwise.
+fn av_kind(path: &Path) -> Option<bool> {
+    match crate::media::sniff_local(path) {
+        crate::media::MediaKind::Video => return Some(true),
+        crate::media::MediaKind::Audio => return Some(false),
+        _ => {}
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    const VIDEO: &[&str] = &[
+        "mp4", "mkv", "webm", "mov", "avi", "flv", "m4v", "ts", "3gp", "mpg", "mpeg", "ogv", "wmv",
+        "mts", "m2ts",
+    ];
+    const AUDIO: &[&str] = &[
+        "mp3", "wav", "ogg", "flac", "m4a", "aac", "opus", "wma", "amr", "aiff", "aif", "oga",
+        "mka", "mid", "midi",
+    ];
+    if VIDEO.contains(&ext.as_str()) {
+        Some(true)
+    } else if AUDIO.contains(&ext.as_str()) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn av_time(secs: f64) -> String {
+    let total = secs.max(0.0) as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+/// Decode the first `max_secs` of a file's audio to 16 kHz mono f32 with ffmpeg.
+fn extract_audio_16k(path: &Path, max_secs: f64) -> Result<Vec<f32>, String> {
+    let ffmpeg =
+        crate::backend::proc::resolve_binary("ffmpeg").unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let out = Command::new(&ffmpeg)
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args([
+            "-t",
+            &format!("{max_secs:.1}"),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "f32le",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("ffmpeg tidak bisa dijalankan untuk mengekstrak audio: {e}"))?;
+    if !out.status.success() && out.stdout.is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let msg = err.trim();
+        return Err(format!(
+            "Gagal mengekstrak audio dari '{}': {}",
+            path.display(),
+            if msg.is_empty() {
+                format!("ffmpeg exit {:?}", out.status.code())
+            } else {
+                msg.chars().take(300).collect()
+            }
+        ));
+    }
+    let max_bytes = ((max_secs.ceil() as usize) + 2) * 16_000 * 4;
+    let bytes = &out.stdout[..out.stdout.len().min(max_bytes)];
+    let mut samples: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    // ffmpeg f32le output is already normalized; guard against rare NaN/inf.
+    for s in samples.iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+        }
+    }
+    if samples.is_empty() {
+        return Err(format!(
+            "Tidak ada audio yang bisa diekstrak dari '{}' (file tanpa audio stream atau rusak).",
+            path.display()
+        ));
+    }
+    Ok(samples)
+}
+
+impl Worker {
+    /// Read an audio/video file for the model: metadata + transcription.
+    /// Returns `(body_text, summary)`; errors are actionable strings.
+    fn read_av_for_model(
+        &mut self,
+        cfg: &Config,
+        path: &Path,
+        raw: &str,
+    ) -> Result<(String, String), String> {
+        let is_video = av_kind(path).unwrap_or(false);
+        let mut lines: Vec<String> = Vec::new();
+        let kind_label = if is_video { "video" } else { "audio" };
+        let duration_s: Option<f64>;
+        let mut has_audio = true;
+        let format_label: String;
+        if is_video {
+            match crate::media::video::probe_file(path) {
+                Ok(p) => {
+                    format_label = p.format.clone();
+                    duration_s = p.duration_s;
+                    has_audio = p.has_audio;
+                    let dims = match (p.width, p.height) {
+                        (Some(w), Some(h)) => format!("{w}×{h}"),
+                        _ => "?".into(),
+                    };
+                    lines.push(format!(
+                        "Video {} · {} · {} · audio: {}",
+                        p.format,
+                        dims,
+                        p.duration_s.map(av_time).unwrap_or_else(|| "?".into()),
+                        if p.has_audio { "ya" } else { "tidak" }
+                    ));
+                    if let Some(t) = &p.title {
+                        lines.push(format!("Judul: {t}"));
+                    }
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Gagal membaca metadata video '{}': {}",
+                        raw, e.message
+                    ));
+                }
+            }
+        } else {
+            match crate::media::audio::probe_file(path) {
+                Ok(p) => {
+                    format_label = p.format.clone();
+                    duration_s = p.duration_s;
+                    let mut parts = vec![format!(
+                        "Audio {} · {}",
+                        p.format,
+                        p.duration_s.map(av_time).unwrap_or_else(|| "?".into())
+                    )];
+                    if let Some(r) = p.sample_rate {
+                        parts.push(format!("{r} Hz"));
+                    }
+                    if let Some(c) = p.channels {
+                        parts.push(format!("{c} ch"));
+                    }
+                    lines.push(parts.join(" · "));
+                    if let Some(t) = &p.title {
+                        lines.push(format!("Judul: {t}"));
+                    }
+                    if let Some(a) = &p.artist {
+                        lines.push(format!("Artis: {a}"));
+                    }
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Gagal membaca metadata audio '{}': {}",
+                        raw, e.message
+                    ));
+                }
+            }
+        }
+
+        // How much audio may we transcribe? Cloud STT handles 10 minutes in
+        // 4-minute chunks; local-only Whisper is capped at 2 minutes.
+        let cloud_cfg = crate::voice::cloud_stt_config_for(&cfg.voice);
+        let cloud_available = !crate::stt::cloud_plan(&cloud_cfg).is_empty();
+        let cap_secs = if cloud_available {
+            MAX_AV_SECONDS
+        } else {
+            AV_LOCAL_ONLY_SECONDS as f64
+        };
+        let cap_note = if !cloud_available && duration_s.unwrap_or(0.0) > cap_secs {
+            format!(
+                "Catatan: tidak ada API key cloud STT (Gemini/Groq), jadi hanya {} pertama yang ditranskripsi dengan Whisper lokal (pasang key cloud untuk audio lebih panjang).",
+                av_time(cap_secs)
+            )
+        } else if duration_s.unwrap_or(0.0) > cap_secs {
+            format!(
+                "Catatan: hanya {} pertama yang ditranskripsi (batas {}).",
+                av_time(cap_secs),
+                av_time(cap_secs)
+            )
+        } else {
+            String::new()
+        };
+
+        let mut body = lines.join("\n");
+        if !has_audio {
+            body.push_str("\nTidak ada audio stream; transkripsi dilewati.");
+            return Ok((
+                body,
+                format!(
+                    "{} {} ({} {}, tanpa audio)",
+                    kind_label,
+                    raw,
+                    format_label,
+                    duration_s.map(av_time).unwrap_or_default()
+                ),
+            ));
+        }
+
+        let samples = extract_audio_16k(path, cap_secs)?;
+        let audio_secs = samples.len() as f64 / 16_000.0;
+        let chunk_samples = AV_CHUNK_SECONDS * 16_000;
+        let chunks: Vec<&[f32]> = samples.chunks(chunk_samples).collect();
+        let mut parts: Vec<String> = Vec::new();
+        let mut engines: Vec<String> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            if chunk.len() < 1_600 {
+                continue;
+            }
+            match crate::voice::transcribe_detailed(&self.shared, &self.paths, &cfg.voice, chunk) {
+                Ok(t) => {
+                    if !engines.iter().any(|e| e == &t.engine) {
+                        engines.push(t.engine.clone());
+                    }
+                    let text = t.text.trim();
+                    if !text.is_empty() {
+                        if chunks.len() > 1 {
+                            parts.push(format!("[Bagian {}/{}] {}", i + 1, chunks.len(), text));
+                        } else {
+                            parts.push(text.to_string());
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("bagian {}: {e}", i + 1)),
+            }
+        }
+        let engine_label = if engines.is_empty() {
+            "tidak ada".to_string()
+        } else {
+            engines.join("+")
+        };
+        if parts.is_empty() && !errors.is_empty() {
+            return Err(format!(
+                "Transkripsi '{}' gagal: {}",
+                raw,
+                crate::backend::truncate_exact(&errors.join("; "), 300)
+            ));
+        }
+        body.push_str(&format!(
+            "\nTranskripsi ({} audio, engine: {}):\n{}",
+            av_time(audio_secs),
+            engine_label,
+            if parts.is_empty() {
+                "(tidak ada suara yang dikenali)".to_string()
+            } else {
+                parts.join("\n\n")
+            }
+        ));
+        if !errors.is_empty() {
+            body.push_str(&format!(
+                "\nCatatan: {} bagian gagal ditranskripsi: {}",
+                errors.len(),
+                crate::backend::truncate_exact(&errors.join("; "), 200)
+            ));
+        }
+        if !cap_note.is_empty() {
+            body.push_str(&format!("\n{cap_note}"));
+        }
+        let summary = format!(
+            "{} {} ({}, {}, transkripsi: {})",
+            kind_label,
+            raw,
+            format_label,
+            duration_s
+                .map(av_time)
+                .unwrap_or_else(|| av_time(audio_secs)),
+            engine_label
+        );
+        Ok((body, summary))
     }
 }
 

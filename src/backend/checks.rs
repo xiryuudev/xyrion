@@ -546,7 +546,6 @@ pub fn run(paths: &AppPaths) -> Result<(), String> {
         "web_search",
         "web_fetch",
         "web_crawl",
-        "screenshot",
         "sistem_info",
         "app_kontrol",
         "clipboard",

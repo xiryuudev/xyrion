@@ -405,6 +405,12 @@ fn mcp_name_mapping_and_permission_defaults() {
     assert_eq!(map_tool_name("my.server", "do.thing"), "my_server_do_thing");
     assert!(tools::is_builtin_name("bash"));
     assert!(!tools::is_builtin_name("browser_act"));
+    // The built-in screenshot tool/permission was removed: users build their
+    // own screenshot skills if they need one.
+    assert!(!tools::is_builtin_name("screenshot"));
+    assert!(!tools::builtin_tool_defs()
+        .iter()
+        .any(|d| d.name == "screenshot"));
     let cfg = Config::default();
     assert_eq!(
         tools::permission_mode(&cfg, "bash"),
@@ -416,10 +422,6 @@ fn mcp_name_mapping_and_permission_defaults() {
     );
     assert_eq!(
         tools::permission_mode(&cfg, "browser"),
-        PermissionMode::Confirm
-    );
-    assert_eq!(
-        tools::permission_mode(&cfg, "screenshot"),
         PermissionMode::Confirm
     );
     assert_eq!(
@@ -2933,5 +2935,201 @@ fn worker_tool_iteration_limit_above_32_is_honored() {
         last.text
     );
 
+    shutdown(&tx, &root);
+}
+
+// ── baca_file: multi-file ingestion + vision image attachments ──────────────
+
+fn has_image_part(req: &Value) -> bool {
+    req_messages(req).iter().any(|m| {
+        m.get("content")
+            .and_then(|c| c.as_array())
+            .map(|parts| {
+                parts.iter().any(|p| {
+                    p.get("type").and_then(|t| t.as_str()) == Some("image_url")
+                        && p.pointer("/image_url/url")
+                            .and_then(|u| u.as_str())
+                            .map(|u| u.starts_with("data:image/"))
+                            .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn has_attachment_label(req: &Value, needle: &str) -> bool {
+    req_messages(req).iter().any(|m| {
+        m.get("content")
+            .and_then(|c| c.as_array())
+            .map(|parts| {
+                parts.iter().any(|p| {
+                    p.get("text")
+                        .and_then(|t| t.as_str())
+                        .map(|t| {
+                            t.contains("Lampiran gambar dari tool baca_file") && t.contains(needle)
+                        })
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    })
+}
+
+#[test]
+fn worker_baca_file_multi_paths_and_vision_image_attachment() {
+    let (paths, root) = temp_paths("bacafile");
+    let img_path = root.join("foto_uji.png");
+    image::RgbImage::from_pixel(640, 480, image::Rgb([20, 120, 220]))
+        .save(&img_path)
+        .expect("simpan gambar uji");
+    let txt_path = root.join("catatan.txt");
+    fs::write(&txt_path, "Catatan uji: rilis Xyrion v0.7.\nBaris kedua.\n").unwrap();
+    let img_s = img_path.to_string_lossy().to_string();
+    let txt_s = txt_path.to_string_lossy().to_string();
+    let (img_c, txt_c) = (img_s.clone(), txt_s.clone());
+    let saw_image = Arc::new(AtomicBool::new(false));
+    let saw_image_c = saw_image.clone();
+    let saw_label = Arc::new(AtomicBool::new(false));
+    let saw_label_c = saw_label.clone();
+    let server = MockServer::start(move |req| {
+        if is_memory_extraction(req) {
+            return mock_final("[]");
+        }
+        if has_tool_result(req) {
+            let img = has_image_part(req);
+            let lbl = has_attachment_label(req, "Gambar: foto_uji.png");
+            let tr = tool_results(req).join("\n");
+            if img
+                && lbl
+                && tr.contains("Catatan uji: rilis Xyrion v0.7.")
+                && tr.contains("Lampiran gambar (1)")
+            {
+                saw_image_c.store(true, Ordering::SeqCst);
+                saw_label_c.store(true, Ordering::SeqCst);
+                return mock_final("Catatan dan gambar sudah dibaca.");
+            }
+            return mock_final(&format!(
+                "(hasil tidak sesuai) img={img} label={lbl} tr={}",
+                tr.chars().take(300).collect::<String>()
+            ));
+        }
+        if last_user_text(req).contains("baca catatan dan gambar") {
+            return mock_tool(
+                "call_bf",
+                "baca_file",
+                &json!({"paths": [txt_c.clone(), img_c.clone()]}),
+            );
+        }
+        mock_final("?")
+    });
+    let mut cfg = test_config(server.port);
+    cfg.llm.profiles[0].vision = true;
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+    assert!(
+        send_and_wait(&shared, &tx, "baca catatan dan gambar ini", 2),
+        "turn baca_file gagal"
+    );
+    let (conv, activity) = with_shared(&shared, |s| (s.conversation.clone(), s.activity.clone()));
+    let last = conv.last().expect("balasan");
+    assert_eq!(last.text, "Catatan dan gambar sudah dibaca.");
+    assert_eq!(last.steps, vec!["baca_file".to_string()]);
+    assert!(
+        saw_image.load(Ordering::SeqCst),
+        "permintaan vision tanpa image_url"
+    );
+    assert!(
+        saw_label.load(Ordering::SeqCst),
+        "label lampiran tidak dikirim"
+    );
+    let act = activity
+        .iter()
+        .find(|a| a.kind == ActivityKind::File && a.title == "baca_file")
+        .expect("activity baca_file tidak ada");
+    assert!(act.ok, "baca_file harus ok: {:?}", act);
+    let detail = act.detail.clone().unwrap_or_default();
+    assert!(
+        detail.contains("Catatan uji: rilis Xyrion v0.7."),
+        "detail: {detail}"
+    );
+    assert!(detail.contains("Lampiran gambar (1)"), "detail: {detail}");
+    assert!(detail.contains("foto_uji.png"), "detail: {detail}");
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn worker_baca_file_image_without_vision_returns_metadata_only() {
+    let (paths, root) = temp_paths("bacafile-novision");
+    let img_path = root.join("foto_tanpa_visi.png");
+    image::RgbImage::from_pixel(320, 200, image::Rgb([200, 60, 60]))
+        .save(&img_path)
+        .expect("simpan gambar uji");
+    let img_s = img_path.to_string_lossy().to_string();
+    let saw_no_image = Arc::new(AtomicBool::new(false));
+    let saw_no_image_c = saw_no_image.clone();
+    let server = MockServer::start(move |req| {
+        if is_memory_extraction(req) {
+            return mock_final("[]");
+        }
+        if has_tool_result(req) {
+            let img = has_image_part(req);
+            let tr = tool_results(req).join("\n");
+            let lower = tr.to_lowercase();
+            if !img
+                && tr.contains("foto_tanpa_visi.png")
+                && (lower.contains("vision") || lower.contains("visi"))
+            {
+                saw_no_image_c.store(true, Ordering::SeqCst);
+                return mock_final("Gambar tidak dilampirkan karena profil tanpa vision.");
+            }
+            return mock_final(&format!(
+                "(hasil tidak sesuai) img={img} tr={}",
+                tr.chars().take(300).collect::<String>()
+            ));
+        }
+        if last_user_text(req).contains("baca gambar") {
+            return mock_tool("call_bf", "baca_file", &json!({"path": img_s.clone()}));
+        }
+        mock_final("?")
+    });
+    let cfg = test_config(server.port); // vision=false
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+    assert!(
+        send_and_wait(&shared, &tx, "baca gambar ini", 2),
+        "turn baca_file gagal"
+    );
+    let (conv, activity) = with_shared(&shared, |s| (s.conversation.clone(), s.activity.clone()));
+    assert_eq!(
+        conv.last().expect("balasan").text,
+        "Gambar tidak dilampirkan karena profil tanpa vision."
+    );
+    assert!(
+        saw_no_image.load(Ordering::SeqCst),
+        "gambar tetap dilampirkan meski vision=false"
+    );
+    let act = activity
+        .iter()
+        .find(|a| a.kind == ActivityKind::File && a.title == "baca_file")
+        .expect("activity baca_file tidak ada");
+    assert!(act.ok, "baca_file harus ok: {:?}", act);
+    let detail = act.detail.clone().unwrap_or_default();
+    assert!(detail.contains("foto_tanpa_visi.png"), "detail: {detail}");
+    assert!(
+        detail.to_lowercase().contains("vision"),
+        "detail harus menjelaskan vision=false: {detail}"
+    );
     shutdown(&tx, &root);
 }

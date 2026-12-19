@@ -407,7 +407,7 @@ fn matching_sensitive_base(path: &Path, mctx: &MediaCtx) -> Option<PathBuf> {
         .map(|p| normalize_lexical(&expand_tilde(p)))
         .collect();
     bases.push(normalize_lexical(&mctx.paths.config_dir));
-    // Also block the data directory's database/logs (not models/screenshots).
+    // Also block the data directory's database/logs (not models/media-cache/tools).
     let data = normalize_lexical(&mctx.paths.data_dir);
     for rel in ["xyrion.db", "logs", "backups", "skills-history"] {
         bases.push(data.join(rel));

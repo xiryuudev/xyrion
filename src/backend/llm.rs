@@ -40,6 +40,15 @@ pub struct ToolCall {
     pub function: FunctionCall,
 }
 
+/// An image prepared by a tool (e.g. `baca_file`) to attach to the next
+/// vision-model request. `data_url` is a ready-to-send `data:image/...;base64,`
+/// URL; `label` explains what the image is (file name or scanned PDF page).
+#[derive(Clone, Debug)]
+pub struct VisionAttachment {
+    pub data_url: String,
+    pub label: String,
+}
+
 /// A message sent to the Chat Completions endpoint.
 #[derive(Clone, Debug, Serialize)]
 pub struct OutgoingMessage {
@@ -102,12 +111,21 @@ impl OutgoingMessage {
 
     /// User message with text + an image data URL (vision models).
     pub fn user_with_image(text: &str, image_data_url: &str) -> Self {
+        Self::user_with_images(text, &[image_data_url.to_string()])
+    }
+
+    /// User message with text + zero or more image data URLs (vision models).
+    /// The text part comes first so the model knows what the images are and in
+    /// which order (e.g. attachments from `baca_file`: image files or scanned
+    /// PDF pages).
+    pub fn user_with_images(text: &str, image_data_urls: &[String]) -> Self {
+        let mut parts = vec![json!({ "type": "text", "text": text })];
+        for url in image_data_urls {
+            parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+        }
         Self {
             role: "user".into(),
-            content: json!([
-                { "type": "text", "text": text },
-                { "type": "image_url", "image_url": { "url": image_data_url } }
-            ]),
+            content: Value::Array(parts),
             tool_calls: None,
             tool_call_id: None,
             name: None,

@@ -94,7 +94,6 @@ pub(crate) fn is_builtin_name(name: &str) -> bool {
             | "web_search"
             | "web_fetch"
             | "web_crawl"
-            | "screenshot"
             | "sistem_info"
             | "app_kontrol"
             | "clipboard"
@@ -136,13 +135,19 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
 
     v.push(ToolDef::new(
         "baca_file",
-        "Baca isi file teks atau daftar isi folder. Path relatif dihitung dari workdir; `~` didukung. Path sensitif diblokir. Output dipotong sesuai batas Settings. Baca file dulu sebelum edit_file.",
+        "Baca isi file apa pun secara lengkap: PDF (teks + halaman scan dilampirkan sebagai gambar), Office modern (DOCX/XLSX/PPTX/ODT/ODS/ODP/RTF), teks/kode/HTML/CSV/TSV/JSON/JSONL/XML/YAML/TOML, gambar (dilampirkan ke model vision), EPUB, email .eml, subtitle .srt/.vtt, arsip zip/tar/7z (daftar isi + teks), audio/video (metadata + transkripsi), atau daftar isi folder. Format dideteksi dari isi file, bukan hanya ekstensi. Path relatif dihitung dari workdir; `~` didukung; path sensitif diblokir. Output dipotong dengan batas aman (PDF 100 hlm/150rb karakter, gambar ≤6, audio/video ≤10 menit). Baca file dulu sebelum edit_file.",
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Path file atau folder (absolut, relatif terhadap workdir, atau diawali ~)." }
+                "path": { "type": "string", "description": "Path satu file atau folder (absolut, relatif terhadap workdir, atau diawali ~)." },
+                "paths": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": 6,
+                    "description": "Opsional: beberapa path file sekaligus (maks 6). Bisa dipakai bersama atau menggantikan `path`."
+                }
             },
-            "required": ["path"]
+            "required": []
         }),
     ));
 
@@ -224,12 +229,6 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
             },
             "required": ["url"]
         }),
-    ));
-
-    v.push(ToolDef::new(
-        "screenshot",
-        "Ambil screenshot layar (grim, Wayland) lalu lampirkan gambarnya ke model vision profil aktif. Hanya tersedia bila profil aktif mendukung vision; jika tidak, tool akan error (jelaskan ke user).",
-        empty_params(),
     ));
 
     v.push(ToolDef::new(
@@ -588,7 +587,6 @@ pub(crate) fn permission_mode(cfg: &Config, category: &str) -> PermissionMode {
         "bash" => cfg.permissions.bash,
         "web" => cfg.permissions.web,
         "browser" => cfg.permissions.browser,
-        "screenshot" => cfg.permissions.screenshot,
         "skill_run" => cfg.permissions.skill_run,
         "skill_manage" => cfg.permissions.skill_manage,
         "system" => cfg.permissions.system,
@@ -801,7 +799,6 @@ impl Worker {
             "tulis_file" => self.tool_tulis_file(&cfg, &args),
             "edit_file" => self.tool_edit_file(&cfg, &args),
             "web_search" | "web_fetch" | "web_crawl" => self.tool_web(&cfg, name, &args),
-            "screenshot" => self.tool_screenshot(&cfg, &args),
             "sistem_info" => self.tool_sistem_info(&cfg, &args),
             "app_kontrol" => self.tool_app_kontrol(&cfg, &args),
             "clipboard" => self.tool_clipboard(&cfg, &args),

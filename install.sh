@@ -89,7 +89,7 @@ WHAT IT DOES:
   7. Installs the optional online TTS provider edge-tts (uv tool preferred,
      else Python venv) and links it on PATH as ~/.local/bin/edge-tts
   8. Optionally installs helper tools: ffmpeg (needed by edge-tts voices),
-     grim, wl-clipboard, playerctl, pipewire (pw-cli), libnotify (notify-send)
+     wl-clipboard, playerctl, pipewire (pw-cli), libnotify (notify-send)
   9. Installs the desktop entry and PNG icon set (16-512px); --autostart adds
      the autostart entry
 
@@ -182,20 +182,20 @@ setup_pm_lists() {
     case "$PM" in
         pacman)
             BUILD_PKGS=(base-devel clang cmake pkgconf alsa-lib libxkbcommon wayland libx11)
-            OPT_PKGS=(grim wl-clipboard playerctl pipewire libnotify ffmpeg)
+            OPT_PKGS=(wl-clipboard playerctl pipewire libnotify ffmpeg)
             ;;
         apt-get)
             BUILD_PKGS=(build-essential clang cmake pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev)
-            OPT_PKGS=(grim wl-clipboard playerctl pipewire libnotify-bin ffmpeg)
+            OPT_PKGS=(wl-clipboard playerctl pipewire libnotify-bin ffmpeg)
             ;;
         dnf)
             BUILD_PKGS=(gcc clang cmake make pkgconf-pkg-config alsa-lib-devel libxkbcommon-devel wayland-devel libX11-devel)
             # Fedora ships ffmpeg-free in its default repos; RPM Fusion's ffmpeg also works.
-            OPT_PKGS=(grim wl-clipboard playerctl pipewire libnotify ffmpeg-free)
+            OPT_PKGS=(wl-clipboard playerctl pipewire libnotify ffmpeg-free)
             ;;
         zypper)
             BUILD_PKGS=(gcc clang cmake make pkg-config alsa-devel libxkbcommon-devel wayland-devel libX11-devel)
-            OPT_PKGS=(grim wl-clipboard playerctl pipewire libnotify-tools ffmpeg)
+            OPT_PKGS=(wl-clipboard playerctl pipewire libnotify-tools ffmpeg)
             ;;
     esac
 }
@@ -643,15 +643,14 @@ if [ "$INSTALL_DEPS" -eq 0 ]; then
     info "--no-deps given: skipping optional helper tools."
 elif [ -z "$PM" ]; then
     info "No supported package manager: skipping optional helper tools."
-    info "Optional helpers: ffmpeg (needed by edge-tts voices), grim (screenshot), wl-clipboard (wl-copy/wl-paste), playerctl, pipewire (pw-cli), libnotify (notify-send)."
+    info "Optional helpers: ffmpeg (needed by edge-tts voices), wl-clipboard (wl-copy/wl-paste), playerctl, pipewire (pw-cli), libnotify (notify-send)."
 else
     declare -a missing_opt=()
-    command -v ffmpeg >/dev/null 2>&1 || missing_opt+=("${OPT_PKGS[5]}")
-    command -v grim >/dev/null 2>&1 || missing_opt+=("${OPT_PKGS[0]}")
-    { command -v wl-copy >/dev/null 2>&1 || command -v wl-paste >/dev/null 2>&1; } || missing_opt+=("${OPT_PKGS[1]}")
-    command -v playerctl >/dev/null 2>&1 || missing_opt+=("${OPT_PKGS[2]}")
-    { command -v pw-cli >/dev/null 2>&1 || command -v pw-dump >/dev/null 2>&1; } || missing_opt+=("${OPT_PKGS[3]}")
-    command -v notify-send >/dev/null 2>&1 || missing_opt+=("${OPT_PKGS[4]}")
+    command -v ffmpeg >/dev/null 2>&1 || missing_opt+=("${OPT_PKGS[4]}")
+    { command -v wl-copy >/dev/null 2>&1 || command -v wl-paste >/dev/null 2>&1; } || missing_opt+=("${OPT_PKGS[0]}")
+    command -v playerctl >/dev/null 2>&1 || missing_opt+=("${OPT_PKGS[1]}")
+    { command -v pw-cli >/dev/null 2>&1 || command -v pw-dump >/dev/null 2>&1; } || missing_opt+=("${OPT_PKGS[2]}")
+    command -v notify-send >/dev/null 2>&1 || missing_opt+=("${OPT_PKGS[3]}")
 
     if [ "${#missing_opt[@]}" -eq 0 ]; then
         ok "Optional helper tools already present."
@@ -674,7 +673,7 @@ else
                 ok "Optional helper tools installed."
             else
                 warn "Could not install optional helper tools: ${missing_opt[*]}"
-                warn "Screenshot/media/notification helpers are optional; you can install them later with your package manager."
+                warn "Media/notification helpers are optional; you can install them later with your package manager."
             fi
         fi
     fi
@@ -683,7 +682,7 @@ fi
 if command -v ffmpeg >/dev/null 2>&1; then
     ok "ffmpeg available: $(command -v ffmpeg)"
 else
-    warn "ffmpeg not found: online edge-tts voices need it to decode audio. Local Piper voices work without ffmpeg."
+    warn "ffmpeg not found: online edge-tts voices and audio/video transcription in baca_file need it. Local Piper voices work without ffmpeg."
 fi
 
 # ---------------------------------------------------------------------------

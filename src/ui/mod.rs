@@ -174,7 +174,7 @@ pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String>
         options,
         Box::new(move |cc| {
             // The event loop/window already exist at this point; restore the
-            // Wayland variables for child processes (grim, wl-copy, ...).
+            // Wayland variables for child processes (wl-copy, ...).
             if let Some(value) = saved_wayland_display.as_deref() {
                 std::env::set_var("WAYLAND_DISPLAY", value);
             }
