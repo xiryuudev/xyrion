@@ -377,6 +377,9 @@ dict! {
     "set_max_tool_iterations" => "Max tool iterations" | "Maks iterasi tool",
     "set_history_limit" => "History limit" | "Batas riwayat",
     "set_request_timeout" => "Request timeout (s)" | "Timeout permintaan (dtk)",
+    "set_max_tool_iterations_hint" => "Click the number to type any value (1–10000; default 12). Runtime honors up to 10000 rounds." | "Klik angkanya untuk mengetik bebas (1–10000; default 12). Runtime memakai sampai 10.000 putaran.",
+    "set_request_timeout_hint" => "Click the number to type any value (5–86400 s = 24 hours; default 120). Memory extraction caps at 600 s." | "Klik angkanya untuk mengetik bebas (5–86.400 dtk = 24 jam; default 120). Ekstraksi memori dibatasi 600 dtk.",
+    "set_llm_limits_hint" => "Both fields accept free typed input — no tiny slider cap: tool iterations 1–10000, request timeout 5–86400 s (24 h)." | "Kedua kolom menerima ketikan bebas — tanpa batas kecil: iterasi tool 1–10.000, timeout permintaan 5–86.400 dtk (24 jam).",
     "set_temperature_hint" => "0.0 = focused · 1.0 = creative" | "0.0 = fokus · 1.0 = kreatif",
 
     // ── Settings: voice ───────────────────────────────────────────────────

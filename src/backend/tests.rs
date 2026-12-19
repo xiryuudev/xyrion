@@ -2818,3 +2818,120 @@ fn worker_open_media_creates_media_artifact_and_rejects_bad_sources() {
 
     shutdown(&tx, &root);
 }
+
+#[test]
+fn worker_tool_iteration_limit_above_32_is_honored() {
+    // The mock keeps requesting a cheap tool round until 35 tool results have
+    // been returned, then answers. Before the fix the worker silently clamped
+    // `max_tool_iterations` to 32, so this turn failed with
+    // "Batas iterasi tool (32)" even though the user configured 40 (or 999).
+    const ROUNDS: usize = 35;
+    let server = MockServer::start(move |req| {
+        if is_memory_extraction(req) {
+            return mock_final("[]");
+        }
+        let done = req_messages(req)
+            .iter()
+            .filter(|m| msg_role(m) == "tool")
+            .count();
+        if done < ROUNDS {
+            return mock_tool(
+                &format!("call_{done}"),
+                "tampilkan",
+                &json!({
+                    "title": format!("Langkah {done}"),
+                    "content": format!("langkah {done}"),
+                    "format": "markdown"
+                }),
+            );
+        }
+        mock_final(
+            "{\"speech\":\"Selesai 35 langkah.\",\"display\":\"Selesai 35 langkah.\",\"lang\":\"id\",\"show\":false}",
+        )
+    });
+    let (paths, root) = temp_paths("high-iters");
+    let mut cfg = test_config(server.port);
+    cfg.llm.max_tool_iterations = 40;
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+
+    let _ = tx.send(BackendMsg::UserText {
+        text: "kerjakan 35 langkah".into(),
+        speak: false,
+    });
+    assert!(
+        wait_until(&shared, Duration::from_secs(40), |s| {
+            s.conversation.len() >= 2 && s.state == AssistantState::Idle
+        }),
+        "turn 35 langkah tidak selesai"
+    );
+    let (conv, artifacts, llm_activity, tool_activity) = with_shared(&shared, |s| {
+        (
+            s.conversation.clone(),
+            s.artifacts.len(),
+            s.activity
+                .iter()
+                .filter(|a| a.kind == ActivityKind::Llm)
+                .count(),
+            s.activity
+                .iter()
+                .filter(|a| a.title.contains("tampilkan"))
+                .count(),
+        )
+    });
+    let last = conv.last().expect("assistant reply");
+    assert_eq!(last.role, ChatRole::Assistant);
+    assert_eq!(last.text, "Selesai 35 langkah.");
+    assert!(!last.error, "turn tidak boleh gagal: {}", last.text);
+    assert!(
+        !last.text.contains("Batas iterasi"),
+        "limit lama (32) masih aktif: {}",
+        last.text
+    );
+    assert_eq!(artifacts, ROUNDS, "setiap putaran harus menjalankan tool");
+    // The stored/displayed step summary is intentionally trimmed to 24 names,
+    // but the loop itself ran all 35 rounds.
+    assert_eq!(last.steps.len(), 24);
+    assert!(llm_activity >= ROUNDS + 1, "llm calls: {llm_activity}");
+    assert!(tool_activity >= ROUNDS, "tool activities: {tool_activity}");
+
+    // A small configured limit is still enforced and the error names the
+    // configured value plus the new Settings hint.
+    with_shared(&shared, |s| s.config.llm.max_tool_iterations = 3);
+    let _ = tx.send(BackendMsg::UserText {
+        text: "limit kecil".into(),
+        speak: false,
+    });
+    assert!(
+        wait_until(&shared, Duration::from_secs(20), |s| {
+            s.conversation.len() >= 4 && s.state == AssistantState::Idle
+        }),
+        "turn limit kecil tidak selesai"
+    );
+    let conv = with_shared(&shared, |s| s.conversation.clone());
+    let last = conv.last().expect("error reply");
+    assert!(last.error, "harus error: {}", last.text);
+    assert!(
+        last.text.contains("Batas iterasi tool (3)"),
+        "error tidak menyebut limit terkonfigurasi: {}",
+        last.text
+    );
+    assert!(
+        last.text.contains("Max tool iterations"),
+        "error harus menyarankan Settings: {}",
+        last.text
+    );
+    assert!(
+        last.text.contains("10000"),
+        "error harus menyebut batas: {}",
+        last.text
+    );
+
+    shutdown(&tx, &root);
+}

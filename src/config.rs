@@ -131,13 +131,49 @@ impl Default for UiConfig {
     }
 }
 
+/// Default number of LLM rounds allowed per turn (shared by Settings and the
+/// worker; see [`clamp_tool_iterations`]).
+pub const DEFAULT_TOOL_ITERATIONS: usize = 12;
+/// Lowest accepted tool-iteration budget.
+pub const MIN_TOOL_ITERATIONS: usize = 1;
+/// Highest accepted tool-iteration budget. The Settings UI, `normalize()` and
+/// the worker all use this same bound, so a value typed by the user (e.g. 999)
+/// is honored by the runtime instead of being silently capped at 32/64.
+pub const MAX_TOOL_ITERATIONS: usize = 10_000;
+/// Default per-LLM-request timeout in seconds.
+pub const DEFAULT_REQUEST_TIMEOUT_S: u64 = 120;
+/// Lowest accepted per-LLM-request timeout in seconds.
+pub const MIN_REQUEST_TIMEOUT_S: u64 = 5;
+/// Highest accepted per-LLM-request timeout in seconds (24 hours).
+pub const MAX_REQUEST_TIMEOUT_S: u64 = 86_400;
+/// Memory extraction is a background side task; keep its request timeout
+/// bounded even when the user raises the main request timeout.
+pub const MEMORY_EXTRACTION_TIMEOUT_CAP_S: u64 = 600;
+
+/// Clamp a user-configured tool-iteration budget into `1..=MAX_TOOL_ITERATIONS`.
+/// Used by both the Settings normalizer and the worker so the UI and runtime
+/// can never disagree.
+pub fn clamp_tool_iterations(value: usize) -> usize {
+    value.clamp(MIN_TOOL_ITERATIONS, MAX_TOOL_ITERATIONS)
+}
+
+/// Clamp a per-LLM-request timeout into `5..=86400` seconds (24 hours).
+/// Used by Settings, the worker and the HTTP client builder.
+pub fn clamp_request_timeout_s(value: u64) -> u64 {
+    value.clamp(MIN_REQUEST_TIMEOUT_S, MAX_REQUEST_TIMEOUT_S)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlmConfig {
     pub active_profile: String,
     pub profiles: Vec<LlmProfile>,
+    /// Maximum LLM/tool rounds per turn. Accepts 1–10000 in Settings and is
+    /// honored by the worker up to the same bound (default 12).
     pub max_tool_iterations: usize,
     pub history_limit: usize,
+    /// Per-LLM-request timeout in seconds (5–86400 = 24 h; default 120).
+    /// Memory extraction uses `min(this, 600)`.
     pub request_timeout_s: u64,
 }
 
@@ -146,9 +182,9 @@ impl Default for LlmConfig {
         Self {
             active_profile: "deepseek".into(),
             profiles: vec![LlmProfile::default()],
-            max_tool_iterations: 12,
+            max_tool_iterations: DEFAULT_TOOL_ITERATIONS,
             history_limit: 30,
-            request_timeout_s: 120,
+            request_timeout_s: DEFAULT_REQUEST_TIMEOUT_S,
         }
     }
 }
@@ -634,4 +670,49 @@ pub fn normalize_path(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn llm_limit_clamps_allow_high_values_and_keep_defaults() {
+        let d = LlmConfig::default();
+        assert_eq!(d.max_tool_iterations, DEFAULT_TOOL_ITERATIONS);
+        assert_eq!(d.request_timeout_s, DEFAULT_REQUEST_TIMEOUT_S);
+
+        // Tool iterations: 999 used to be clamped to 64 in Settings and to 32
+        // in the worker; both now share the same generous bound.
+        assert_eq!(clamp_tool_iterations(0), MIN_TOOL_ITERATIONS);
+        assert_eq!(clamp_tool_iterations(12), 12);
+        assert_eq!(clamp_tool_iterations(64), 64);
+        assert_eq!(clamp_tool_iterations(999), 999);
+        assert_eq!(
+            clamp_tool_iterations(MAX_TOOL_ITERATIONS),
+            MAX_TOOL_ITERATIONS
+        );
+        assert_eq!(clamp_tool_iterations(usize::MAX), MAX_TOOL_ITERATIONS);
+
+        // Request timeout: 3600 s used to be clamped to 600 s in the worker
+        // and HTTP client; it is now honored up to 24 hours.
+        assert_eq!(clamp_request_timeout_s(0), MIN_REQUEST_TIMEOUT_S);
+        assert_eq!(clamp_request_timeout_s(120), 120);
+        assert_eq!(clamp_request_timeout_s(999), 999);
+        assert_eq!(clamp_request_timeout_s(3600), 3600);
+        assert_eq!(
+            clamp_request_timeout_s(MAX_REQUEST_TIMEOUT_S),
+            MAX_REQUEST_TIMEOUT_S
+        );
+        assert_eq!(clamp_request_timeout_s(999_999), MAX_REQUEST_TIMEOUT_S);
+
+        // TOML round-trip keeps high values (no hidden save-time 64 cap).
+        let mut c = Config::default();
+        c.llm.max_tool_iterations = 999;
+        c.llm.request_timeout_s = 3600;
+        let text = toml::to_string(&c).expect("serialize config");
+        let back: Config = toml::from_str(&text).expect("deserialize config");
+        assert_eq!(back.llm.max_tool_iterations, 999);
+        assert_eq!(back.llm.request_timeout_s, 3600);
+    }
 }

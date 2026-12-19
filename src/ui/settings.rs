@@ -179,18 +179,13 @@ impl SettingsUi {
         {
             d.llm.active_profile = d.llm.profiles[0].name.clone();
         }
-        if d.llm.max_tool_iterations == 0 {
-            d.llm.max_tool_iterations = 1;
-        }
-        if d.llm.max_tool_iterations > 64 {
-            d.llm.max_tool_iterations = 64;
-        }
+        // Shared with the worker/LLM client: typed values such as 999
+        // iterations or 3600 s timeout are kept as-is up to the generous caps.
+        d.llm.max_tool_iterations = crate::config::clamp_tool_iterations(d.llm.max_tool_iterations);
         if d.llm.history_limit > 500 {
             d.llm.history_limit = 500;
         }
-        if d.llm.request_timeout_s == 0 {
-            d.llm.request_timeout_s = 1;
-        }
+        d.llm.request_timeout_s = crate::config::clamp_request_timeout_s(d.llm.request_timeout_s);
         for p in d.llm.profiles.iter_mut() {
             p.temperature = p.temperature.clamp(0.0, 2.0);
             p.max_tokens = p.max_tokens.clamp(1, 131_072);
@@ -1374,11 +1369,14 @@ fn ai_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
         subhead(ui, theme, ctx.t("set_llm_limits"));
         grid("set_llm_limits_grid").show(ui, |ui| {
             widgets::form_label(ui, theme, ctx.t("set_max_tool_iterations"), "");
+            // Free typed input: click the number and type any value; the range
+            // is deliberately wide (1–10000) and matches the worker clamp.
             ui.add(
                 egui::DragValue::new(&mut state.draft.llm.max_tool_iterations)
-                    .range(1..=64)
-                    .speed(0.2),
-            );
+                    .range(crate::config::MIN_TOOL_ITERATIONS..=crate::config::MAX_TOOL_ITERATIONS)
+                    .speed(1.0),
+            )
+            .on_hover_text(ctx.t("set_max_tool_iterations_hint"));
             ui.end_row();
 
             widgets::form_label(ui, theme, ctx.t("set_history_limit"), "");
@@ -1390,14 +1388,20 @@ fn ai_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             ui.end_row();
 
             widgets::form_label(ui, theme, ctx.t("set_request_timeout"), "");
+            // Free typed input (5 s – 24 h); matches the worker/HTTP client
+            // clamp, so a value like 3600 or 999 is actually honored.
             ui.add(
                 egui::DragValue::new(&mut state.draft.llm.request_timeout_s)
-                    .range(1..=3600)
-                    .speed(1.0)
+                    .range(
+                        crate::config::MIN_REQUEST_TIMEOUT_S..=crate::config::MAX_REQUEST_TIMEOUT_S,
+                    )
+                    .speed(5.0)
                     .suffix(" s"),
-            );
+            )
+            .on_hover_text(ctx.t("set_request_timeout_hint"));
             ui.end_row();
         });
+        hint_text(ui, theme, ctx.t("set_llm_limits_hint"));
     });
 }
 
@@ -2702,4 +2706,48 @@ fn footer_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
     ui.add_space(6.0);
     hint_text(ui, theme, ctx.t("settings_save_note"));
     ui.add_space(8.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_keeps_high_llm_limits_and_clamps_extremes() {
+        let mut s = SettingsUi::new(&Config::default());
+
+        // Values like the ones the user tried (999 iterations / 3600 s) must
+        // survive Settings normalization untouched.
+        s.draft.llm.max_tool_iterations = 999;
+        s.draft.llm.request_timeout_s = 3600;
+        s.normalize();
+        assert_eq!(s.draft.llm.max_tool_iterations, 999);
+        assert_eq!(s.draft.llm.request_timeout_s, 3600);
+
+        // Zero/garbage values are repaired to the shared minimums.
+        s.draft.llm.max_tool_iterations = 0;
+        s.draft.llm.request_timeout_s = 0;
+        s.normalize();
+        assert_eq!(
+            s.draft.llm.max_tool_iterations,
+            crate::config::MIN_TOOL_ITERATIONS
+        );
+        assert_eq!(
+            s.draft.llm.request_timeout_s,
+            crate::config::MIN_REQUEST_TIMEOUT_S
+        );
+
+        // Extreme values clamp to the same high bounds the worker uses.
+        s.draft.llm.max_tool_iterations = 999_999;
+        s.draft.llm.request_timeout_s = 999_999;
+        s.normalize();
+        assert_eq!(
+            s.draft.llm.max_tool_iterations,
+            crate::config::MAX_TOOL_ITERATIONS
+        );
+        assert_eq!(
+            s.draft.llm.request_timeout_s,
+            crate::config::MAX_REQUEST_TIMEOUT_S
+        );
+    }
 }

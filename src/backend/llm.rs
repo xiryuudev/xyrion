@@ -361,7 +361,7 @@ pub fn parse_response(body: &Value) -> Result<LlmResponse, String> {
 }
 
 fn build_client(timeout_s: u64) -> Result<reqwest::blocking::Client, String> {
-    let timeout = timeout_s.clamp(5, 600);
+    let timeout = crate::config::clamp_request_timeout_s(timeout_s);
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(timeout))
         .connect_timeout(Duration::from_secs(20.min(timeout)))
@@ -450,7 +450,7 @@ pub fn chat_completion(
     let api_key = profile.resolved_api_key();
     let url = endpoint_url(&profile.base_url)?;
     let body = build_request_body(profile, messages, tools);
-    let timeout = timeout_s.clamp(5, 600);
+    let timeout = crate::config::clamp_request_timeout_s(timeout_s);
     let client = build_client(timeout_s)?;
 
     let response = client
@@ -698,7 +698,7 @@ pub fn chat_stream(
     }
     let api_key = profile.resolved_api_key();
     let url = endpoint_url(&profile.base_url)?;
-    let timeout = timeout_s.clamp(5, 600);
+    let timeout = crate::config::clamp_request_timeout_s(timeout_s);
     let client = build_client(timeout_s)?;
     let mut stream_error: Option<String> = None;
 

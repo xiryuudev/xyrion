@@ -1510,8 +1510,11 @@ impl Worker {
             })
             .collect();
         let mut turn_msgs: Vec<llm::OutgoingMessage> = Vec::new();
-        let max_iters = cfg.llm.max_tool_iterations.clamp(1, 32);
-        let request_timeout_s = cfg.llm.request_timeout_s.clamp(5, 600);
+        // Settings, normalize() and the worker share these clamps: a value
+        // typed by the user (e.g. 999 iterations / 3600 s timeout) is honored
+        // instead of being silently capped at 32 rounds or 600 seconds.
+        let max_iters = crate::config::clamp_tool_iterations(cfg.llm.max_tool_iterations);
+        let request_timeout_s = crate::config::clamp_request_timeout_s(cfg.llm.request_timeout_s);
 
         for _iter in 0..max_iters {
             if self.cancelled() || self.shutdown {
@@ -1881,7 +1884,8 @@ impl Worker {
         }
         Err(TurnError::Failed {
             message: format!(
-                "Batas iterasi tool ({max_iters}) tercapai tanpa jawaban akhir. Persempit permintaan atau kurangi langkah tool."
+                "Batas iterasi tool ({max_iters}) tercapai tanpa jawaban akhir. Naikkan 'Max tool iterations' di Settings (llm.max_tool_iterations, maks {}), atau persempit permintaan.",
+                crate::config::MAX_TOOL_ITERATIONS
             ),
             steps,
         })
@@ -1900,7 +1904,11 @@ impl Worker {
         if profile.resolved_api_key().is_empty() {
             return;
         }
-        let timeout_s = cfg.llm.request_timeout_s.clamp(5, 60);
+        // Background memory extraction follows the configured request timeout
+        // (so a raised timeout also helps slow models) but stays bounded at
+        // 10 minutes so a stuck side task cannot linger for hours.
+        let timeout_s = crate::config::clamp_request_timeout_s(cfg.llm.request_timeout_s)
+            .min(crate::config::MEMORY_EXTRACTION_TIMEOUT_CAP_S);
         let existing: Vec<String> = crate::state::with_shared(&self.shared, |s| {
             let start = s.facts.len().saturating_sub(40);
             s.facts[start..].iter().map(|f| f.content.clone()).collect()
