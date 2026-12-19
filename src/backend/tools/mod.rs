@@ -101,8 +101,10 @@ pub(crate) fn is_builtin_name(name: &str) -> bool {
             | "ingat"
             | "lupa"
             | "buat_job"
+            | "ubah_job"
             | "daftar_job"
             | "hapus_job"
+            | "jalankan_job"
             | "buat_skill"
             | "update_skill"
             | "test_skill"
@@ -303,34 +305,149 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         }),
     ));
 
+    let schedule_props = [
+        (
+            "at",
+            json!({ "type": "string", "description": "Sekali jalan: waktu lokal RFC3339 (mis. 2026-12-19T22:30:00+07:00) atau 'YYYY-MM-DD HH:MM[:SS]'." }),
+        ),
+        (
+            "in_secs",
+            json!({ "type": "integer", "description": "Sekali jalan relatif: N detik dari sekarang (alternatif 'at'; mis. 60 untuk 1 menit lagi)." }),
+        ),
+        (
+            "every_secs",
+            json!({ "type": "integer", "description": "Interval berulang: tiap N detik (>0)." }),
+        ),
+        (
+            "every",
+            json!({ "type": "string", "description": "Interval berulang bentuk singkat: '30s', '10m', '2h', '1d'." }),
+        ),
+        (
+            "daily_at",
+            json!({ "type": "string", "description": "Waktu harian 'HH:MM' (24 jam, waktu lokal). Alias: time/at_time." }),
+        ),
+        (
+            "weekdays",
+            json!({ "type": "string", "description": "Untuk mingguan: daftar hari dipisah koma, mis. 'mon,wed,fri' atau 'senin,rabu,jumat' atau '1,3,5' (1=Senin..7=Minggu). Pakai schedule='weekdays' untuk hari kerja Senin-Jumat." }),
+        ),
+        (
+            "month_day",
+            json!({ "type": "integer", "description": "Untuk bulanan: tanggal 1..31." }),
+        ),
+        (
+            "cron",
+            json!({ "type": "string", "description": "Ekspresi cron 5 field: 'menit jam tanggal bulan hari' (mis. '0 7 * * 1-5' = hari kerja 07:00; 0/7=Minggu)." }),
+        ),
+        (
+            "schedule",
+            json!({ "type": "string", "enum": ["once", "interval", "daily", "weekly", "monthly", "weekdays", "cron"], "description": "Opsional: jenis jadwal eksplisit bila field lain ambigu (mis. 'weekdays' untuk Senin-Jumat)." }),
+        ),
+        (
+            "until",
+            json!({ "type": "string", "description": "Opsional: batas akhir (tanggal 'YYYY-MM-DD' berarti sampai 23:59:59, atau 'YYYY-MM-DD HH:MM')." }),
+        ),
+        (
+            "count",
+            json!({ "type": "integer", "description": "Opsional: jumlah kejadian (berhenti setelah N kali jalan)." }),
+        ),
+        (
+            "notify",
+            json!({ "type": ["boolean", "string"], "description": "Opsional override: notifikasi desktop (true/false atau 'default' = ikuti Settings)." }),
+        ),
+        (
+            "sound",
+            json!({ "type": ["boolean", "string"], "description": "Opsional override: bunyi notifikasi." }),
+        ),
+        (
+            "speak",
+            json!({ "type": ["boolean", "string"], "description": "Opsional override: bacakan via TTS." }),
+        ),
+        (
+            "open_window",
+            json!({ "type": ["boolean", "string"], "description": "Opsional override: buka/fokus jendela Xyrion." }),
+        ),
+    ];
+    let mut buat_props = serde_json::Map::new();
+    buat_props.insert("prompt".into(), json!({ "type": "string", "description": "Teks pengingat (mode inbox/notify) atau instruksi lengkap yang dijalankan/ditanyakan LLM (mode chat/ask/routine)." }));
+    buat_props.insert("mode".into(), json!({ "type": "string", "enum": ["inbox", "notify", "chat", "ask", "routine"], "description": "Perilaku saat jatuh tempo: inbox=senyap ke Inbox; notify=pengingat + notifikasi desktop + bunyi + TTS + Inbox (+ buka chat); chat=LLM mengirim pesan proaktif di chat; ask=LLM bertanya (tanya_user/minta_input) lalu menunggu jawaban & melanjutkan; routine=LLM menjalankan instruksi (hasil sesuai deliver). Default 'notify'." }));
+    buat_props.insert("kind".into(), json!({ "type": "string", "description": "Alias lama untuk mode: reminder->notify, routine->routine; juga menerima inbox/notify/chat/ask/message/question." }));
+    buat_props.insert("deliver".into(), json!({ "type": "string", "enum": ["inbox", "notify", "chat"], "description": "Khusus routine: hasil dikirim ke mana (default inbox; notify=Inbox+notif+bunyi+TTS; chat=pesan di chat+notif+TTS)." }));
+    for (k, v) in &schedule_props {
+        buat_props.insert((*k).into(), v.clone());
+    }
     v.push(ToolDef::new(
         "buat_job",
-        "Buat job latar terjadwal. kind `reminder`: `prompt` adalah pesan pengingat yang masuk Inbox saat jatuh tempo. kind `routine`: `prompt` adalah instruksi mandiri yang dijalankan LLM secara senyap dan hasilnya masuk Inbox. `at` = waktu lokal RFC3339 (mis. 2026-12-17T15:30:00+07:00) atau 'YYYY-MM-DD HH:MM:SS'; `every_secs` = ulangi tiap N detik (tanpa every_secs = sekali jalan lalu dihapus). Job TIDAK pernah bersuara (tanpa TTS).",
-        json!({
-            "type": "object",
-            "properties": {
-                "prompt": { "type": "string", "description": "Teks pengingat (reminder) atau instruksi mandiri (routine)." },
-                "kind": { "type": "string", "enum": ["reminder", "routine"], "description": "reminder atau routine." },
-                "at": { "type": "string", "description": "Waktu jalan pertama, RFC3339 waktu lokal (opsional bila every_secs diberikan)." },
-                "every_secs": { "type": "integer", "description": "Interval berulang dalam detik (opsional)." }
-            },
-            "required": ["prompt", "kind"]
-        }),
+        "Buat job terjadwal. Pilih `mode`: `inbox` (pengingat diam ke Inbox), `notify` (pengingat + notifikasi desktop + bunyi + TTS + Inbox; default), `chat` (LLM mengirim pesan proaktif di chat), `ask` (LLM BERTANYA ke user lewat tanya_user/minta_input, menunggu jawaban lalu melanjutkan percakapan/aksi), atau `routine` (LLM menjalankan instruksi; hasil ke inbox/notify/chat via `deliver`). Jadwal: `at`/`in_secs` (sekali), `every_secs`/`every` (interval), `daily_at` (harian), `weekdays` (mingguan; atau schedule='weekdays' untuk Senin-Jumat), `month_day` (bulanan), `cron` (5 field); opsional `until` dan `count`. Jika user minta 'tanyakan/tanya saya ...' pakai mode `ask` (BUKAN notify/inbox). Jika user minta pengingat biasa pakai `notify`; minta pesan/sapa proaktif pakai `chat`; minta dikerjakan rutin pakai `routine`. Job `ask`/`chat` berjalan di depan layar (boleh memakai tanya_user/minta_input/tampilkan); `inbox`/`notify`/`routine` berjalan di latar. Semua waktu lokal.",
+        json!({ "type": "object", "properties": Value::Object(buat_props), "required": ["prompt"] }),
+    ));
+
+    let mut ubah_props = serde_json::Map::new();
+    ubah_props.insert(
+        "id".into(),
+        json!({ "type": "integer", "description": "ID job yang diubah." }),
+    );
+    ubah_props.insert(
+        "prompt".into(),
+        json!({ "type": "string", "description": "Opsional: teks/instruksi baru." }),
+    );
+    ubah_props.insert("mode".into(), json!({ "type": "string", "enum": ["inbox", "notify", "chat", "ask", "routine"], "description": "Opsional: mode baru." }));
+    ubah_props.insert(
+        "kind".into(),
+        json!({ "type": "string", "description": "Alias mode (reminder->notify, dll)." }),
+    );
+    ubah_props.insert("deliver".into(), json!({ "type": "string", "enum": ["inbox", "notify", "chat"], "description": "Opsional (routine): tujuan hasil." }));
+    ubah_props.insert(
+        "pause".into(),
+        json!({ "type": "boolean", "description": "true = jeda job (enabled=false)." }),
+    );
+    ubah_props.insert(
+        "resume".into(),
+        json!({ "type": "boolean", "description": "true = lanjutkan job yang dijeda." }),
+    );
+    ubah_props.insert("snooze_secs".into(), json!({ "type": "integer", "description": "Tunda: jadwalkan ulang N detik dari sekarang." }));
+    ubah_props.insert(
+        "snooze_minutes".into(),
+        json!({ "type": "integer", "description": "Tunda: N menit dari sekarang." }),
+    );
+    ubah_props.insert("snooze_at".into(), json!({ "type": "string", "description": "Tunda sampai waktu lokal tertentu (RFC3339 / 'YYYY-MM-DD HH:MM')." }));
+    ubah_props.insert(
+        "enabled".into(),
+        json!({ "type": "boolean", "description": "Opsional: aktif/nonaktif." }),
+    );
+    for (k, v) in &schedule_props {
+        ubah_props.insert((*k).into(), v.clone());
+    }
+    v.push(ToolDef::new(
+        "ubah_job",
+        "Ubah job terjadwal: ganti prompt/mode/jadwal/override, jeda (`pause`), lanjut (`resume`), tunda (`snooze_secs`/`snooze_minutes`/`snooze_at`). Bisa mengganti jadwal (mis. `every_secs`, `at`, `daily_at`, `weekdays`, `cron`, `count`, `until`) — jadwal berikutnya dihitung ulang. Contoh: user minta 'pindahkan pengingat ke jam 8' -> ubah_job(id, daily_at='08:00'); 'tunda 10 menit' -> ubah_job(id, snooze_minutes=10); 'jeda' -> ubah_job(id, pause=true).",
+        json!({ "type": "object", "properties": Value::Object(ubah_props), "required": ["id"] }),
     ));
 
     v.push(ToolDef::new(
         "daftar_job",
-        "Tampilkan semua job latar terjadwal (id, kind, next_run, interval, prompt).",
+        "Tampilkan semua job terjadwal: id, mode, jadwal (deskripsi + next_run), status aktif/jeda, override notif/TTS, dan hasil eksekusi terakhir. Pakai untuk melihat ID sebelum ubah_job/hapus_job/jalankan_job.",
         empty_params(),
     ));
 
     v.push(ToolDef::new(
         "hapus_job",
-        "Hapus job latar berdasarkan id.",
+        "Hapus job terjadwal berdasarkan id.",
         json!({
             "type": "object",
             "properties": {
                 "id": { "type": "integer", "description": "ID job yang mau dihapus." }
+            },
+            "required": ["id"]
+        }),
+    ));
+
+    v.push(ToolDef::new(
+        "jalankan_job",
+        "Jalankan job terjadwal sekarang juga (di luar jadwal). Untuk job berulang, jadwal berikutnya tetap dihitung; job sekali-jalan selesai setelah dijalankan.",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "integer", "description": "ID job yang mau dijalankan sekarang." }
             },
             "required": ["id"]
         }),
@@ -806,8 +923,10 @@ impl Worker {
             "ingat" => self.tool_ingat(&cfg, &args),
             "lupa" => self.tool_lupa(&cfg, &args),
             "buat_job" => self.tool_buat_job(&cfg, &args),
+            "ubah_job" => self.tool_ubah_job(&cfg, &args),
             "daftar_job" => self.tool_daftar_job(&cfg, &args),
             "hapus_job" => self.tool_hapus_job(&cfg, &args),
+            "jalankan_job" => self.tool_jalankan_job(&cfg, &args),
             "buat_skill" => self.tool_buat_skill(&cfg, &args),
             "update_skill" => self.tool_update_skill(&cfg, &args),
             "test_skill" => self.tool_test_skill(&cfg, &args),

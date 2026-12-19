@@ -1,12 +1,16 @@
-//! Inbox tab: silent results from background jobs + proactive suggestions, and
-//! the scheduled-jobs list below.
+//! Inbox tab: messages delivered by scheduled jobs and the assistant —
+//! reminders, proactive chat messages and unanswered `ask` questions.
+//!
+//! Scheduled jobs themselves (create / edit / pause / history) live in the
+//! dedicated Jobs tab ([`super::jobs`]); the Inbox only lists and clears the
+//! messages they delivered.
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke,
     TextWrapMode, Ui, Vec2,
 };
 
-use crate::state::{BackendMsg, InboxItem, JobInfo};
+use crate::state::{BackendMsg, InboxItem};
 
 use super::{theme, widgets, Ctx};
 
@@ -14,7 +18,6 @@ pub fn show(ui: &mut Ui, ctx: &Ctx) {
     let theme = ctx.theme;
     let snap = ctx.snap;
     let inbox: &[InboxItem] = &snap.inbox;
-    let jobs: &[JobInfo] = &snap.jobs;
     let unread = inbox.iter().filter(|i| !i.read).count();
 
     widgets::page_header(
@@ -49,7 +52,6 @@ pub fn show(ui: &mut Ui, ctx: &Ctx) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
-            // ── Inbox items ──────────────────────────────────────────────
             if inbox.is_empty() {
                 Frame::new()
                     .fill(theme.card)
@@ -101,61 +103,20 @@ pub fn show(ui: &mut Ui, ctx: &Ctx) {
                                 )
                                 .wrap_mode(TextWrapMode::Wrap),
                             );
+                            ui.add_space(2.0);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(ctx.t("inbox_empty_jobs_hint"))
+                                        .size(10.5)
+                                        .color(theme.faint),
+                                )
+                                .wrap_mode(TextWrapMode::Wrap),
+                            );
                         });
                     });
             } else {
                 for item in inbox.iter().rev() {
                     inbox_card(ui, ctx, item);
-                    ui.add_space(7.0);
-                }
-            }
-
-            // ── Scheduled jobs ───────────────────────────────────────────
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                let (bar_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(3.0, 16.0), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(bar_rect, CornerRadius::same(2), theme.warn);
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(ctx.t("inbox_jobs"))
-                        .size(14.5)
-                        .strong()
-                        .color(theme.text),
-                );
-                widgets::pill(ui, &format!("{}", jobs.len()), theme.muted, theme.card);
-            });
-            ui.add_space(3.0);
-            ui.add(
-                Label::new(
-                    RichText::new(ctx.t("inbox_jobs_hint"))
-                        .size(11.5)
-                        .color(theme.muted),
-                )
-                .wrap_mode(TextWrapMode::Wrap),
-            );
-            ui.add_space(8.0);
-            if jobs.is_empty() {
-                Frame::new()
-                    .fill(theme.card)
-                    .stroke(Stroke::new(1.0, theme.border))
-                    .corner_radius(CornerRadius::same(11))
-                    .inner_margin(Margin::same(13))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(
-                            Label::new(
-                                RichText::new(ctx.t("inbox_jobs_empty"))
-                                    .size(12.0)
-                                    .color(theme.muted),
-                            )
-                            .wrap_mode(TextWrapMode::Wrap),
-                        );
-                    });
-            } else {
-                for job in jobs {
-                    job_card(ui, ctx, job);
                     ui.add_space(7.0);
                 }
             }
@@ -185,7 +146,11 @@ fn inbox_card(ui: &mut Ui, ctx: &Ctx, item: &InboxItem) {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
+                // Reserve the "Mark as read" button's width so a long title +
+                // timestamp never runs underneath it on narrow windows.
+                let reserve = if unread { 112.0 } else { 0.0 };
                 ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - reserve).max(140.0));
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
@@ -254,103 +219,5 @@ fn inbox_card(ui: &mut Ui, ctx: &Ctx, item: &InboxItem) {
                 ui.painter()
                     .rect_filled(bar, CornerRadius::same(2), theme.accent);
             }
-        });
-}
-
-/// Human-friendly interval: "30s", "10m", "2h", "24h" (or raw seconds).
-fn format_interval(secs: i64) -> String {
-    if secs >= 86_400 && secs % 86_400 == 0 {
-        format!("{}d", secs / 86_400)
-    } else if secs >= 3_600 && secs % 3_600 == 0 {
-        format!("{}h", secs / 3_600)
-    } else if secs >= 60 && secs % 60 == 0 {
-        format!("{}m", secs / 60)
-    } else {
-        format!("{secs}s")
-    }
-}
-
-fn job_card(ui: &mut Ui, ctx: &Ctx, job: &JobInfo) {
-    let theme = ctx.theme;
-    Frame::new()
-        .fill(theme.card)
-        .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(13, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                        widgets::pill(ui, &format!("#{}", job.id), theme.faint, theme.bg);
-                        widgets::pill(
-                            ui,
-                            if job.kind.trim().is_empty() {
-                                "job"
-                            } else {
-                                job.kind.as_str()
-                            },
-                            theme::lighten(theme.warn, 0.15),
-                            theme::mix(theme.warn, theme.bg, 0.84),
-                        );
-                        if !job.enabled {
-                            widgets::pill(
-                                ui,
-                                ctx.t("inbox_job_paused"),
-                                theme.faint,
-                                theme.card_hi,
-                            );
-                        }
-                        if !job.next_run.trim().is_empty() {
-                            ui.add(
-                                Label::new(
-                                    RichText::new(format!(
-                                        "{} {}",
-                                        ctx.t("inbox_job_next"),
-                                        widgets::shorten_middle(&job.next_run, 24)
-                                    ))
-                                    .size(10.5)
-                                    .monospace()
-                                    .color(theme.muted),
-                                )
-                                .selectable(false),
-                            );
-                        }
-                        let interval = match job.interval_s {
-                            Some(s) if s > 0 => {
-                                format!("{} {}", ctx.t("inbox_job_every"), format_interval(s))
-                            }
-                            _ => ctx.t("inbox_job_once").to_string(),
-                        };
-                        ui.add(
-                            Label::new(RichText::new(interval).size(10.5).color(theme.faint))
-                                .selectable(false),
-                        );
-                    });
-                    let prompt = if job.prompt.trim().is_empty() {
-                        "—".to_string()
-                    } else {
-                        job.prompt.trim().to_string()
-                    };
-                    ui.add(
-                        Label::new(RichText::new(prompt).size(12.5).color(theme.text))
-                            .wrap_mode(TextWrapMode::Wrap)
-                            .selectable(true),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                    let del = widgets::ghost_button(ui, theme, ctx.t("delete"), true);
-                    if del.on_hover_text(ctx.t("inbox_delete_job_tip")).clicked() {
-                        let _ = ctx.tx.send(BackendMsg::DeleteJob(job.id));
-                    }
-                    let run = widgets::ghost_button(ui, theme, ctx.t("inbox_run_now"), job.enabled);
-                    if run.on_hover_text(ctx.t("inbox_run_now_tip")).clicked() {
-                        let _ = ctx.tx.send(BackendMsg::RunJob(job.id));
-                    }
-                });
-            });
         });
 }

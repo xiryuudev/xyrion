@@ -15,6 +15,7 @@ pub mod diff;
 pub mod icon;
 pub mod inbox;
 pub mod input;
+pub mod jobs;
 pub mod markdown;
 pub mod media;
 pub mod memory;
@@ -40,8 +41,8 @@ use crate::config::{AppPaths, Config, UiConfig};
 use crate::i18n::{resolve, t, Lang};
 use crate::state::{
     ActivityItem, Artifact, AssistantState, BackendMsg, BackendTx, ChatMessage, ConfirmRequest,
-    DiffEntry, InboxItem, InputRequest, JobInfo, MemoryFact, ModelEntry, NoteInfo, Shared,
-    SkillInfo, ThinkingState, Toast, UpdateState, UsageStats, VoiceOption,
+    DiffEntry, InboxItem, InputRequest, JobInfo, JobRunInfo, JobSaveResult, MemoryFact, ModelEntry,
+    NoteInfo, Shared, SkillInfo, ThinkingState, Toast, UpdateState, UsageStats, VoiceOption,
 };
 
 use self::orb::{Orb, OrbFrame};
@@ -236,6 +237,7 @@ pub enum Tab {
     Diff,
     Memory,
     Inbox,
+    Jobs,
     Settings,
 }
 
@@ -247,6 +249,7 @@ impl Tab {
             "diff" => Tab::Diff,
             "memory" | "memori" => Tab::Memory,
             "inbox" => Tab::Inbox,
+            "jobs" | "job" | "terjadwal" => Tab::Jobs,
             "settings" | "pengaturan" => Tab::Settings,
             _ => Tab::Chat,
         }
@@ -277,6 +280,7 @@ fn tab_key(tab: Tab) -> &'static str {
         Tab::Diff => "tab_diff",
         Tab::Memory => "tab_memory",
         Tab::Inbox => "tab_inbox",
+        Tab::Jobs => "tab_jobs",
         Tab::Settings => "tab_settings",
     }
 }
@@ -298,6 +302,12 @@ pub struct Snapshot {
     pub notes: Vec<NoteInfo>,
     pub inbox: Vec<InboxItem>,
     pub jobs: Vec<JobInfo>,
+    /// Recent job execution history (always cloned: capturing it only for the
+    /// Jobs tab left the first Jobs frame with stale/empty history whenever the
+    /// tab was switched after the snapshot had been captured).
+    pub job_runs: Vec<JobRunInfo>,
+    /// Result of the most recent Jobs UI save; matched by nonce in the Jobs tab.
+    pub job_save_result: Option<JobSaveResult>,
     pub confirm: Option<ConfirmRequest>,
     pub input_request: Option<InputRequest>,
     pub toasts: Vec<Toast>,
@@ -313,6 +323,9 @@ pub struct Snapshot {
     pub artifacts: Vec<Artifact>,
     pub update: UpdateState,
     pub window_show_request: u64,
+    /// Incremented by the backend when a scheduled chat/ask/notify should pull
+    /// the UI to the Chat tab and surface the window.
+    pub focus_chat_request: u64,
     pub last_prompt_tokens: Option<u64>,
 }
 
@@ -332,6 +345,8 @@ impl Snapshot {
             notes: Vec::new(),
             inbox: s.inbox.clone(),
             jobs: s.jobs.clone(),
+            job_runs: s.job_runs.clone(),
+            job_save_result: s.job_save_result.clone(),
             confirm: s.confirm.clone(),
             input_request: s.input_request.clone(),
             toasts: s.toasts.clone(),
@@ -347,6 +362,7 @@ impl Snapshot {
             artifacts: s.artifacts.clone(),
             update: s.update.clone(),
             window_show_request: s.window_show_request,
+            focus_chat_request: s.focus_chat_request,
             last_prompt_tokens: s.last_prompt_tokens,
         };
         if expanded {
@@ -359,7 +375,7 @@ impl Snapshot {
                     snap.facts = s.facts.clone();
                     snap.notes = s.notes.clone();
                 }
-                Tab::Inbox | Tab::Settings => {}
+                Tab::Jobs | Tab::Inbox | Tab::Settings => {}
             }
         }
         snap
@@ -416,6 +432,7 @@ pub struct App {
     activity: activity::ActivityUi,
     skills: skills::SkillsUi,
     memory: memory::MemoryUi,
+    jobs: jobs::JobsUi,
     settings: settings::SettingsUi,
     overlay: OverlayUi,
     shot: Option<ShotState>,
@@ -424,6 +441,7 @@ pub struct App {
     hide_supported: bool,
     quitting: bool,
     last_show_request: u64,
+    last_focus_chat_request: u64,
     minimized_prev: bool,
     artifacts: artifacts::ArtifactWindows,
     input_ui: input::InputUi,
@@ -499,6 +517,7 @@ impl App {
             activity: activity::ActivityUi::default(),
             skills: skills::SkillsUi::default(),
             memory: memory::MemoryUi::default(),
+            jobs: jobs::JobsUi::default(),
             settings: settings::SettingsUi::new(&cfg),
             overlay: OverlayUi::default(),
             shot,
@@ -507,6 +526,7 @@ impl App {
             hide_supported,
             quitting: false,
             last_show_request: 0,
+            last_focus_chat_request: 0,
             minimized_prev: false,
             artifacts: artifacts::ArtifactWindows::default(),
             input_ui: input::InputUi::default(),
@@ -661,6 +681,10 @@ impl eframe::App for App {
                     self.tab = Tab::Settings;
                     set_expanded(&ctx, &mut self.expanded, true, &snap.config.ui);
                     self.reveal_window(&ctx, false, &snap.config.ui);
+                    // The snapshot was captured before this tab change; repaint
+                    // so the sidebar highlight, top-bar breadcrumb and tab data
+                    // all come from a frame captured with the new tab.
+                    ctx.request_repaint();
                 }
                 tray::TrayAction::Quit => self.quit(&ctx),
             }
@@ -672,6 +696,18 @@ impl eframe::App for App {
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
+        }
+        // A scheduled chat/ask/notify delivery asked the UI to come forward:
+        // switch to Chat, expand the dashboard from compact mode and reveal /
+        // focus the window (even when hidden to tray).
+        if snap.focus_chat_request != self.last_focus_chat_request {
+            self.last_focus_chat_request = snap.focus_chat_request;
+            self.tab = Tab::Chat;
+            if !self.expanded {
+                set_expanded(&ctx, &mut self.expanded, true, &snap.config.ui);
+            }
+            self.reveal_window(&ctx, false, &snap.config.ui);
+            ctx.request_repaint();
         }
         // A new input/question request from the assistant: dashboard mode
         // switches to the Chat tab and surfaces the window (panel above the
@@ -686,6 +722,7 @@ impl eframe::App for App {
                     if self.hidden {
                         self.reveal_window(&ctx, false, &snap.config.ui);
                     }
+                    ctx.request_repaint();
                 }
             }
         }
@@ -806,6 +843,7 @@ impl eframe::App for App {
                             Tab::Diff => diff::show(ui, &c),
                             Tab::Memory => memory::show(ui, &c, &mut self.memory),
                             Tab::Inbox => inbox::show(ui, &c),
+                            Tab::Jobs => jobs::show(ui, &c, &mut self.jobs),
                             Tab::Settings => settings::show(ui, &c, &mut self.settings),
                         });
                 } else {

@@ -11,7 +11,7 @@ use crate::state::BackendMsg;
 use super::chat::ChatUi;
 use super::{orb, widgets, Ctx, Tab};
 
-pub fn tabs() -> [(Tab, &'static str); 7] {
+pub fn tabs() -> [(Tab, &'static str); 8] {
     [
         (Tab::Chat, "tab_chat"),
         (Tab::Activity, "tab_activity"),
@@ -19,6 +19,7 @@ pub fn tabs() -> [(Tab, &'static str); 7] {
         (Tab::Diff, "tab_diff"),
         (Tab::Memory, "tab_memory"),
         (Tab::Inbox, "tab_inbox"),
+        (Tab::Jobs, "tab_jobs"),
         (Tab::Settings, "tab_settings"),
     ]
 }
@@ -126,25 +127,45 @@ pub fn sidebar(ui: &mut Ui, ctx: &Ctx, tab: &mut Tab, expanded: &mut bool, chat:
     {
         chat.input.clear();
         *tab = Tab::Chat;
+        ui.ctx().request_repaint();
         let _ = ctx.tx.send(BackendMsg::NewSession);
     }
     ui.add_space(9.0);
 
     // ── Navigation ───────────────────────────────────────────────────────
+    // The list is height-limited to leave room for the bottom controls: a
+    // plain bottom_up layout used to overlap/overdraw the last nav rows
+    // (Settings) whenever the "jobs active" pill was present on shorter
+    // windows. With a ScrollArea the nav scrolls instead of colliding, and the
+    // reserved height always fits footer + Compact + (optional) jobs pill.
     let unread = snap.inbox.iter().filter(|i| !i.read).count();
-    ui.spacing_mut().item_spacing.y = 3.0;
-    for (tab_id, key) in tabs() {
-        let badge = if tab_id == Tab::Inbox && unread > 0 {
-            Some(unread.min(99).to_string())
-        } else {
-            None
-        };
-        let active = *tab == tab_id;
-        let resp = widgets::nav_row(ui, theme, t(lang, key), badge, active);
-        if resp.clicked() {
-            *tab = tab_id;
-        }
-    }
+    let active_jobs = snap.jobs.iter().filter(|j| j.enabled).count();
+    let bottom_reserved = if active_jobs > 0 { 86.0 } else { 62.0 };
+    let nav_h = (ui.available_height() - bottom_reserved).max(140.0);
+    egui::ScrollArea::vertical()
+        .id_salt("xyrion_sidebar_nav")
+        .max_height(nav_h)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            for (tab_id, key) in tabs() {
+                let badge = match tab_id {
+                    Tab::Inbox if unread > 0 => Some(unread.min(99).to_string()),
+                    Tab::Jobs if active_jobs > 0 => Some(active_jobs.min(99).to_string()),
+                    _ => None,
+                };
+                let active = *tab == tab_id;
+                let resp = widgets::nav_row(ui, theme, t(lang, key), badge, active);
+                if resp.clicked() {
+                    *tab = tab_id;
+                    // Sidebar rows are emitted before the main content, so the
+                    // rest of this frame draws the new tab while the highlight,
+                    // breadcrumb and tab-specific snapshot data are still from
+                    // the previous frame. Repaint once with the new tab.
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
     ui.spacing_mut().item_spacing.y = 6.0;
 
     // ── Bottom controls ──────────────────────────────────────────────────
@@ -178,8 +199,7 @@ pub fn sidebar(ui: &mut Ui, ctx: &Ctx, tab: &mut Tab, expanded: &mut bool, chat:
             super::set_expanded(ui.ctx(), expanded, false, &snap.config.ui);
         }
         ui.add_space(7.0);
-        if !snap.jobs.is_empty() {
-            let active_jobs = snap.jobs.iter().filter(|j| j.enabled).count();
+        if active_jobs > 0 {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 widgets::dot(ui, theme.warn, 9.0);
@@ -187,7 +207,7 @@ pub fn sidebar(ui: &mut Ui, ctx: &Ctx, tab: &mut Tab, expanded: &mut bool, chat:
                     Label::new(
                         RichText::new(format!(
                             "{} {}",
-                            active_jobs.max(1),
+                            active_jobs,
                             t(
                                 lang,
                                 if active_jobs == 1 {

@@ -84,6 +84,10 @@ impl Worker {
             last_update_channel: String::new(),
             finish_listening: None,
             pending_images: Vec::new(),
+            scheduled_ask: false,
+            scheduled_ask_speak: false,
+            scheduled_ask_timeout: None,
+            timed_out_question: None,
         })
     }
 
@@ -202,7 +206,8 @@ impl Worker {
     }
 
     pub(crate) fn refresh_inbox(&mut self) {
-        match self.db.list_inbox(200) {
+        let limit = self.config().jobs.inbox_limit.clamp(20, 2000);
+        match self.db.list_inbox(limit) {
             Ok(list) => crate::state::with_shared(&self.shared, |s| s.inbox = list),
             Err(e) => eprintln!("xyrion: gagal memuat inbox: {e}"),
         }
@@ -210,8 +215,24 @@ impl Worker {
 
     pub(crate) fn refresh_jobs(&mut self) {
         match self.db.list_jobs() {
-            Ok(list) => crate::state::with_shared(&self.shared, |s| s.jobs = list),
+            Ok(mut list) => {
+                for job in list.iter_mut() {
+                    job.schedule_desc = crate::backend::tools::jobs::describe_job(job);
+                }
+                crate::state::with_shared(&self.shared, |s| s.jobs = list)
+            }
             Err(e) => eprintln!("xyrion: gagal memuat job: {e}"),
+        }
+    }
+
+    pub(crate) fn refresh_job_runs(&mut self) {
+        let limit = match self.config().jobs.history_limit {
+            0 => 500,
+            n => n.clamp(1, 500),
+        };
+        match self.db.list_job_runs(limit) {
+            Ok(list) => crate::state::with_shared(&self.shared, |s| s.job_runs = list),
+            Err(e) => eprintln!("xyrion: gagal memuat riwayat job: {e}"),
         }
     }
 
@@ -238,6 +259,7 @@ impl Worker {
         self.refresh_notes();
         self.refresh_inbox();
         self.refresh_jobs();
+        self.refresh_job_runs();
         self.refresh_usage();
         self.publish_skills();
     }
@@ -363,6 +385,10 @@ impl Worker {
             s.add_activity(ActivityKind::System, "Xyrion siap", summary, None, true);
         });
         self.refresh_voice_catalog();
+        // Fire missed jobs once (default; `jobs.catch_up = "skip"` records them
+        // as missed instead). Runs after state is Idle; an `ask` catch-up may
+        // wait for the user (bounded by `jobs.ask_timeout_s`).
+        self.catch_up_jobs();
         // Auto update check on startup (non-blocking; result polled in the run loop).
         self.maybe_auto_update_check();
     }
@@ -492,6 +518,9 @@ impl Worker {
             BackendMsg::DeleteJob(id) => match self.db.delete_job(id) {
                 Ok(()) => {
                     self.refresh_jobs();
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.toast(format!("Job #{id} dihapus"), false)
+                    });
                 }
                 Err(e) => {
                     crate::state::with_shared(&self.shared, |s| {
@@ -499,6 +528,11 @@ impl Worker {
                     });
                 }
             },
+            BackendMsg::SaveJob(draft) => self.handle_save_job(&draft),
+            BackendMsg::SetJobEnabled { id, enabled } => self.handle_set_job_enabled(id, enabled),
+            BackendMsg::SnoozeJob { id, seconds } => self.handle_snooze_job(id, seconds),
+            BackendMsg::DuplicateJob(id) => self.handle_duplicate_job(id),
+            BackendMsg::ClearJobHistory => self.handle_clear_job_history(),
             BackendMsg::MarkInboxRead(id) => match self.db.mark_inbox_read(id) {
                 Ok(()) => self.refresh_inbox(),
                 Err(e) => {
@@ -1250,7 +1284,7 @@ impl Worker {
         self.handle_user_text(&text, true);
     }
 
-    fn speak_reply(&mut self, speech: &str, lang: &str) {
+    pub(crate) fn speak_reply(&mut self, speech: &str, lang: &str) {
         let cfg = self.config();
         let text = speech.trim();
         if !cfg.voice.enabled || text.is_empty() {

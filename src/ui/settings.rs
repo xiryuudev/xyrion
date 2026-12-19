@@ -275,9 +275,19 @@ impl SettingsUi {
         if d.skills.timeout_s == 0 {
             d.skills.timeout_s = 1;
         }
-        if d.jobs.poll_interval_ms < 50 {
-            d.jobs.poll_interval_ms = 50;
-        }
+        // Scheduled jobs: poll interval is bounded to 50–5000 ms (the worker
+        // polls at this cadence), ask timeout 0–86400 s (0 = wait forever),
+        // history 0–5000 rows (0 = unlimited), inbox 20–2000 rows, and the
+        // catch-up policy is exactly "once" or "skip".
+        d.jobs.poll_interval_ms = d.jobs.poll_interval_ms.clamp(50, 5_000);
+        d.jobs.ask_timeout_s = d.jobs.ask_timeout_s.clamp(0, 86_400);
+        d.jobs.history_limit = d.jobs.history_limit.min(5_000);
+        d.jobs.inbox_limit = d.jobs.inbox_limit.clamp(20, 2_000);
+        d.jobs.catch_up = if d.jobs.catch_up.trim().eq_ignore_ascii_case("skip") {
+            "skip".into()
+        } else {
+            "once".into()
+        };
         if d.memory.max_prompt_facts > 1000 {
             d.memory.max_prompt_facts = 1000;
         }
@@ -329,6 +339,15 @@ fn hint_text(ui: &mut Ui, theme: &theme::Theme, text: &str) {
     ui.add(
         Label::new(RichText::new(text).size(10.5).color(theme.faint)).wrap_mode(TextWrapMode::Wrap),
     );
+}
+
+/// Localized label for the jobs catch-up policy (`once` / `skip`).
+fn catch_up_label(ctx: &Ctx, policy: &str) -> &'static str {
+    if policy == "skip" {
+        ctx.t("set_jobs_catch_up_skip")
+    } else {
+        ctx.t("set_jobs_catch_up_once")
+    }
 }
 
 /// Checkbox with a small muted hint stacked underneath (used in tight grids).
@@ -2468,7 +2487,7 @@ fn skills_memory_jobs_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
         });
         ui.add_space(8.0);
 
-        subhead(ui, theme, ctx.t("inbox_jobs"));
+        subhead(ui, theme, ctx.t("set_jobs_section"));
         grid("set_jobs_grid").show(ui, |ui| {
             widgets::form_label(ui, theme, ctx.t("set_jobs_enabled"), "");
             check(ui, theme, &mut state.draft.jobs.enabled, ctx.t("enabled"));
@@ -2477,12 +2496,97 @@ fn skills_memory_jobs_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             widgets::form_label(ui, theme, ctx.t("set_jobs_poll"), "");
             ui.add(
                 egui::DragValue::new(&mut state.draft.jobs.poll_interval_ms)
-                    .range(50..=60_000)
+                    .range(50..=5_000)
                     .speed(10.0)
                     .suffix(" ms"),
             );
             ui.end_row();
         });
+        hint_text(ui, theme, ctx.t("set_jobs_defaults_hint"));
+        grid("set_jobs_alerts_grid").show(ui, |ui| {
+            widgets::form_label(ui, theme, ctx.t("set_jobs_notify"), "");
+            check(
+                ui,
+                theme,
+                &mut state.draft.jobs.notify_desktop,
+                ctx.t("enabled"),
+            );
+            ui.end_row();
+
+            widgets::form_label(ui, theme, ctx.t("set_jobs_sound"), "");
+            check(ui, theme, &mut state.draft.jobs.sound, ctx.t("enabled"));
+            ui.end_row();
+
+            widgets::form_label(ui, theme, ctx.t("set_jobs_speak"), "");
+            check(ui, theme, &mut state.draft.jobs.speak, ctx.t("enabled"));
+            ui.end_row();
+
+            widgets::form_label(ui, theme, ctx.t("set_jobs_open_window"), "");
+            check(
+                ui,
+                theme,
+                &mut state.draft.jobs.open_window,
+                ctx.t("enabled"),
+            );
+            ui.end_row();
+        });
+        grid("set_jobs_policy_grid").show(ui, |ui| {
+            widgets::form_label(ui, theme, ctx.t("set_jobs_ask_timeout"), "");
+            ui.add(
+                egui::DragValue::new(&mut state.draft.jobs.ask_timeout_s)
+                    .range(0..=86_400)
+                    .speed(10.0)
+                    .suffix(" s"),
+            );
+            ui.end_row();
+
+            widgets::form_label(ui, theme, ctx.t("set_jobs_catch_up"), "");
+            let policy_now = state.draft.jobs.catch_up_policy();
+            widgets::combo(
+                ui,
+                theme,
+                "set_jobs_catch_up",
+                240.0,
+                catch_up_label(ctx, policy_now),
+                |ui| {
+                    for policy in ["once", "skip"] {
+                        if ui
+                            .selectable_label(
+                                policy_now == policy,
+                                RichText::new(catch_up_label(ctx, policy))
+                                    .size(12.5)
+                                    .color(theme.text),
+                            )
+                            .clicked()
+                        {
+                            state.draft.jobs.catch_up = policy.to_string();
+                        }
+                    }
+                },
+            );
+            ui.end_row();
+
+            widgets::form_label(ui, theme, ctx.t("set_jobs_history_limit"), "");
+            ui.add(
+                egui::DragValue::new(&mut state.draft.jobs.history_limit)
+                    .range(0..=5_000)
+                    .speed(1.0),
+            );
+            ui.end_row();
+
+            widgets::form_label(ui, theme, ctx.t("set_jobs_inbox_limit"), "");
+            ui.add(
+                egui::DragValue::new(&mut state.draft.jobs.inbox_limit)
+                    .range(20..=2_000)
+                    .speed(1.0),
+            );
+            ui.end_row();
+        });
+        hint_text(ui, theme, ctx.t("set_jobs_ask_timeout_hint"));
+        hint_text(ui, theme, ctx.t("set_jobs_catch_up_hint"));
+        hint_text(ui, theme, ctx.t("set_jobs_history_limit_hint"));
+        hint_text(ui, theme, ctx.t("set_jobs_inbox_limit_hint"));
+        hint_text(ui, theme, ctx.t("set_jobs_note"));
     });
 }
 
@@ -3071,6 +3175,51 @@ mod tests {
                 "UAA009".to_string(),
                 "Xyrion".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn normalize_clamps_jobs_settings() {
+        let mut s = SettingsUi::new(&Config::default());
+        assert_eq!(s.draft.jobs.poll_interval_ms, 500);
+        assert_eq!(s.draft.jobs.ask_timeout_s, 900);
+        assert_eq!(s.draft.jobs.catch_up, "once");
+        assert_eq!(s.draft.jobs.history_limit, 200);
+        assert_eq!(s.draft.jobs.inbox_limit, 200);
+
+        // Out-of-range values clamp to the documented bounds; a valid policy
+        // keeps its value (case/whitespace-insensitive).
+        s.draft.jobs.poll_interval_ms = 9;
+        s.draft.jobs.ask_timeout_s = 999_999;
+        s.draft.jobs.history_limit = 99_999;
+        s.draft.jobs.inbox_limit = 3;
+        s.draft.jobs.catch_up = "  Skip ".into();
+        s.normalize();
+        assert_eq!(s.draft.jobs.poll_interval_ms, 50);
+        assert_eq!(s.draft.jobs.ask_timeout_s, 86_400);
+        assert_eq!(s.draft.jobs.history_limit, 5_000);
+        assert_eq!(s.draft.jobs.inbox_limit, 20);
+        assert_eq!(s.draft.jobs.catch_up, "skip");
+
+        // Upper bounds, unlimited history (0), zero timeout and unknown policy.
+        s.draft.jobs.poll_interval_ms = 99_999;
+        s.draft.jobs.ask_timeout_s = 0;
+        s.draft.jobs.history_limit = 0;
+        s.draft.jobs.inbox_limit = 9_999;
+        s.draft.jobs.catch_up = "garbage".into();
+        s.normalize();
+        assert_eq!(s.draft.jobs.poll_interval_ms, 5_000);
+        assert_eq!(s.draft.jobs.ask_timeout_s, 0);
+        assert_eq!(s.draft.jobs.history_limit, 0);
+        assert_eq!(s.draft.jobs.inbox_limit, 2_000);
+        assert_eq!(s.draft.jobs.catch_up, "once");
+        assert_eq!(s.draft.jobs.catch_up_policy(), "once");
+        // `ask_timeout()`: 0 means wait forever, otherwise clamped duration.
+        assert!(s.draft.jobs.ask_timeout().is_none());
+        s.draft.jobs.ask_timeout_s = 30;
+        assert_eq!(
+            s.draft.jobs.ask_timeout(),
+            Some(std::time::Duration::from_secs(30))
         );
     }
 }

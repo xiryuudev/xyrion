@@ -176,4 +176,15 @@ pub(crate) struct Worker {
     /// on an image or scanned PDF). Drained after each tool call and attached
     /// to the next model request, never shared across turns.
     pub(crate) pending_images: Vec<llm::VisionAttachment>,
+    /// True while a foreground scheduled `ask` job is running: the question is
+    /// spoken once and `tanya_user`/`minta_input` wait at most
+    /// `scheduled_ask_timeout` (None = wait indefinitely).
+    pub(crate) scheduled_ask: bool,
+    /// Effective per-job `speak` for the running scheduled `ask` turn (so the
+    /// question TTS respects the job override, not only the global default).
+    pub(crate) scheduled_ask_speak: bool,
+    pub(crate) scheduled_ask_timeout: Option<std::time::Duration>,
+    /// Set when a scheduled `ask` question timed out without an answer; the
+    /// job runner records it as unanswered in the Inbox afterwards.
+    pub(crate) timed_out_question: Option<String>,
 }

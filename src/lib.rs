@@ -5,6 +5,7 @@ pub mod files;
 pub mod i18n;
 pub mod ipc;
 pub mod media;
+pub mod schedule;
 pub mod selftest;
 pub mod state;
 pub mod stt;

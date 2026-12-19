@@ -66,12 +66,23 @@ fn db_crud_flow() {
     db.delete_note(note_id).unwrap();
 
     let job = db
-        .add_job("ingatkan minum", "reminder", "2026-01-01 00:00:00", None)
+        .add_job(&xyrion::db::JobInput {
+            prompt: "ingatkan minum".into(),
+            kind: "notify".into(),
+            deliver: "inbox".into(),
+            schedule_kind: "once".into(),
+            next_run: "2026-01-01 00:00:00".into(),
+            enabled: true,
+            ..Default::default()
+        })
         .unwrap();
     assert_eq!(db.due_jobs("2026-01-02 00:00:00").unwrap().len(), 1);
     assert!(db.due_jobs("2025-12-31 23:59:59").unwrap().is_empty());
     db.update_job_next(job, "2026-02-01 00:00:00").unwrap();
     assert!(db.due_jobs("2026-01-02 00:00:00").unwrap().is_empty());
+    let stored = db.get_job(job).unwrap().expect("job");
+    assert_eq!(stored.kind, "notify");
+    assert!(stored.enabled);
     db.delete_job(job).unwrap();
 
     let inbox = db.add_inbox("judul", "isi").unwrap();

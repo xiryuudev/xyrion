@@ -314,6 +314,10 @@ impl InputAnswers {
 pub enum InputResponse {
     Submitted(InputAnswers),
     Cancelled,
+    /// A scheduled `ask` job waited past its configured timeout without an
+    /// answer. The input request is cleared and the turn continues so it can
+    /// record the question as unanswered instead of blocking forever.
+    TimedOut,
 }
 
 #[derive(Clone, Debug)]
@@ -329,10 +333,109 @@ pub struct InboxItem {
 pub struct JobInfo {
     pub id: i64,
     pub prompt: String,
+    /// Delivery mode: `inbox` | `notify` | `chat` | `ask` | `routine`.
     pub kind: String,
+    /// For `routine`: where the result goes (`inbox` | `notify` | `chat`).
+    /// For other modes this is `inbox` and unused.
+    pub deliver: String,
     pub next_run: String,
     pub interval_s: Option<i64>,
     pub enabled: bool,
+    /// Schedule family: `once` | `interval` | `daily` | `weekly` | `monthly` | `weekdays` | `cron`.
+    pub schedule_kind: String,
+    /// Daily/weekly/monthly/weekdays clock time, `HH:MM`.
+    pub at_time: Option<String>,
+    /// Weekly weekday ids, 1=Monday .. 7=Sunday.
+    pub weekdays: Vec<u8>,
+    /// Monthly day of month, 1..=31.
+    pub month_day: Option<u8>,
+    /// Cron expression (5 fields) when `schedule_kind == "cron"`.
+    pub cron: Option<String>,
+    /// Optional last allowed occurrence (local `YYYY-MM-DD HH:MM:SS`).
+    pub until: Option<String>,
+    /// Optional occurrences remaining (including the next one).
+    pub remaining: Option<u32>,
+    /// Per-job overrides; `None` means "use the Jobs setting".
+    pub notify: Option<bool>,
+    pub sound: Option<bool>,
+    pub speak: Option<bool>,
+    pub open_window: Option<bool>,
+    pub last_run_at: Option<String>,
+    pub last_status: Option<String>,
+    pub last_summary: Option<String>,
+    /// Human-readable schedule description computed by the backend.
+    pub schedule_desc: String,
+}
+
+/// One entry in the job execution history.
+#[derive(Clone, Debug)]
+pub struct JobRunInfo {
+    pub id: i64,
+    pub job_id: i64,
+    pub job_kind: String,
+    pub prompt: String,
+    /// The scheduled time this run was for (local `YYYY-MM-DD HH:MM:SS`).
+    pub scheduled_for: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    /// `ok` | `failed` | `cancelled` | `timeout` | `missed`.
+    pub status: String,
+    /// True when a missed occurrence was caught up late after startup.
+    pub late: bool,
+    /// `schedule` | `manual` | `catch-up`.
+    pub triggered_by: String,
+    pub summary: String,
+    pub detail: Option<String>,
+}
+
+/// Editable draft sent by the Jobs UI to create (`id == None`) or update a
+/// scheduled job. The worker validates it, computes the next run and replies
+/// through `SharedState::job_save_result` using `nonce` as the correlation id.
+#[derive(Clone, Debug, Default)]
+pub struct JobDraft {
+    pub id: Option<i64>,
+    pub prompt: String,
+    /// `inbox` | `notify` | `chat` | `ask` | `routine`.
+    pub kind: String,
+    /// For `routine`: `inbox` | `notify` | `chat`.
+    pub deliver: String,
+    /// `once` | `interval` | `daily` | `weekly` | `monthly` | `weekdays` | `cron`.
+    pub schedule_kind: String,
+    /// Once: local datetime `YYYY-MM-DD HH:MM` (or RFC3339). Empty when `in_secs > 0`.
+    pub at: String,
+    /// Once: relative delay in seconds (alternative to `at`; 0 = unused).
+    pub in_secs: u64,
+    /// Interval: period in seconds.
+    pub interval_s: i64,
+    /// Daily/weekly/monthly/weekdays: `HH:MM`.
+    pub at_time: String,
+    /// Weekly: weekday ids 1..=7.
+    pub weekdays: Vec<u8>,
+    /// Monthly: day of month 1..=31 (0 = unused).
+    pub month_day: u8,
+    /// Cron expression (when `schedule_kind == "cron"`).
+    pub cron: String,
+    /// Optional last allowed occurrence (local datetime/date; empty = none).
+    pub until: String,
+    /// Optional occurrence count (0 = unlimited).
+    pub count: u32,
+    /// Per-job overrides; `None` = use Jobs settings.
+    pub notify: Option<bool>,
+    pub sound: Option<bool>,
+    pub speak: Option<bool>,
+    pub open_window: Option<bool>,
+    pub enabled: bool,
+    /// Correlation id echoed in `job_save_result`.
+    pub nonce: u64,
+}
+
+/// Result of a Jobs UI save request.
+#[derive(Clone, Debug)]
+pub struct JobSaveResult {
+    pub nonce: u64,
+    pub ok: bool,
+    pub error: String,
+    pub job_id: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -456,6 +559,18 @@ pub enum BackendMsg {
     AddFact(String),
     DeleteNote(i64),
     DeleteJob(i64),
+    /// Create (id=None) or update a job from the Jobs UI form.
+    SaveJob(JobDraft),
+    SetJobEnabled {
+        id: i64,
+        enabled: bool,
+    },
+    SnoozeJob {
+        id: i64,
+        seconds: i64,
+    },
+    DuplicateJob(i64),
+    ClearJobHistory,
     MarkInboxRead(i64),
     ClearInbox,
     RollbackDiff(u64),
@@ -498,6 +613,11 @@ pub struct SharedState {
     pub notes: Vec<NoteInfo>,
     pub inbox: Vec<InboxItem>,
     pub jobs: Vec<JobInfo>,
+    /// Recent job execution history (newest first), capped by
+    /// `jobs.history_limit`.
+    pub job_runs: Vec<JobRunInfo>,
+    /// Result of the most recent Jobs UI save request (matched by nonce).
+    pub job_save_result: Option<JobSaveResult>,
     pub confirm: Option<ConfirmRequest>,
     pub confirm_waiters: HashMap<u64, Sender<bool>>,
     pub input_request: Option<InputRequest>,
@@ -518,6 +638,9 @@ pub struct SharedState {
     pub update: UpdateState,
     /// Incremented when the UI should surface (and focus) the main window.
     pub window_show_request: u64,
+    /// Incremented when the UI should switch to the Chat tab and surface the
+    /// window (scheduled `chat`/`ask`/`notify` deliveries).
+    pub focus_chat_request: u64,
     pub last_prompt_tokens: Option<u64>,
 }
 
@@ -536,6 +659,8 @@ impl SharedState {
             notes: Vec::new(),
             inbox: Vec::new(),
             jobs: Vec::new(),
+            job_runs: Vec::new(),
+            job_save_result: None,
             confirm: None,
             confirm_waiters: HashMap::new(),
             input_request: None,
@@ -555,6 +680,7 @@ impl SharedState {
             artifacts: Vec::new(),
             update: UpdateState::default(),
             window_show_request: 0,
+            focus_chat_request: 0,
             last_prompt_tokens: None,
         }
     }

@@ -56,6 +56,13 @@ fn test_config(port: u16) -> Config {
     cfg.memory.auto_extract = false;
     cfg.mcp.servers = vec![];
     cfg.jobs.poll_interval_ms = 100;
+    // Keep tests quiet/offline: scheduled jobs must not spawn notify-send,
+    // play sounds, call TTS or raise windows unless a test opts in explicitly.
+    cfg.jobs.notify_desktop = false;
+    cfg.jobs.sound = false;
+    cfg.jobs.speak = false;
+    cfg.jobs.open_window = false;
+    cfg.jobs.ask_timeout_s = 900;
     // Keep tests offline: no GitHub update check on worker startup.
     cfg.updates.auto_check = false;
     cfg
@@ -294,7 +301,9 @@ fn selftest_checks_pass_in_temp_dir() {
 
 #[test]
 fn job_time_helpers() {
-    use crate::backend::tools::jobs::{format_local, next_occurrence, parse_at};
+    use crate::backend::tools::jobs::{format_local, parse_at};
+    use crate::schedule::{ScheduleKind, ScheduleSpec};
+
     let dt = parse_at("2026-12-17T15:30:00+07:00").expect("rfc3339");
     let utc = parse_at("2026-12-17T08:30:00Z").expect("utc rfc3339");
     // Instants with an explicit offset format identically in whatever the host
@@ -307,22 +316,24 @@ fn job_time_helpers() {
     assert!(parse_at("besok pagi").is_err());
     assert!(parse_at("").is_err());
 
-    // Recurring jobs keep their fixed schedule and skip missed occurrences.
+    // Interval jobs keep their phase and skip missed occurrences.
+    let spec = ScheduleSpec {
+        kind: ScheduleKind::Interval,
+        interval_s: Some(3600),
+        ..Default::default()
+    };
     let now = parse_at("2026-12-17 07:05:00").unwrap();
-    assert_eq!(
-        next_occurrence("2026-12-17 07:00:00", 86400, now),
-        "2026-12-18 07:00:00"
-    );
-    let now2 = parse_at("2026-12-20 08:00:00").unwrap();
-    assert_eq!(
-        next_occurrence("2026-12-17 07:00:00", 86400, now2),
-        "2026-12-21 07:00:00"
-    );
-    let now3 = parse_at("2026-12-17 10:00:00").unwrap();
-    assert_eq!(
-        next_occurrence("2026-12-17 10:00:00", 3600, now3),
-        "2026-12-17 11:00:00"
-    );
+    let prev = parse_at("2026-12-17 07:00:00").unwrap();
+    let next = crate::schedule::next_after(&spec, prev, now)
+        .unwrap()
+        .expect("next interval");
+    assert_eq!(format_local(&next), "2026-12-17 08:00:00");
+    // After a long downtime the next occurrence jumps past `now` without replaying every slot.
+    let later = parse_at("2026-12-20 08:00:00").unwrap();
+    let next = crate::schedule::next_after(&spec, prev, later)
+        .unwrap()
+        .expect("next interval after downtime");
+    assert_eq!(format_local(&next), "2026-12-20 09:00:00");
 }
 
 #[test]
@@ -1050,11 +1061,35 @@ fn worker_file_tools_multi_call_and_rollback() {
     shutdown(&tx, &root);
 }
 
+fn due_job(kind: &str, deliver: &str, prompt: &str, next_run: &str) -> crate::db::JobInput {
+    crate::db::JobInput {
+        prompt: prompt.into(),
+        kind: kind.into(),
+        deliver: deliver.into(),
+        schedule_kind: "once".into(),
+        next_run: next_run.into(),
+        interval_s: None,
+        at_time: None,
+        weekdays: Vec::new(),
+        month_day: None,
+        cron: None,
+        until: None,
+        remaining: None,
+        notify: None,
+        sound: None,
+        speak: None,
+        open_window: None,
+        enabled: true,
+    }
+}
+
+fn now_db_string() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
 #[test]
-fn worker_jobs_reminder_and_routine_go_to_inbox_silently() {
-    let fire_at = (chrono::Local::now() + chrono::Duration::seconds(2))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
-    let server = MockServer::start(move |req| {
+fn worker_jobs_inbox_notify_routine_modes_and_history() {
+    let server = MockServer::start(|req| {
         if is_memory_extraction(req) {
             return mock_final("[]");
         }
@@ -1066,7 +1101,7 @@ fn worker_jobs_reminder_and_routine_go_to_inbox_silently() {
             return mock_tool(
                 "call_job",
                 "buat_job",
-                &json!({"prompt": "Minum obat", "kind": "reminder", "at": fire_at.as_str()}),
+                &json!({"prompt": "Minum obat", "mode": "inbox", "in_secs": 2}),
             );
         }
         // Background routine prompt (no tool calls).
@@ -1090,31 +1125,41 @@ fn worker_jobs_reminder_and_routine_go_to_inbox_silently() {
     assert_eq!(conv.last().unwrap().text, "Baik, pengingat dibuat.");
     assert_eq!(conv.last().unwrap().steps, vec!["buat_job".to_string()]);
     assert_eq!(jobs.len(), 1, "job pengingat tidak tersimpan: {:?}", jobs);
-    assert_eq!(jobs[0].kind, "reminder");
+    assert_eq!(jobs[0].kind, "inbox");
     assert_eq!(jobs[0].prompt, "Minum obat");
-
-    // Insert a one-shot routine job that is due immediately (as if the AI created it).
-    let db = Database::open(&paths.db_file()).expect("buka db");
-    let now_str = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    db.add_job("Cek jadwal kuliah besok", "routine", &now_str, None)
-        .expect("insert routine job");
-
-    // Both jobs fire from the idle poll loop: no TTS, no chat messages, results -> Inbox.
+    assert_eq!(jobs[0].schedule_kind, "once");
     assert!(
-        wait_until(&shared, Duration::from_secs(15), |s| {
+        jobs[0].schedule_desc.contains("sekali"),
+        "{}",
+        jobs[0].schedule_desc
+    );
+
+    // Insert one-shot notify and routine(inbox) jobs that are due immediately.
+    let db = Database::open(&paths.db_file()).expect("buka db");
+    let now_str = now_db_string();
+    db.add_job(&due_job("notify", "inbox", "Matikan kompor", &now_str))
+        .expect("insert notify job");
+    db.add_job(&due_job(
+        "routine",
+        "inbox",
+        "Cek jadwal kuliah besok",
+        &now_str,
+    ))
+    .expect("insert routine job");
+
+    // All three fire from the idle poll loop: results -> Inbox; flags are off
+    // in test_config so notify mode stays silent (no OS notif/sound/TTS/window).
+    assert!(
+        wait_until(&shared, Duration::from_secs(20), |s| {
             s.inbox.iter().any(|i| i.body == "Minum obat")
+                && s.inbox.iter().any(|i| i.body == "Matikan kompor")
                 && s.inbox.iter().any(|i| i.body.contains("Matematika"))
         }),
         "job tidak masuk Inbox; inbox={:?}",
         with_shared(&shared, |s| s.inbox.clone())
     );
-    let (inbox, jobs, conv, activity) = with_shared(&shared, |s| {
-        (
-            s.inbox.clone(),
-            s.jobs.clone(),
-            s.conversation.clone(),
-            s.activity.clone(),
-        )
+    let (inbox, conv, activity) = with_shared(&shared, |s| {
+        (s.inbox.clone(), s.conversation.clone(), s.activity.clone())
     });
     let rem = inbox
         .iter()
@@ -1126,6 +1171,15 @@ fn worker_jobs_reminder_and_routine_go_to_inbox_silently() {
         rem.title
     );
     assert!(!rem.read);
+    let ntf = inbox
+        .iter()
+        .find(|i| i.body == "Matikan kompor")
+        .expect("notify tidak ada di inbox");
+    assert!(
+        ntf.title.contains("Pengingat"),
+        "title notify: {}",
+        ntf.title
+    );
     let rou = inbox
         .iter()
         .find(|i| i.body.contains("Matematika"))
@@ -1136,15 +1190,14 @@ fn worker_jobs_reminder_and_routine_go_to_inbox_silently() {
         rou.title
     );
     assert_eq!(rou.body, "Jadwal kuliah besok: Matematika 08.00.");
+
     // One-shot jobs are deleted after firing.
     assert!(
-        wait_until(&shared, Duration::from_secs(5), |s| s.jobs.is_empty()),
+        wait_until(&shared, Duration::from_secs(8), |s| s.jobs.is_empty()),
         "job sekali-jalan tidak dihapus: {:?}",
-        jobs
+        with_shared(&shared, |s| s.jobs.clone())
     );
-    let db_jobs = db.list_jobs().expect("list jobs");
-    assert!(db_jobs.is_empty(), "job masih ada di DB: {:?}", db_jobs);
-    // Background jobs never add visible chat / TTS.
+    // Only the user's first turn is in chat: inbox/notify/routine(inbox) add no chat.
     assert_eq!(
         conv.len(),
         2,
@@ -1159,7 +1212,13 @@ fn worker_jobs_reminder_and_routine_go_to_inbox_silently() {
         activity
             .iter()
             .any(|a| a.kind == ActivityKind::Job && a.title == "Pengingat masuk Inbox"),
-        "activity pengingat tidak ada"
+        "activity pengingat inbox tidak ada"
+    );
+    assert!(
+        activity
+            .iter()
+            .any(|a| a.kind == ActivityKind::Job && a.title == "Pengingat terkirim"),
+        "activity pengingat notify tidak ada"
     );
     assert!(
         activity
@@ -1175,16 +1234,832 @@ fn worker_jobs_reminder_and_routine_go_to_inbox_silently() {
             .filter(|a| a.kind == ActivityKind::Error)
             .collect::<Vec<_>>()
     );
-    // Background job does not write chat messages to DB.
-    let sid = with_shared(&shared, |s| s.active_session.clone());
-    let msgs = db.recent_messages(&sid, 10).expect("messages");
+    // Execution history: three successful scheduled runs, not late.
+    assert!(
+        wait_until(&shared, Duration::from_secs(8), |s| s.job_runs.len() >= 3),
+        "riwayat job kurang: {:?}",
+        with_shared(&shared, |s| s.job_runs.clone())
+    );
+    let runs = with_shared(&shared, |s| s.job_runs.clone());
+    for kind in ["inbox", "notify", "routine"] {
+        let run = runs
+            .iter()
+            .find(|r| r.job_kind == kind)
+            .unwrap_or_else(|| panic!("run {kind} tidak ada: {:?}", runs));
+        assert_eq!(run.status, "ok", "run {kind}: {:?}", run);
+        assert!(!run.late, "run {kind} tidak boleh late: {:?}", run);
+        assert_eq!(run.triggered_by, "schedule");
+    }
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn worker_jobs_ask_mode_asks_user_and_continues() {
+    let server = MockServer::start(|req| {
+        if is_memory_extraction(req) {
+            return mock_final("[]");
+        }
+        if has_tool_result(req) {
+            let tr = tool_results(req).join("\n");
+            if tr.contains("\"status\":\"submitted\"") || tr.contains("\"status\": \"submitted\"") {
+                return mock_final("Oke, makan nasi goreng ya!");
+            }
+            return mock_final("(tool result tak terduga)");
+        }
+        let text = last_user_text(req);
+        if text.contains("mode: tanya") {
+            return mock_tool(
+                "call_ask",
+                "tanya_user",
+                &json!({
+                    "title": "Makan malam",
+                    "questions": [{
+                        "id": "makan",
+                        "question": "Mau makan apa malam ini?",
+                        "options": [{"label": "Nasi goreng"}, {"label": "Mie ayam"}]
+                    }]
+                }),
+            );
+        }
+        mock_final("?")
+    });
+    let (paths, root) = temp_paths("jobs-ask");
+    let mut cfg = test_config(server.port);
+    cfg.jobs.ask_timeout_s = 10;
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+    let db = Database::open(&paths.db_file()).expect("buka db");
+    let now_str = now_db_string();
+    db.add_job(&due_job(
+        "ask",
+        "inbox",
+        "Tanyakan user mau makan apa malam ini",
+        &now_str,
+    ))
+    .expect("insert ask job");
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.input_request.is_some()
+        }),
+        "pertanyaan tanya_user tidak muncul; activity={:?}",
+        with_shared(&shared, |s| s.activity.clone())
+    );
+    let (req, before_chat) = with_shared(&shared, |s| {
+        (
+            s.input_request.clone().expect("input request"),
+            s.conversation.len(),
+        )
+    });
+    let mut answers = crate::state::InputAnswers::default();
+    match &req.kind {
+        crate::state::InputKind::Questions { questions } => {
+            for q in questions {
+                answers.answers.insert(
+                    q.id.clone(),
+                    crate::state::QuestionAnswer {
+                        selected: vec!["Nasi goreng".into()],
+                        custom: String::new(),
+                    },
+                );
+            }
+        }
+        other => panic!("bukan pertanyaan: {other:?}"),
+    }
+    crate::state::resolve_input(
+        &shared,
+        req.id,
+        crate::state::InputResponse::Submitted(answers),
+    );
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle
+                && s.input_request.is_none()
+                && s.conversation.len() >= before_chat + 2
+        }),
+        "ask tidak selesai setelah dijawab; conv={:?}",
+        with_shared(&shared, |s| s.conversation.clone())
+    );
+    let (conv, runs, jobs) = with_shared(&shared, |s| {
+        (s.conversation.clone(), s.job_runs.clone(), s.jobs.clone())
+    });
+    let last = conv.last().expect("balasan");
+    assert_eq!(last.text, "Oke, makan nasi goreng ya!");
+    assert_eq!(last.steps, vec!["tanya_user".to_string()]);
+    assert!(
+        conv.iter().any(|m| m.role == ChatRole::System
+            && (m.text.contains("Tanya") || m.text.contains("Questions"))
+            && m.text.contains("Makan malam")
+            && m.text.contains("Nasi goreng")),
+        "ringkasan jawaban tidak ada di chat: {:?}",
+        conv
+    );
+    let run = runs.first().expect("riwayat ask");
+    assert_eq!(run.job_kind, "ask");
+    assert_eq!(run.status, "ok");
+    assert_eq!(run.triggered_by, "schedule");
+    assert_eq!(run.summary, "terkirim ke chat (langkah: tanya_user)");
+    assert!(
+        jobs.is_empty(),
+        "job sekali-jalan harus dihapus: {:?}",
+        jobs
+    );
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn worker_jobs_ask_timeout_records_unanswered() {
+    let server = MockServer::start(|req| {
+        if is_memory_extraction(req) {
+            return mock_final("[]");
+        }
+        if has_tool_result(req) {
+            let tr = tool_results(req).join("\n");
+            if tr.contains("timed_out") {
+                return mock_final("Belum dijawab; mau makan apa malam ini?");
+            }
+            return mock_final("(tool result tak terduga)");
+        }
+        let text = last_user_text(req);
+        if text.contains("mode: tanya") {
+            return mock_tool(
+                "call_ask",
+                "tanya_user",
+                &json!({
+                    "title": "Makan malam",
+                    "questions": [{"id": "makan", "question": "Mau makan apa malam ini?", "options": [{"label": "Nasi goreng"}]}]
+                }),
+            );
+        }
+        mock_final("?")
+    });
+    let (paths, root) = temp_paths("jobs-ask-timeout");
+    let mut cfg = test_config(server.port);
+    cfg.jobs.ask_timeout_s = 1;
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+    let db = Database::open(&paths.db_file()).expect("buka db");
+    let now_str = now_db_string();
+    db.add_job(&due_job(
+        "ask",
+        "inbox",
+        "Tanyakan user mau makan apa malam ini",
+        &now_str,
+    ))
+    .expect("insert ask job");
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| s
+            .input_request
+            .is_some()),
+        "pertanyaan tidak muncul"
+    );
+    assert!(
+        wait_until(&shared, Duration::from_secs(20), |s| {
+            s.state == AssistantState::Idle
+                && s.input_request.is_none()
+                && s.inbox.iter().any(|i| i.title.contains("belum dijawab"))
+        }),
+        "timeout ask tidak tercatat; inbox={:?} conv={:?}",
+        with_shared(&shared, |s| s.inbox.clone()),
+        with_shared(&shared, |s| s.conversation.clone())
+    );
+    let (conv, inbox, runs, jobs, activity) = with_shared(&shared, |s| {
+        (
+            s.conversation.clone(),
+            s.inbox.clone(),
+            s.job_runs.clone(),
+            s.jobs.clone(),
+            s.activity.clone(),
+        )
+    });
+    let last = conv.last().expect("balasan");
+    assert!(
+        last.text.contains("Belum dijawab"),
+        "balasan: {}",
+        last.text
+    );
+    let un = inbox
+        .iter()
+        .find(|i| i.title.contains("belum dijawab"))
+        .expect("inbox belum dijawab");
+    assert!(
+        un.title.contains("Makan malam") || un.body.contains("Mau makan apa"),
+        "inbox: {:?}",
+        un
+    );
+    assert!(
+        un.body.contains("Mau makan apa malam ini?"),
+        "pertanyaan tidak tersimpan: {}",
+        un.body
+    );
+    let run = runs.first().expect("riwayat timeout");
+    assert_eq!(run.status, "timeout");
+    assert_eq!(run.job_kind, "ask");
+    assert!(
+        jobs.is_empty(),
+        "job harus dihapus setelah timeout: {:?}",
+        jobs
+    );
+    assert!(
+        activity
+            .iter()
+            .any(|a| a.title == "Pertanyaan belum dijawab"),
+        "activity belum dijawab tidak ada"
+    );
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn worker_jobs_chat_mode_posts_proactive_message_and_focuses_window() {
+    let server = MockServer::start(|req| {
+        if is_memory_extraction(req) {
+            return mock_final("[]");
+        }
+        let text = last_user_text(req);
+        if text.contains("mode: pesan proaktif") {
+            return mock_final("Selamat pagi! Jangan lupa sarapan.");
+        }
+        mock_final("?")
+    });
+    let (paths, root) = temp_paths("jobs-chat");
+    let mut cfg = test_config(server.port);
+    cfg.jobs.open_window = true; // notify/sound/speak stay off; only focus counters are bumped
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+    let (before, focus_before, show_before) = with_shared(&shared, |s| {
+        (
+            s.conversation.len(),
+            s.focus_chat_request,
+            s.window_show_request,
+        )
+    });
+    let db = Database::open(&paths.db_file()).expect("buka db");
+    let now_str = now_db_string();
+    db.add_job(&due_job(
+        "chat",
+        "inbox",
+        "Kirim pesan selamat pagi dan ingatkan sarapan",
+        &now_str,
+    ))
+    .expect("insert chat job");
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle
+                && s.conversation.len() >= before + 1
+                && s.jobs.is_empty()
+        }),
+        "chat job tidak terkirim; conv={:?}",
+        with_shared(&shared, |s| s.conversation.clone())
+    );
+    let (conv, focus_after, show_after, runs, inbox) = with_shared(&shared, |s| {
+        (
+            s.conversation.clone(),
+            s.focus_chat_request,
+            s.window_show_request,
+            s.job_runs.clone(),
+            s.inbox.clone(),
+        )
+    });
+    // Exactly one assistant message; a scheduled proactive turn adds no fake user message.
+    assert_eq!(conv.len(), before + 1, "conv: {:?}", conv);
+    let last = conv.last().expect("balasan");
+    assert_eq!(last.role, ChatRole::Assistant);
+    assert_eq!(last.text, "Selamat pagi! Jangan lupa sarapan.");
+    assert!(last.steps.is_empty());
+    assert!(focus_after > focus_before, "focus_chat_request tidak naik");
+    assert!(show_after > show_before, "window_show_request tidak naik");
+    assert!(
+        inbox.is_empty(),
+        "mode chat tidak menulis Inbox: {:?}",
+        inbox
+    );
+    let run = runs.first().expect("riwayat chat");
+    assert_eq!(run.job_kind, "chat");
+    assert_eq!(run.status, "ok");
     assert_eq!(
-        msgs.len(),
-        2,
-        "pesan job latar tidak boleh masuk riwayat chat: {:?}",
-        msgs
+        run.detail.as_deref(),
+        Some("Selamat pagi! Jangan lupa sarapan.")
+    );
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn worker_jobs_catch_up_runs_overdue_once_at_startup() {
+    // No LLM call is needed for an inbox-mode reminder; mock answers anything.
+    let server = MockServer::start(|_req| mock_final("?"));
+    let (paths, root) = temp_paths("jobs-catchup");
+    let past = (chrono::Local::now() - chrono::Duration::seconds(90))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    {
+        let db = Database::open(&paths.db_file()).expect("buka db");
+        db.add_job(&due_job("inbox", "inbox", "Pengingat terlewat", &past))
+            .expect("insert overdue job");
+    }
+    let cfg = test_config(server.port);
+    assert_eq!(cfg.jobs.catch_up_policy(), "once");
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.inbox.iter().any(|i| i.body == "Pengingat terlewat") && s.jobs.is_empty()
+        }),
+        "catch-up tidak jalan; inbox={:?} jobs={:?}",
+        with_shared(&shared, |s| s.inbox.clone()),
+        with_shared(&shared, |s| s.jobs.clone())
+    );
+    assert!(
+        wait_until(&shared, Duration::from_secs(8), |s| s.job_runs.len() >= 1),
+        "riwayat catch-up tidak ada"
+    );
+    let runs = with_shared(&shared, |s| s.job_runs.clone());
+    let run = runs.first().expect("run catch-up");
+    assert_eq!(run.status, "ok");
+    assert!(run.late, "run catch-up harus late: {:?}", run);
+    assert_eq!(run.triggered_by, "catch-up");
+    assert_eq!(run.scheduled_for, past);
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn worker_jobs_tools_create_edit_pause_snooze_and_run_now() {
+    let server = MockServer::start(|req| {
+        if is_memory_extraction(req) {
+            return mock_final("[]");
+        }
+        if has_tool_result(req) {
+            return mock_final("OK");
+        }
+        let text = last_user_text(req);
+        if text.contains("buat jadwal") {
+            return mock_tool(
+                "j1",
+                "buat_job",
+                &json!({"prompt": "Minum air", "mode": "inbox", "daily_at": "07:00"}),
+            );
+        }
+        if text.contains("tunda") {
+            return mock_tool("j2", "ubah_job", &json!({"id": 1, "snooze_minutes": 10}));
+        }
+        if text.contains("jeda") {
+            return mock_tool("j3", "ubah_job", &json!({"id": 1, "pause": true}));
+        }
+        if text.contains("lanjut") {
+            return mock_tool("j4", "ubah_job", &json!({"id": 1, "resume": true}));
+        }
+        if text.contains("ganti jam") {
+            return mock_tool("j5", "ubah_job", &json!({"id": 1, "daily_at": "08:00"}));
+        }
+        if text.contains("jalankan") {
+            return mock_tool("j6", "jalankan_job", &json!({"id": 1}));
+        }
+        mock_final("?")
+    });
+    let (paths, root) = temp_paths("jobs-tools");
+    let cfg = test_config(server.port);
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
     );
 
+    // 1) buat_job: daily at 07:00, inbox mode.
+    assert!(send_and_wait(&shared, &tx, "buat jadwal harian", 2));
+    let job = with_shared(&shared, |s| s.jobs.clone()).pop().expect("job");
+    assert_eq!(job.id, 1);
+    assert_eq!(job.kind, "inbox");
+    assert_eq!(job.schedule_kind, "daily");
+    assert_eq!(job.at_time.as_deref(), Some("07:00"));
+    assert!(
+        job.next_run.ends_with("07:00:00"),
+        "next_run: {}",
+        job.next_run
+    );
+    assert!(
+        job.schedule_desc.contains("setiap hari"),
+        "{}",
+        job.schedule_desc
+    );
+    let daily_next = job.next_run.clone();
+
+    // 2) snooze 10 minutes -> next_run ~ now+10m; enabled.
+    let now = chrono::Local::now();
+    assert!(send_and_wait(&shared, &tx, "tunda 10 menit", 4));
+    let job = with_shared(&shared, |s| s.jobs.clone()).pop().expect("job");
+    let snoozed = chrono::NaiveDateTime::parse_from_str(&job.next_run, "%Y-%m-%d %H:%M:%S")
+        .expect("parse next_run");
+    let delta_m = (snoozed - now.naive_local()).num_minutes();
+    assert!(
+        (8..=11).contains(&delta_m),
+        "snooze harus ~10 menit, dapat {} menit ({})",
+        delta_m,
+        job.next_run
+    );
+    assert_ne!(job.next_run, daily_next);
+    assert!(job.enabled);
+
+    // 3) pause -> disabled, next_run kept.
+    let paused_next = job.next_run.clone();
+    assert!(send_and_wait(&shared, &tx, "jeda job itu", 6));
+    let job = with_shared(&shared, |s| s.jobs.clone()).pop().expect("job");
+    assert!(!job.enabled, "job harus dijeda");
+    assert_eq!(
+        job.next_run, paused_next,
+        "pause tidak boleh mengubah next_run"
+    );
+
+    // 4) resume -> enabled.
+    assert!(send_and_wait(&shared, &tx, "lanjutkan job itu", 8));
+    let job = with_shared(&shared, |s| s.jobs.clone()).pop().expect("job");
+    assert!(job.enabled, "job harus aktif lagi");
+
+    // 5) change schedule to 08:00 -> next_run is the next 08:00, at_time updated.
+    assert!(send_and_wait(&shared, &tx, "ganti jam ke 8 pagi", 10));
+    let job = with_shared(&shared, |s| s.jobs.clone()).pop().expect("job");
+    assert_eq!(job.at_time.as_deref(), Some("08:00"));
+    assert!(
+        job.next_run.ends_with("08:00:00"),
+        "next_run: {}",
+        job.next_run
+    );
+    assert!(job.enabled);
+    let next_after_change = job.next_run.clone();
+
+    // 6) run now: runs an extra early occurrence; future schedule is kept.
+    assert!(send_and_wait(&shared, &tx, "jalankan sekarang", 12));
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| {
+            s.inbox.iter().any(|i| i.body == "Minum air") && s.job_runs.len() >= 1
+        }),
+        "run_now tidak masuk Inbox; inbox={:?} runs={:?}",
+        with_shared(&shared, |s| s.inbox.clone()),
+        with_shared(&shared, |s| s.job_runs.clone())
+    );
+    let (jobs, runs) = with_shared(&shared, |s| (s.jobs.clone(), s.job_runs.clone()));
+    let job = jobs.first().expect("job berulang harus tetap ada");
+    assert_eq!(
+        job.next_run, next_after_change,
+        "run now tidak boleh menggeser jadwal berikutnya"
+    );
+    let run = runs.first().expect("run manual");
+    assert_eq!(run.job_kind, "inbox");
+    assert_eq!(run.status, "ok");
+    assert_eq!(run.triggered_by, "manual");
+    shutdown(&tx, &root);
+}
+
+fn draft_from_job(job: &crate::state::JobInfo, nonce: u64) -> crate::state::JobDraft {
+    crate::state::JobDraft {
+        id: Some(job.id),
+        prompt: job.prompt.clone(),
+        kind: job.kind.clone(),
+        deliver: job.deliver.clone(),
+        schedule_kind: job.schedule_kind.clone(),
+        at: if job.schedule_kind == "once" {
+            job.next_run.chars().take(16).collect()
+        } else {
+            String::new()
+        },
+        in_secs: 0,
+        interval_s: job.interval_s.unwrap_or(0),
+        at_time: job.at_time.clone().unwrap_or_default(),
+        weekdays: job.weekdays.clone(),
+        month_day: job.month_day.unwrap_or(0),
+        cron: job.cron.clone().unwrap_or_default(),
+        until: job.until.clone().unwrap_or_default(),
+        count: job.remaining.unwrap_or(0),
+        notify: job.notify,
+        sound: job.sound,
+        speak: job.speak,
+        open_window: job.open_window,
+        enabled: job.enabled,
+        nonce,
+    }
+}
+
+#[test]
+fn worker_jobs_ui_save_edit_duplicate_pause_snooze_and_history() {
+    // No LLM call is needed: notify mode with alert flags off only writes Inbox.
+    let server = MockServer::start(|_req| mock_final("?"));
+    let (paths, root) = temp_paths("jobs-ui");
+    let cfg = test_config(server.port);
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+
+    // 1) SaveJob create: notify, daily 07:00.
+    let draft = crate::state::JobDraft {
+        prompt: "Minum air".into(),
+        kind: "notify".into(),
+        deliver: "inbox".into(),
+        schedule_kind: "daily".into(),
+        at: String::new(),
+        in_secs: 0,
+        interval_s: 0,
+        at_time: "07:00".into(),
+        weekdays: vec![],
+        month_day: 0,
+        cron: String::new(),
+        until: String::new(),
+        count: 0,
+        notify: None,
+        sound: None,
+        speak: None,
+        open_window: None,
+        enabled: true,
+        nonce: 1,
+        id: None,
+    };
+    let _ = tx.send(BackendMsg::SaveJob(draft));
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| {
+            s.job_save_result
+                .as_ref()
+                .map(|r| r.nonce == 1 && r.ok)
+                .unwrap_or(false)
+                && s.jobs.len() == 1
+        }),
+        "SaveJob create gagal: result={:?} jobs={:?}",
+        with_shared(&shared, |s| s.job_save_result.clone()),
+        with_shared(&shared, |s| s.jobs.clone())
+    );
+    let job = with_shared(&shared, |s| s.jobs[0].clone());
+    assert_eq!(job.id, 1);
+    assert_eq!(job.kind, "notify");
+    assert_eq!(job.schedule_kind, "daily");
+    assert_eq!(job.at_time.as_deref(), Some("07:00"));
+    assert!(
+        job.next_run.ends_with("07:00:00"),
+        "next_run: {}",
+        job.next_run
+    );
+    let original_next = job.next_run.clone();
+
+    // 2) Edit prompt only: schedule/next_run preserved.
+    let mut edit = draft_from_job(&job, 2);
+    edit.prompt = "Minum air 2 gelas".into();
+    let _ = tx.send(BackendMsg::SaveJob(edit));
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| {
+            s.job_save_result
+                .as_ref()
+                .map(|r| r.nonce == 2 && r.ok)
+                .unwrap_or(false)
+                && s.jobs[0].prompt == "Minum air 2 gelas"
+        }),
+        "SaveJob edit gagal: result={:?}",
+        with_shared(&shared, |s| s.job_save_result.clone())
+    );
+    let job = with_shared(&shared, |s| s.jobs[0].clone());
+    assert_eq!(
+        job.next_run, original_next,
+        "edit prompt tidak boleh menggeser jadwal"
+    );
+
+    // 3) Invalid: weekly without weekdays -> inline error; job unchanged.
+    let mut bad = draft_from_job(&job, 3);
+    bad.id = None;
+    bad.prompt = "Job invalid".into();
+    bad.schedule_kind = "weekly".into();
+    bad.at_time = "08:00".into();
+    bad.weekdays = vec![];
+    bad.nonce = 3;
+    let _ = tx.send(BackendMsg::SaveJob(bad));
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| {
+            s.job_save_result
+                .as_ref()
+                .map(|r| r.nonce == 3 && !r.ok)
+                .unwrap_or(false)
+        }),
+        "validasi weekly kosong tidak menolak"
+    );
+    let res = with_shared(&shared, |s| s.job_save_result.clone()).unwrap();
+    assert!(
+        res.error.to_lowercase().contains("hari"),
+        "error: {}",
+        res.error
+    );
+    assert_eq!(
+        with_shared(&shared, |s| s.jobs.len()),
+        1,
+        "job invalid tidak boleh tersimpan"
+    );
+
+    // 4) Invalid: past once time -> inline error.
+    let mut past = draft_from_job(&job, 4);
+    past.id = None;
+    past.prompt = "Job lewat".into();
+    past.schedule_kind = "once".into();
+    past.at = "2020-01-01 00:00".into();
+    past.at_time = String::new();
+    past.nonce = 4;
+    let _ = tx.send(BackendMsg::SaveJob(past));
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| {
+            s.job_save_result
+                .as_ref()
+                .map(|r| r.nonce == 4 && !r.ok)
+                .unwrap_or(false)
+        }),
+        "waktu lampau tidak ditolak"
+    );
+    let res = with_shared(&shared, |s| s.job_save_result.clone()).unwrap();
+    assert!(res.error.contains("lewat"), "error: {}", res.error);
+
+    // 5) Snooze 60s from the UI message.
+    let before_snooze = with_shared(&shared, |s| s.jobs[0].next_run.clone());
+    let _ = tx.send(BackendMsg::SnoozeJob { id: 1, seconds: 60 });
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| {
+            s.jobs[0].next_run != before_snooze && s.jobs[0].enabled
+        }),
+        "SnoozeJob gagal: {:?}",
+        with_shared(&shared, |s| s.jobs.clone())
+    );
+
+    // 6) Pause + resume from the UI messages.
+    let _ = tx.send(BackendMsg::SetJobEnabled {
+        id: 1,
+        enabled: false,
+    });
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| !s.jobs[0].enabled),
+        "pause gagal"
+    );
+    let _ = tx.send(BackendMsg::SetJobEnabled {
+        id: 1,
+        enabled: true,
+    });
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| s.jobs[0].enabled),
+        "resume gagal"
+    );
+
+    // 7) Duplicate -> second job with "(salinan)".
+    let _ = tx.send(BackendMsg::DuplicateJob(1));
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| s.jobs.len() == 2),
+        "duplicate gagal: {:?}",
+        with_shared(&shared, |s| s.jobs.clone())
+    );
+    let jobs = with_shared(&shared, |s| s.jobs.clone());
+    let dup = jobs.iter().find(|j| j.id != 1).expect("job duplikat");
+    assert!(
+        dup.prompt.ends_with("(salinan)"),
+        "prompt duplikat: {}",
+        dup.prompt
+    );
+    let dup_id = dup.id;
+
+    // 8) Run now from UI -> Inbox + manual history entry.
+    let _ = tx.send(BackendMsg::RunJob(1));
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| {
+            s.inbox.iter().any(|i| i.body == "Minum air 2 gelas")
+                && s.job_runs.iter().any(|r| r.triggered_by == "manual")
+        }),
+        "RunJob UI gagal: inbox={:?} runs={:?}",
+        with_shared(&shared, |s| s.inbox.clone()),
+        with_shared(&shared, |s| s.job_runs.clone())
+    );
+    let run = with_shared(&shared, |s| s.job_runs[0].clone());
+    assert_eq!(run.job_kind, "notify");
+    assert_eq!(run.status, "ok");
+    assert_eq!(run.triggered_by, "manual");
+
+    // 9) Clear history + delete duplicate.
+    let _ = tx.send(BackendMsg::ClearJobHistory);
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| s.job_runs.is_empty()),
+        "ClearJobHistory gagal"
+    );
+    let _ = tx.send(BackendMsg::DeleteJob(dup_id));
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| s.jobs.len() == 1),
+        "DeleteJob gagal"
+    );
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn worker_jobs_notify_opens_chat_when_configured_and_catch_up_skip_policy() {
+    // Part A: notify mode with open_window=true (other alert flags off) adds a
+    // chat reminder and bumps focus, while staying silent (no TTS/notify/sound).
+    let server = MockServer::start(|_req| mock_final("?"));
+    let (paths, root) = temp_paths("jobs-notify-open");
+    let mut cfg = test_config(server.port);
+    cfg.jobs.open_window = true;
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+    let (before, focus_before) =
+        with_shared(&shared, |s| (s.conversation.len(), s.focus_chat_request));
+    {
+        let db = Database::open(&paths.db_file()).expect("buka db");
+        let now_str = now_db_string();
+        db.add_job(&due_job("notify", "inbox", "Matikan kompor", &now_str))
+            .expect("insert notify job");
+    }
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.conversation.len() >= before + 1
+                && s.inbox.iter().any(|i| i.body == "Matikan kompor")
+                && s.state == AssistantState::Idle
+        }),
+        "notify open-window tidak jalan; conv={:?}",
+        with_shared(&shared, |s| s.conversation.clone())
+    );
+    let (conv, focus_after, activity) = with_shared(&shared, |s| {
+        (
+            s.conversation.clone(),
+            s.focus_chat_request,
+            s.activity.clone(),
+        )
+    });
+    let last = conv.last().expect("chat pengingat");
+    assert!(
+        last.text.contains("Pengingat:") && last.text.contains("Matikan kompor"),
+        "chat pengingat: {}",
+        last.text
+    );
+    assert!(focus_after > focus_before, "focus_chat_request tidak naik");
+    assert_eq!(conv.len(), before + 1, "hanya 1 pesan pengingat");
+    assert!(
+        !activity.iter().any(|a| a.kind == ActivityKind::Tts),
+        "TTS off di test_config; tidak boleh ada activity TTS"
+    );
+    shutdown(&tx, &root);
+
+    // Part B: catch-up policy "skip" records overdue jobs as missed, does not
+    // fire them, advances/deletes them and notes it in the Inbox.
+    let server = MockServer::start(|_req| mock_final("?"));
+    let (paths, root) = temp_paths("jobs-catchup-skip");
+    let past = (chrono::Local::now() - chrono::Duration::seconds(120))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    {
+        let db = Database::open(&paths.db_file()).expect("buka db");
+        db.add_job(&due_job("inbox", "inbox", "Pengingat terlewat", &past))
+            .expect("insert overdue job");
+    }
+    let mut cfg = test_config(server.port);
+    cfg.jobs.catch_up = "skip".into();
+    assert_eq!(cfg.jobs.catch_up_policy(), "skip");
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.jobs.is_empty()
+                && s.job_runs.iter().any(|r| r.status == "missed")
+                && s.inbox.iter().any(|i| i.title.contains("Job terlewat"))
+        }),
+        "catch-up skip tidak jalan; jobs={:?} runs={:?} inbox={:?}",
+        with_shared(&shared, |s| s.jobs.clone()),
+        with_shared(&shared, |s| s.job_runs.clone()),
+        with_shared(&shared, |s| s.inbox.clone())
+    );
+    let (inbox, runs) = with_shared(&shared, |s| (s.inbox.clone(), s.job_runs.clone()));
+    assert!(
+        !inbox.iter().any(|i| i.body == "Pengingat terlewat"),
+        "job terlewat tidak boleh dijalankan pada policy skip: {:?}",
+        inbox
+    );
+    let run = runs.first().expect("run missed");
+    assert_eq!(run.status, "missed");
+    assert!(run.late);
+    assert_eq!(run.triggered_by, "catch-up");
+    assert!(run.scheduled_for == past);
     shutdown(&tx, &root);
 }
 

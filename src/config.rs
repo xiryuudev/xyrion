@@ -484,8 +484,29 @@ impl Default for MemoryConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct JobsConfig {
+    /// Master switch for scheduled jobs (polling, catch-up, firing).
     pub enabled: bool,
+    /// How often due jobs are checked (100..=5000 ms).
     pub poll_interval_ms: u64,
+    /// Default: show a desktop notification (`notify-send`) for scheduled
+    /// `notify`/`chat`/`ask`/`routine` alerts. Per-job overrides can change it.
+    pub notify_desktop: bool,
+    /// Default: play a notification sound for scheduled alerts.
+    pub sound: bool,
+    /// Default: read scheduled prompts/questions/messages aloud via TTS.
+    pub speak: bool,
+    /// Default: reveal/focus the Xyrion chat window when a scheduled alert fires.
+    pub open_window: bool,
+    /// Seconds to wait for the user to answer a scheduled `ask` question
+    /// before it is recorded as unanswered (0 = wait indefinitely).
+    pub ask_timeout_s: u64,
+    /// Missed-job policy at startup: `once` (fire each overdue job once, late),
+    /// `skip` (do not fire, record as missed, reschedule next).
+    pub catch_up: String,
+    /// Maximum job-run history rows kept (0 = unlimited, max 5000).
+    pub history_limit: usize,
+    /// Maximum Inbox items kept; oldest are pruned when exceeded (20..=2000).
+    pub inbox_limit: usize,
 }
 
 impl Default for JobsConfig {
@@ -493,6 +514,35 @@ impl Default for JobsConfig {
         Self {
             enabled: true,
             poll_interval_ms: 500,
+            notify_desktop: true,
+            sound: true,
+            speak: true,
+            open_window: true,
+            ask_timeout_s: 900,
+            catch_up: "once".into(),
+            history_limit: 200,
+            inbox_limit: 200,
+        }
+    }
+}
+
+impl JobsConfig {
+    /// Effective wait limit for scheduled `ask` questions: `None` = no timeout.
+    pub fn ask_timeout(&self) -> Option<std::time::Duration> {
+        if self.ask_timeout_s == 0 {
+            None
+        } else {
+            Some(std::time::Duration::from_secs(
+                self.ask_timeout_s.clamp(1, 86_400),
+            ))
+        }
+    }
+
+    /// Normalized catch-up policy string (unknown values fall back to `once`).
+    pub fn catch_up_policy(&self) -> &'static str {
+        match self.catch_up.trim().to_ascii_lowercase().as_str() {
+            "skip" | "lewati" => "skip",
+            _ => "once",
         }
     }
 }

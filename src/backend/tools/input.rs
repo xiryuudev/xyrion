@@ -9,7 +9,7 @@
 //! them for the requested action.
 
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
@@ -454,14 +454,84 @@ pub(crate) fn chat_summary(req: &InputRequest, answers: &InputAnswers, lang: Lan
     }
 }
 
+/// Build a short, speakable summary of an input request (for the scheduled
+/// `ask` mode TTS): title, questions/fields and option labels. Never includes
+/// password values (the user has not typed anything yet).
+pub(crate) fn question_speech(req: &InputRequest) -> String {
+    let mut out = String::new();
+    let title = req.title.trim();
+    if !title.is_empty() {
+        out.push_str(title);
+        out.push_str(". ");
+    }
+    if !req.description.trim().is_empty() {
+        out.push_str(req.description.trim());
+        out.push(' ');
+    }
+    match &req.kind {
+        InputKind::Questions { questions } => {
+            for (i, q) in questions.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(q.question.trim());
+                let labels: Vec<&str> = q.options.iter().map(|o| o.label.trim()).collect();
+                if !labels.is_empty() {
+                    out.push_str(" Pilihan: ");
+                    out.push_str(&labels.join(", "));
+                    out.push('.');
+                }
+            }
+        }
+        InputKind::Form { fields } => {
+            let labels: Vec<&str> = fields
+                .iter()
+                .filter(|f| !matches!(f.kind, InputFieldKind::Password))
+                .map(|f| f.label.trim())
+                .collect();
+            if !labels.is_empty() {
+                out.push_str("Isi: ");
+                out.push_str(&labels.join(", "));
+                out.push('.');
+            }
+        }
+    }
+    truncate_exact(&out, 700)
+}
+
 impl Worker {
     /// Wait for the UI to resolve a pending input request while keeping Stop,
-    /// Shutdown and queued control messages serviced.
+    /// Shutdown and queued control messages serviced. For a scheduled `ask`
+    /// job the question is spoken once (TTS) and the wait is bounded by
+    /// `scheduled_ask_timeout`; when it expires the request is cleared and
+    /// `InputResponse::TimedOut` is returned so the turn can record the
+    /// question as unanswered instead of blocking forever.
     pub(crate) fn input_action(&mut self, req: InputRequest) -> InputResponse {
-        let (id, rx) = crate::state::register_input(&self.shared, req);
+        let (id, rx) = crate::state::register_input(&self.shared, req.clone());
+        if self.scheduled_ask {
+            // Speak the question before waiting (the user may be away from the
+            // screen); the text comes from the input request itself.
+            let cfg = self.config();
+            if self.scheduled_ask_speak && cfg.voice.enabled {
+                let lang = crate::i18n::resolve(&cfg.ui.language).code();
+                let speech = question_speech(&req);
+                if !speech.is_empty() {
+                    self.speak_reply(&speech, lang);
+                }
+            }
+            if self.cancelled() || self.shutdown {
+                crate::state::clear_input_request(&self.shared, id);
+                return InputResponse::Cancelled;
+            }
+        }
         if !self.background {
             self.set_state(AssistantState::AwaitingInput, "Menunggu input...");
         }
+        let deadline = if self.scheduled_ask {
+            self.scheduled_ask_timeout.map(|d| Instant::now() + d)
+        } else {
+            None
+        };
         loop {
             match rx.recv_timeout(Duration::from_millis(40)) {
                 Ok(resp) => {
@@ -470,7 +540,7 @@ impl Worker {
                             InputResponse::Submitted(_) => {
                                 self.set_state(AssistantState::Executing, "Memproses jawaban...")
                             }
-                            InputResponse::Cancelled => {
+                            InputResponse::Cancelled | InputResponse::TimedOut => {
                                 self.set_state(AssistantState::Thinking, "Berpikir...")
                             }
                         }
@@ -478,6 +548,15 @@ impl Worker {
                     return resp;
                 }
                 Err(RecvTimeoutError::Timeout) => {
+                    if let Some(dl) = deadline {
+                        if Instant::now() >= dl {
+                            crate::state::clear_input_request(&self.shared, id);
+                            if !self.background {
+                                self.set_state(AssistantState::Thinking, "Waktu bertanya habis...");
+                            }
+                            return InputResponse::TimedOut;
+                        }
+                    }
                     if self.pump_control(false) {
                         crate::state::clear_input_request(&self.shared, id);
                         return InputResponse::Cancelled;
@@ -559,6 +638,26 @@ impl Worker {
                 kind: ActivityKind::Tool,
                 summary: "dibatalkan user".into(),
             },
+            InputResponse::TimedOut => {
+                let q = question_speech(&req);
+                self.timed_out_question = Some(q);
+                let timeout = self
+                    .scheduled_ask_timeout
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                ToolOutcome {
+                    ok: false,
+                    content: json!({
+                        "status": "timed_out",
+                        "title": title,
+                        "timeout_s": timeout,
+                        "message": "User tidak menjawab dalam batas waktu. Jangan memanggil tanya_user/minta_input lagi pada giliran ini; sampaikan singkat di jawaban akhir bahwa pertanyaan belum dijawab dan tulis ulang pertanyaannya di chat agar user bisa membalas kapan saja."
+                    })
+                    .to_string(),
+                    kind: ActivityKind::Tool,
+                    summary: "waktu habis (tidak dijawab)".into(),
+                }
+            }
         }
     }
 

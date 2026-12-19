@@ -62,7 +62,9 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, expanded: &mut bool, tab: &mut Tab) {
     bui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
 
     let unread = snap.inbox.iter().filter(|i| !i.read).count();
+    let active_jobs = snap.jobs.iter().filter(|j| j.enabled).count();
     let mut go_inbox = false;
+    let mut go_jobs = false;
     let mut go_settings = false;
 
     // ── Row 1: state label + unread inbox pill ──────────────────────────
@@ -98,27 +100,35 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, expanded: &mut bool, tab: &mut Tab) {
                 {
                     go_inbox = true;
                 }
-            } else if !snap.jobs.is_empty() {
-                ui.add(
-                    Label::new(
-                        RichText::new(format!(
-                            "{} {}",
-                            snap.jobs.len(),
-                            t(
-                                lang,
-                                if snap.jobs.len() == 1 {
-                                    "jobs_active_one"
-                                } else {
-                                    "jobs_active"
-                                }
-                            )
-                        ))
-                        .size(10.0)
-                        .color(theme.warn),
-                    )
-                    .selectable(false),
-                );
-                widgets::dot(ui, theme.warn, 8.0);
+            } else if active_jobs > 0 {
+                let pill = egui::Button::new(
+                    RichText::new(format!(
+                        "{} {}",
+                        active_jobs,
+                        t(
+                            lang,
+                            if active_jobs == 1 {
+                                "jobs_active_one"
+                            } else {
+                                "jobs_active"
+                            }
+                        )
+                    ))
+                    .size(10.0)
+                    .strong()
+                    .color(theme.warn),
+                )
+                .fill(theme::mix(theme.warn, theme.bg, 0.88))
+                .stroke(Stroke::new(1.0, theme::mix(theme.warn, theme.border, 0.55)))
+                .corner_radius(CornerRadius::same(10))
+                .min_size(Vec2::new(0.0, 20.0));
+                if ui
+                    .add(pill)
+                    .on_hover_text(t(lang, "jobs_open_tip"))
+                    .clicked()
+                {
+                    go_jobs = true;
+                }
             }
         });
     });
@@ -248,10 +258,17 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, expanded: &mut bool, tab: &mut Tab) {
     if go_inbox {
         *tab = Tab::Inbox;
         super::set_expanded(ui.ctx(), expanded, true, &snap.config.ui);
+        ui.ctx().request_repaint();
+    }
+    if go_jobs {
+        *tab = Tab::Jobs;
+        super::set_expanded(ui.ctx(), expanded, true, &snap.config.ui);
+        ui.ctx().request_repaint();
     }
     if go_settings {
         *tab = Tab::Settings;
         super::set_expanded(ui.ctx(), expanded, true, &snap.config.ui);
+        ui.ctx().request_repaint();
     }
 }
 
