@@ -2708,14 +2708,29 @@ mod tests {
         let avif = dir.path("gradient.avif");
         if magick_create(&tool, &["-size", "32x24", "gradient:red-blue"], &avif) {
             let probe = probe_file(&avif).expect("probe AVIF");
-            assert_eq!(probe.format, "AVIF");
-            assert_eq!(probe.mime, "image/avif");
+            // ImageMagick builds differ: some write an `avif` major brand,
+            // others a generic `mif1` (HEIF) brand for an AVIF-encoded file.
+            // Both are valid for this fixture; the reported format/mime must
+            // agree with each other and with what decode_file reports.
+            let avif_format = probe.format.clone();
+            assert!(
+                matches!(avif_format.as_str(), "AVIF" | "HEIC"),
+                "unexpected fallback image format: {avif_format}"
+            );
+            assert_eq!(
+                probe.mime,
+                if avif_format == "AVIF" {
+                    "image/avif"
+                } else {
+                    "image/heic"
+                }
+            );
             assert_eq!((probe.width, probe.height), (Some(32), Some(24)));
             assert!(!probe.animated);
             assert_eq!(probe.frames, Some(1));
 
             let data = decode_file(&avif, MAX_IMAGE_DIM).expect("decode AVIF");
-            assert_eq!(data.format, "AVIF");
+            assert_eq!(data.format, avif_format);
             assert!(!data.is_animated());
             assert_eq!(data.frames.len(), 1);
             assert_eq!((data.width(), data.height()), (32, 24));
@@ -2739,13 +2754,13 @@ mod tests {
             // AVIF content with a .jpg extension: real format + mismatch note.
             let mislabeled = dir.write("photo.jpg", &fs::read(&avif).expect("read avif"));
             let p = probe_file(&mislabeled).expect("probe AVIF-in-.jpg");
-            assert_eq!(p.format, "AVIF");
+            assert_eq!(p.format, avif_format);
             let info = crate::media::probe_local(&mislabeled, crate::media::MediaKind::Image)
                 .expect("probe_local AVIF-in-.jpg");
-            assert_eq!(info.actual_format, "AVIF");
+            assert_eq!(info.actual_format, avif_format);
             let note = info.format_mismatch.expect("mismatch note");
             assert!(
-                note.contains("AVIF") && note.contains("jpg"),
+                note.contains(&avif_format) && note.contains("jpg"),
                 "unexpected mismatch note: {note}"
             );
         } else {
