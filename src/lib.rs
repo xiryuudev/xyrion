@@ -6,6 +6,7 @@ pub mod ipc;
 pub mod media;
 pub mod selftest;
 pub mod state;
+pub mod stt;
 pub mod ui;
 pub mod voice;
 

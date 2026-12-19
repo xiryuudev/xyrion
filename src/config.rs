@@ -257,8 +257,22 @@ pub struct AudioConfig {
     pub follow_up_ms: u64,
     pub wake_enabled: bool,
     pub wake_phrase: String,
+    /// Wake-word engine: "auto" (sherpa-onnx KWS when available, else Whisper
+    /// tiny), "kws" (sherpa-onnx keyword spotting), or "whisper" (legacy
+    /// VAD-gated Whisper tiny + fuzzy phrase match).
+    pub wake_engine: String,
+    /// Whisper tiny GGML model used by the legacy/fuzzy wake matcher or as
+    /// fallback when the KWS helper is unavailable.
     pub wake_model: String,
+    /// Fuzzy-match threshold for the Whisper wake engine (0.05–1.0).
     pub wake_threshold: f32,
+    /// Detection threshold for the sherpa-onnx KWS helper (0.05–0.8; the
+    /// default 0.20 was tuned on Indonesian/English TTS: 6/7 positives, 0/14
+    /// false positives; raise it to reduce false wakes, lower to catch more).
+    pub wake_kws_threshold: f32,
+    /// Directory holding the sherpa-onnx KWS model files. Empty =
+    /// `<data>/models/kws`.
+    pub wake_kws_model_dir: String,
     pub barge_in: bool,
 }
 
@@ -273,8 +287,11 @@ impl Default for AudioConfig {
             follow_up_ms: 6_000,
             wake_enabled: true,
             wake_phrase: "hey xiryuu".into(),
+            wake_engine: "auto".into(),
             wake_model: String::new(),
             wake_threshold: 0.5,
+            wake_kws_threshold: 0.20,
+            wake_kws_model_dir: String::new(),
             barge_in: true,
         }
     }
@@ -284,9 +301,26 @@ impl Default for AudioConfig {
 #[serde(default)]
 pub struct VoiceConfig {
     pub enabled: bool,
-    /// Whisper GGML model path. Empty = ~/.local/share/xyrion/models/ggml-small-q5_1.bin
+    /// STT provider: "auto" (Gemini Transcribe 1 → Groq Whisper → local
+    /// Whisper, depending on which keys are present), "gemini", "groq", or
+    /// "local" (whisper-rs only).
+    pub stt_provider: String,
+    /// Google AI Studio API key for Gemini Transcribe 1. Empty = env
+    /// GEMINI_API_KEY / GOOGLE_API_KEY. Stored mode 0600 when saved.
+    pub stt_gemini_api_key: String,
+    /// Gemini transcription model (empty = gemini-transcribe-1).
+    pub stt_gemini_model: String,
+    /// Groq API key for Whisper. Empty = env GROQ_API_KEY.
+    pub stt_groq_api_key: String,
+    /// Groq Whisper model (empty = whisper-large-v3).
+    pub stt_groq_model: String,
+    /// Custom vocabulary for cloud STT (Gemini custom_vocabulary up to 1000
+    /// terms; appended to the Groq prompt), e.g. course codes and names.
+    pub stt_vocabulary: Vec<String>,
+    /// Local Whisper GGML model path. Empty = ~/.local/share/xyrion/models/ggml-small-q5_1.bin
     pub stt_model: String,
-    /// "auto" or a Whisper language code such as "id" / "en"
+    /// "auto" or a Whisper language code such as "id" / "en". Cloud providers
+    /// map id→id-ID/id, en→en-US/en; "auto" lets the provider detect.
     pub stt_language: String,
     pub stt_initial_prompt: String,
     /// Piper executable. Empty or "piper" = search PATH.
@@ -309,6 +343,12 @@ impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            stt_provider: "auto".into(),
+            stt_gemini_api_key: String::new(),
+            stt_gemini_model: "gemini-transcribe-1".into(),
+            stt_groq_api_key: String::new(),
+            stt_groq_model: "whisper-large-v3".into(),
+            stt_vocabulary: Vec::new(),
             stt_model: String::new(),
             stt_language: "auto".into(),
             stt_initial_prompt: "Halo, ini percakapan bahasa Indonesia dan Inggris.".into(),
@@ -633,6 +673,22 @@ impl AppPaths {
         self.models_dir().join("ggml-tiny-q5_1.bin")
     }
 
+    /// Directory holding the sherpa-onnx KWS model files (installed by
+    /// `scripts/setup-wake-kws.sh`; empty config falls back here).
+    pub fn default_wake_kws_dir(&self) -> PathBuf {
+        self.models_dir().join("kws")
+    }
+
+    /// Dedicated Python venv for the wake-word KWS helper.
+    pub fn wake_venv_python(&self) -> PathBuf {
+        self.data_dir.join("wake-venv").join("bin").join("python")
+    }
+
+    /// Where the embedded wake helper script is materialised at runtime.
+    pub fn wake_helper_script(&self) -> PathBuf {
+        self.data_dir.join("tools").join("wake_kws.py")
+    }
+
     /// Directory holding Piper voices.
     pub fn piper_voices_dir(&self) -> PathBuf {
         self.models_dir().join("piper")
@@ -681,6 +737,19 @@ mod tests {
         let d = LlmConfig::default();
         assert_eq!(d.max_tool_iterations, DEFAULT_TOOL_ITERATIONS);
         assert_eq!(d.request_timeout_s, DEFAULT_REQUEST_TIMEOUT_S);
+
+        // Cloud STT / trained wake defaults.
+        let v = VoiceConfig::default();
+        assert_eq!(v.stt_provider, "auto");
+        assert_eq!(v.stt_language, "auto");
+        assert_eq!(v.stt_gemini_model, "gemini-transcribe-1");
+        assert_eq!(v.stt_groq_model, "whisper-large-v3");
+        assert!(v.stt_gemini_api_key.is_empty() && v.stt_groq_api_key.is_empty());
+        assert!(v.stt_vocabulary.is_empty());
+        let a = AudioConfig::default();
+        assert_eq!(a.wake_engine, "auto");
+        assert!((a.wake_kws_threshold - 0.20).abs() < 1e-6);
+        assert_eq!(a.wake_threshold, 0.5);
 
         // Tool iterations: 999 used to be clamped to 64 in Settings and to 32
         // in the worker; both now share the same generous bound.

@@ -241,21 +241,124 @@ pub fn record_utterance_until(
     result
 }
 
-/// Transcribe 16 kHz mono `f32` audio with `whisper-rs`.
+/// Result of one speech-to-text call, including which engine produced it.
+#[derive(Clone, Debug)]
+pub struct Transcript {
+    pub text: String,
+    /// "gemini", "groq" or "local".
+    pub engine: String,
+}
+
+fn env_first(names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Ok(v) = std::env::var(name) {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Build the cloud-STT configuration from `VoiceConfig`, resolving API keys
+/// from env when the config field is empty. `XYRION_STT_GEMINI_BASE_URL` /
+/// `XYRION_STT_GROQ_BASE_URL` allow local mock servers in tests.
+pub fn cloud_stt_config_for(voice: &VoiceConfig) -> crate::stt::CloudSttConfig {
+    let gemini_key = {
+        let configured = voice.stt_gemini_api_key.trim();
+        if configured.is_empty() {
+            env_first(&["GEMINI_API_KEY", "GOOGLE_API_KEY"]).unwrap_or_default()
+        } else {
+            configured.to_string()
+        }
+    };
+    let groq_key = {
+        let configured = voice.stt_groq_api_key.trim();
+        if configured.is_empty() {
+            env_first(&["GROQ_API_KEY"]).unwrap_or_default()
+        } else {
+            configured.to_string()
+        }
+    };
+    let gemini_model = voice.stt_gemini_model.trim();
+    let groq_model = voice.stt_groq_model.trim();
+    crate::stt::CloudSttConfig {
+        provider: voice.stt_provider.trim().to_ascii_lowercase(),
+        language: voice.stt_language.trim().to_string(),
+        prompt: voice.stt_initial_prompt.trim().to_string(),
+        vocabulary: voice.stt_vocabulary.clone(),
+        gemini_key,
+        gemini_model: if gemini_model.is_empty() {
+            "gemini-transcribe-1".into()
+        } else {
+            gemini_model.to_string()
+        },
+        gemini_base_url: env_first(&["XYRION_STT_GEMINI_BASE_URL"])
+            .or_else(|| Some(String::new()))
+            .unwrap_or_default(),
+        groq_key,
+        groq_model: if groq_model.is_empty() {
+            "whisper-large-v3".into()
+        } else {
+            groq_model.to_string()
+        },
+        groq_base_url: env_first(&["XYRION_STT_GROQ_BASE_URL"]).unwrap_or_default(),
+    }
+}
+
+/// Transcribe 16 kHz mono `f32` audio, returning the text and the engine used.
 ///
-/// The Whisper context is cached per model path, so only the first call pays the
-/// model-loading cost. Returns trimmed text (`""` when nothing was recognised).
-/// Language `"auto"` (or empty) lets Whisper detect the language; any other value
-/// is passed as a Whisper language code such as `"id"` or `"en"`.
+/// Provider order comes from `voice.stt_provider`: `auto` tries Gemini
+/// Transcribe 1 (when a Gemini key exists), then Groq Whisper (when a Groq key
+/// exists), then local whisper-rs; `gemini`/`groq` pin one cloud provider and
+/// still fall back to local on failure; `local` skips cloud entirely. Cloud
+/// errors are logged (never including API keys) and the local model is the
+/// safety net, so a network outage never breaks voice input.
+pub fn transcribe_detailed(
+    shared: &Shared,
+    paths: &AppPaths,
+    voice: &VoiceConfig,
+    samples: &[f32],
+) -> Result<Transcript, String> {
+    // Transcription does not drive the orb; the backend owns state/activity logging.
+    let _ = shared;
+    let cfg = cloud_stt_config_for(voice);
+    let plan = crate::stt::cloud_plan(&cfg);
+    if !plan.is_empty() {
+        match crate::stt::transcribe_cloud(&cfg, samples) {
+            Ok(t) => {
+                return Ok(Transcript {
+                    text: t.text,
+                    engine: t.provider.to_string(),
+                });
+            }
+            Err(e) => {
+                eprintln!("xyrion stt: cloud gagal ({}); fallback ke Whisper lokal", e);
+            }
+        }
+    }
+    let text = transcribe_inner(paths, voice, samples)?;
+    Ok(Transcript {
+        text,
+        engine: "local".into(),
+    })
+}
+
+/// Transcribe 16 kHz mono `f32` audio with the configured STT engine (cloud
+/// Gemini/Groq with local Whisper fallback) and return trimmed text.
+///
+/// Language `"auto"` (or empty) lets the engine detect the language; any other
+/// value is passed as a language code such as `"id"` or `"en"`. The local
+/// Whisper context is cached per model path, so only the first call pays the
+/// model-loading cost.
 pub fn transcribe(
     shared: &Shared,
     paths: &AppPaths,
     voice: &VoiceConfig,
     samples: &[f32],
 ) -> Result<String, String> {
-    // Transcription does not drive the orb; the backend owns state/activity logging.
-    let _ = shared;
-    transcribe_inner(paths, voice, samples)
+    transcribe_detailed(shared, paths, voice, samples).map(|t| t.text)
 }
 
 /// Text-to-speech with the configured voice and playback through cpal, falling
@@ -5698,8 +5801,388 @@ fn capture_wake_segment(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f32>
     Ok(trimmed)
 }
 
+// ---------------------------------------------------------------------------
+// Trained wake-word engine: sherpa-onnx keyword spotting helper
+// ---------------------------------------------------------------------------
+//
+// The helper is a small Python process (sherpa-onnx KeywordSpotter, ~5.3 MB
+// installed from the ~33 MB Zipformer KWS archive; chunk-8 int8 encoder/joiner
+// + fp32 decoder, ~160 ms latency) that reads raw 16 kHz mono i16 frames from
+// stdin (`u32le len` + payload; len 0 = reset)
+// and prints `READY` / `DETECTED <label>` lines to stdout. Keeping it in
+// Python mirrors the app's existing edge-tts/Piper helpers and avoids a
+// build-time native dependency; when the venv or model is missing the wake
+// loop falls back to the legacy Whisper tiny + fuzzy matcher automatically.
+
+/// Embedded helper script; materialised under `<data>/tools/wake_kws.py` at
+/// runtime so packaged builds do not need a separate scripts/ directory.
+const WAKE_KWS_HELPER: &str = include_str!("../scripts/wake_kws.py");
+
+/// Build the sherpa-onnx keywords-file lines for the configured wake phrase.
+///
+/// The model is an open-vocabulary KWS trained on ARPAbet phones + pinyin;
+/// "HEY" is `HH EY1`. Multiple pronunciation variants of "xiryuu"/"xirion"
+/// are included so English and Indonesian accents both trigger. `None` means
+/// KWS does not cover the phrase and the caller should use Whisper instead.
+pub fn kws_keywords_for_phrase(phrase: &str) -> Option<Vec<String>> {
+    let p = wake_words(phrase).join(" ");
+    let xiryuu = [
+        "HH EY1 S IH1 R IY0 Y UW1 @HEY_XIRYUU",
+        "HH EY1 S IH1 R IY0 @HEY_XIRYUU",
+        "HH EY1 Z IH1 R IY0 Y UW1 @HEY_XIRYUU",
+        "HH EY1 Z IH1 R IY0 @HEY_XIRYUU",
+    ];
+    let xirion = [
+        "HH EY1 S IH1 R IY0 AA0 N @HEY_XIRION",
+        "HH EY1 Z IH1 R IY0 AA0 N @HEY_XIRION",
+        "HH EY1 S IH1 R IY0 AH0 N @HEY_XIRION",
+    ];
+    match p.as_str() {
+        "hey xiryuu" | "hei xiryuu" | "hey xiryu" | "hey xiriu" | "hey siriyu" | "hey ziryuu" => {
+            Some(xiryuu.iter().map(|l| l.to_string()).collect())
+        }
+        "hey xyrion" | "hei xyrion" | "hey xirion" | "hei xirion" => {
+            Some(xirion.iter().map(|l| l.to_string()).collect())
+        }
+        _ => None,
+    }
+}
+
+/// Extract the `@LABEL` part from a `DETECTED <label>` helper line.
+fn kws_detection_label(line: &str) -> Option<&str> {
+    let label = line.trim().strip_prefix("DETECTED ")?.trim();
+    if label.is_empty() {
+        None
+    } else {
+        Some(label)
+    }
+}
+
+fn kws_python_for(paths: &AppPaths) -> Option<PathBuf> {
+    if let Some(p) = env_first(&["XYRION_WAKE_PYTHON"]) {
+        let p = crate::config::expand_tilde(&p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let venv = paths.wake_venv_python();
+    if venv.is_file() {
+        return Some(venv);
+    }
+    None
+}
+
+fn kws_model_dir_for(paths: &AppPaths, audio: &AudioConfig) -> Option<PathBuf> {
+    let raw = audio.wake_kws_model_dir.trim();
+    let dir = if raw.is_empty() {
+        paths.default_wake_kws_dir()
+    } else {
+        crate::config::expand_tilde(raw)
+    };
+    const FILES: [&str; 4] = [
+        "encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx",
+        "decoder-epoch-13-avg-2-chunk-8-left-64.onnx",
+        "joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx",
+        "tokens.txt",
+    ];
+    if FILES.iter().all(|f| dir.join(f).is_file()) {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+/// Materialise the embedded helper under `<data>/tools/` (or use an explicit
+/// `XYRION_WAKE_KWS_SCRIPT` override) and return its path.
+fn write_kws_helper_script(paths: &AppPaths) -> Result<PathBuf, String> {
+    if let Some(raw) = env_first(&["XYRION_WAKE_KWS_SCRIPT"]) {
+        let p = crate::config::expand_tilde(&raw);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let target = paths.wake_helper_script();
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let up_to_date = fs::read_to_string(&target)
+        .map(|existing| existing == WAKE_KWS_HELPER)
+        .unwrap_or(false);
+    if !up_to_date {
+        fs::write(&target, WAKE_KWS_HELPER)
+            .map_err(|e| format!("write {}: {e}", target.display()))?;
+    }
+    Ok(target)
+}
+
+struct KwsEngine {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: mpsc::Receiver<String>,
+}
+
+impl KwsEngine {
+    /// Spawn the helper and wait for its `READY` line (model loaded).
+    fn start(paths: &AppPaths, audio: &AudioConfig) -> Result<Self, String> {
+        let python = kws_python_for(paths).ok_or_else(|| {
+            format!(
+                "venv Python KWS belum ada (jalankan scripts/setup-wake-kws.sh; dicari di {})",
+                paths.wake_venv_python().display()
+            )
+        })?;
+        let model_dir = kws_model_dir_for(paths, audio).ok_or_else(|| {
+            "model KWS belum ada (jalankan scripts/setup-wake-kws.sh; lihat wake_kws_model_dir)"
+                .to_string()
+        })?;
+        let keywords = kws_keywords_for_phrase(&audio.wake_phrase).ok_or_else(|| {
+            format!(
+                "frasa wake '{}' belum didukung KWS (pakai Whisper)",
+                audio.wake_phrase
+            )
+        })?;
+        let script = write_kws_helper_script(paths)?;
+        let kw_path = script
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("wake_kws_keywords.txt");
+        fs::write(&kw_path, format!("{}\n", keywords.join("\n")))
+            .map_err(|e| format!("write {}: {e}", kw_path.display()))?;
+        let threshold = if audio.wake_kws_threshold.is_finite() {
+            audio.wake_kws_threshold.clamp(0.05, 0.8)
+        } else {
+            0.20
+        };
+        let stderr = if wake_debug() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        };
+        let mut child = Command::new(&python)
+            .arg(&script)
+            .arg("--model-dir")
+            .arg(&model_dir)
+            .arg("--keywords")
+            .arg(&kw_path)
+            .arg("--threshold")
+            .arg(format!("{threshold:.3}"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .env("PYTHONUNBUFFERED", "1")
+            .spawn()
+            .map_err(|e| format!("gagal menjalankan helper KWS ({}): {e}", python.display()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "helper KWS tidak punya stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "helper KWS tidak punya stdout".to_string())?;
+        let (tx_lines, lines) = mpsc::channel::<String>();
+        let _ = std::thread::Builder::new()
+            .name("xyrion-kws-out".into())
+            .spawn(move || {
+                let reader = std::io::BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    if tx_lines.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            match lines.recv_timeout(Duration::from_millis(100)) {
+                Ok(line) => {
+                    if line.trim() == "READY" {
+                        ready = true;
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if !ready {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(
+                "helper KWS tidak mengirim READY (pastikan sherpa-onnx+numpy terpasang di venv; coba scripts/setup-wake-kws.sh)"
+                    .into(),
+            );
+        }
+        Ok(Self {
+            child,
+            stdin,
+            lines,
+        })
+    }
+
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn write_frame(&mut self, payload: &[u8]) -> Result<(), String> {
+        let len = payload.len() as u32;
+        self.stdin
+            .write_all(&len.to_le_bytes())
+            .and_then(|_| self.stdin.write_all(payload))
+            .map_err(|e| format!("helper KWS berhenti: {e}"))
+    }
+
+    /// Send a length-0 frame so the helper discards buffered audio.
+    fn reset(&mut self) -> Result<(), String> {
+        self.write_frame(&[])
+    }
+
+    /// Stream 16 kHz mono f32 samples to the helper as i16le.
+    fn feed(&mut self, mono_16k: &[f32]) -> Result<(), String> {
+        let mut pcm = Vec::with_capacity(mono_16k.len() * 2);
+        for &s in mono_16k {
+            let v = if s.is_finite() {
+                (s.clamp(-1.0, 1.0) * 32767.0).round() as i16
+            } else {
+                0
+            };
+            pcm.extend_from_slice(&v.to_le_bytes());
+        }
+        self.write_frame(&pcm)
+    }
+
+    fn poll_detected(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(line) = self.lines.try_recv() {
+            if let Some(label) = kws_detection_label(&line) {
+                out.push(label.to_string());
+            }
+        }
+        out
+    }
+}
+
+impl Drop for KwsEngine {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Stream the microphone while the app is idle into the KWS helper until a
+/// keyword fires (`Ok(true)`), the app stops being idle/disabled (`Ok(false)`),
+/// or the device/helper fails (`Err`). The capture stream is always released
+/// before returning so the dictation recorder can claim the mic.
+fn run_kws_session(
+    shared: &Shared,
+    engine: &mut KwsEngine,
+    audio: &AudioConfig,
+) -> Result<bool, String> {
+    engine.reset()?;
+    let _ = engine.poll_detected();
+    let host = cpal::default_host();
+    let device = select_input_device(&host, &audio.input_device)?;
+    let supported = device
+        .default_input_config()
+        .map_err(|e| format!("KWS: could not read input config: {e}"))?;
+    let sample_format = supported.sample_format();
+    let channels = supported.channels() as usize;
+    let input_rate = supported.sample_rate();
+    let stream_config = supported.config();
+    if channels == 0 || input_rate == 0 {
+        return Err("KWS: input device reported zero channels/sample rate".into());
+    }
+    let interleaved: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    let stream_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let stream = build_input_stream_for_format(
+        &device,
+        &stream_config,
+        sample_format,
+        interleaved.clone(),
+        stream_error.clone(),
+    )?;
+    stream
+        .play()
+        .map_err(|e| format!("KWS: could not start capture: {e}"))?;
+    if wake_debug() {
+        eprintln!(
+            "xyrion wake: KWS streaming on input={:?} format={:?} channels={} rate={}",
+            audio.input_device, sample_format, channels, input_rate
+        );
+    }
+    let started = Instant::now();
+    let mut processed = 0usize;
+    let mut last_log = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(RECORD_POLL_MS));
+        let (idle, enabled) = {
+            let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+            (s.state == AssistantState::Idle, s.config.audio.wake_enabled)
+        };
+        if !idle || !enabled {
+            drop(stream);
+            return Ok(false);
+        }
+        if let Some(err) = stream_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            drop(stream);
+            return Err(format!("KWS capture error: {err}"));
+        }
+        let hits = engine.poll_detected();
+        if !hits.is_empty() {
+            if wake_debug() {
+                eprintln!(
+                    "xyrion wake: KWS detected {:?} after {}ms",
+                    hits,
+                    started.elapsed().as_millis()
+                );
+            }
+            drop(stream);
+            return Ok(true);
+        }
+        let fresh = {
+            let guard = interleaved.lock().unwrap_or_else(|p| p.into_inner());
+            let total = guard.len();
+            let start = processed.min(total);
+            processed = total;
+            if total > start {
+                guard[start..total].to_vec()
+            } else {
+                Vec::new()
+            }
+        };
+        if !fresh.is_empty() {
+            let mono = downmix_interleaved(&fresh, channels);
+            let mono_16k = resample_audio(&mono, input_rate, TARGET_SAMPLE_RATE);
+            if wake_debug() && last_log.elapsed() >= Duration::from_secs(5) {
+                last_log = Instant::now();
+                eprintln!(
+                    "xyrion wake: KWS still listening ({}ms, {} samples fed)",
+                    started.elapsed().as_millis(),
+                    mono_16k.len()
+                );
+            }
+            if !mono_16k.is_empty() {
+                engine.feed(&mono_16k)?;
+            }
+        }
+        if !engine.alive() {
+            drop(stream);
+            return Err("helper KWS berhenti".into());
+        }
+    }
+}
+
 fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
     let mut warned = false;
+    let mut kws: Option<KwsEngine> = None;
+    let mut kws_warned = false;
     loop {
         let (enabled, idle, audio, voice) = {
             let s = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -5711,13 +6194,58 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
             )
         };
         if !enabled || !idle {
+            // Release the helper while a turn is active so it cannot latch
+            // stale audio; it is respawned lazily on the next idle session.
+            if kws.is_some() {
+                kws = None;
+            }
             std::thread::sleep(Duration::from_millis(120));
             continue;
         }
+        let want_kws = audio.wake_engine.trim().to_ascii_lowercase() != "whisper";
+        if want_kws && kws_keywords_for_phrase(&audio.wake_phrase).is_some() {
+            if kws.is_none() {
+                match KwsEngine::start(&paths, &audio) {
+                    Ok(engine) => {
+                        kws = Some(engine);
+                        kws_warned = false;
+                    }
+                    Err(e) => {
+                        if !kws_warned {
+                            eprintln!(
+                                "xyrion wake: KWS tidak tersedia ({e}); fallback ke Whisper tiny."
+                            );
+                            kws_warned = true;
+                        }
+                    }
+                }
+            }
+            if let Some(engine) = kws.as_mut() {
+                if !engine.alive() {
+                    kws = None;
+                } else {
+                    match run_kws_session(&shared, engine, &audio) {
+                        Ok(true) => {
+                            let _ = tx.send(BackendMsg::WakeDetected);
+                            std::thread::sleep(Duration::from_millis(300));
+                            continue;
+                        }
+                        Ok(false) => continue,
+                        Err(e) => {
+                            eprintln!("xyrion wake: KWS error: {e}; fallback ke Whisper tiny.");
+                            kws = None;
+                            kws_warned = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Legacy/fuzzy fallback: VAD-gated Whisper tiny ────────────────
         let Some(model) = wake_model_for(&paths, &audio, &voice) else {
             if !warned {
                 eprintln!(
-                    "xyrion wake: model wake tidak ditemukan (unduh ggml-tiny-q5_1.bin via ./install.sh) — wake word nonaktif sampai model tersedia."
+                    "xyrion wake: model wake tidak ditemukan (unduh ggml-tiny-q5_1.bin via ./install.sh, atau pasang KWS via scripts/setup-wake-kws.sh) — wake word nonaktif sampai model tersedia."
                 );
                 warned = true;
             }
@@ -5764,10 +6292,16 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
     }
 }
 
-/// Spawn the background wake-word listener thread. It captures the microphone
-/// only while the app is idle and wake is enabled, uses a light RMS VAD to cut
-/// speech segments, transcribes them with Whisper tiny and fuzzy-matches the
-/// configured wake phrase. On a match it sends `BackendMsg::WakeDetected`.
+/// Spawn the background wake-word listener thread.
+///
+/// When `audio.wake_engine` is `auto` (default) or `kws` and the setup is
+/// present (`scripts/setup-wake-kws.sh`), the microphone is streamed while the
+/// app is idle into the trained sherpa-onnx KWS helper, which spots the
+/// configured phrase ("hey xiryuu"/"hey xirion") in ~160 ms and releases the
+/// mic the moment it fires. If the helper/model/venv is missing—or the phrase
+/// has no KWS token mapping, or `wake_engine = "whisper"`—it falls back to the
+/// legacy VAD-gated Whisper tiny + fuzzy matcher. On a match it sends
+/// `BackendMsg::WakeDetected`.
 pub fn spawn_wake_listener(shared: Shared, paths: AppPaths, tx: BackendTx) {
     let spawned = std::thread::Builder::new()
         .name("xyrion-wake".into())
@@ -5853,5 +6387,74 @@ mod v02_tests {
         assert!(out.contains("menjadi"));
         assert!(!out.contains("```"));
         assert!(!out.contains('|'));
+    }
+}
+
+#[cfg(test)]
+mod cloud_stt_and_kws_tests {
+    use super::*;
+
+    #[test]
+    fn kws_keywords_cover_configured_phrases_and_reject_unknown() {
+        let lines = kws_keywords_for_phrase("Hey Xiryuu!").expect("hey xiryuu mapping");
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().all(|l| l.ends_with("@HEY_XIRYUU")));
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("HH EY1 S IH1 R IY0 Y UW1")));
+        assert!(lines.iter().any(|l| l.starts_with("HH EY1 Z IH1 R IY0")));
+        // Alternative spellings/pronunciations map to the same KWS phrases.
+        assert!(kws_keywords_for_phrase("hei xiryuu").is_some());
+        assert!(kws_keywords_for_phrase("hey xiryu").is_some());
+        let xirion = kws_keywords_for_phrase("Hey Xyrion").expect("xyrion mapping");
+        assert!(xirion.iter().all(|l| l.ends_with("@HEY_XIRION")));
+        // Unsupported phrases must fall back to Whisper rather than mis-trigger.
+        assert!(kws_keywords_for_phrase("hey jarvis").is_none());
+        assert!(kws_keywords_for_phrase("computer").is_none());
+        assert!(kws_keywords_for_phrase("").is_none());
+
+        assert_eq!(
+            kws_detection_label("DETECTED HEY_XIRYUU\n"),
+            Some("HEY_XIRYUU")
+        );
+        assert_eq!(kws_detection_label("READY"), None);
+        assert_eq!(kws_detection_label("DETECTED "), None);
+        assert_eq!(kws_detection_label(" WAV foo 1 HEY_XIRYUU"), None);
+    }
+
+    #[test]
+    fn cloud_stt_config_uses_defaults_and_plan_order() {
+        let mut voice = VoiceConfig::default();
+        voice.stt_gemini_api_key = "gem-test".into();
+        voice.stt_groq_api_key = "gsk-test".into();
+        voice.stt_vocabulary = vec!["Xyrion".into(), "UAA009".into()];
+        voice.stt_language = "id".into();
+        let cfg = cloud_stt_config_for(&voice);
+        assert_eq!(cfg.provider, "auto");
+        assert_eq!(cfg.gemini_model, "gemini-transcribe-1");
+        assert_eq!(cfg.groq_model, "whisper-large-v3");
+        assert_eq!(cfg.groq_key, "gsk-test");
+        assert_eq!(cfg.vocabulary, vec!["Xyrion", "UAA009"]);
+        assert_eq!(crate::stt::cloud_plan(&cfg), vec!["gemini", "groq"]);
+
+        // Explicit provider pins one cloud engine; empty keys mean no cloud.
+        voice.stt_provider = "groq".into();
+        let cfg = cloud_stt_config_for(&voice);
+        assert_eq!(crate::stt::cloud_plan(&cfg), vec!["groq"]);
+        voice.stt_groq_api_key.clear();
+        let cfg = cloud_stt_config_for(&voice);
+        assert!(crate::stt::cloud_plan(&cfg).is_empty());
+
+        // Custom model names override the defaults; empty falls back to them.
+        voice.stt_provider = "gemini".into();
+        voice.stt_gemini_model = "gemini-transcribe-x".into();
+        let cfg = cloud_stt_config_for(&voice);
+        assert_eq!(cfg.gemini_model, "gemini-transcribe-x");
+        assert_eq!(crate::stt::cloud_plan(&cfg), vec!["gemini"]);
+        voice.stt_gemini_model.clear();
+        assert_eq!(
+            cloud_stt_config_for(&voice).gemini_model,
+            "gemini-transcribe-1"
+        );
     }
 }

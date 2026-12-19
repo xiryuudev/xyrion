@@ -2,13 +2,15 @@
 #
 # Xyrion installer — builds and installs Xyrion (holographic, local-first voice
 # assistant for Linux) from this repository, then sets up the local speech
-# models (Whisper STT + tiny wake-word model, Piper TTS + Indonesian voices),
-# the optional online edge-tts provider, and desktop integration.
+# models (Whisper STT fallback + trained wake-word KWS model with Whisper tiny
+# fallback, Piper TTS + Indonesian voices), the optional online edge-tts
+# provider, and desktop integration.
 #
 # Usage:
 #   ./install.sh                 Build + install (asks before optional extras)
 #   ./install.sh --autostart     Also install the XDG autostart entry
 #   ./install.sh --no-deps       Skip system package installation
+#   ./install.sh --no-wake-kws   Skip the optional trained wake-word (KWS) setup
 #   ./install.sh --help          Show help
 #
 # The script is idempotent: existing models, voices, binaries and desktop
@@ -34,6 +36,7 @@ INDO_GORENG_JSON="indo_goreng.onnx.json"
 
 INSTALL_AUTOSTART=0
 INSTALL_DEPS=1
+INSTALL_WAKE_KWS=1
 
 # ---------------------------------------------------------------------------
 # Pretty output
@@ -65,6 +68,7 @@ USAGE:
 OPTIONS:
   --autostart   Also install an XDG autostart entry so Xyrion starts at login
   --no-deps     Skip system package installation (build deps + optional tools)
+  --no-wake-kws Skip the optional trained wake-word (sherpa-onnx KWS) setup
   -h, --help    Show this help and exit
 
 WHAT IT DOES:
@@ -75,6 +79,10 @@ WHAT IT DOES:
   4. Builds Xyrion in release mode and installs the binary to ~/.local/bin/xyrion
   5. Downloads the Whisper STT model ggml-small-q5_1.bin (~181 MB) and the
      wake-word model ggml-tiny-q5_1.bin (~31 MB) to ~/.local/share/xyrion/models/
+     and sets up the trained wake-word KWS helper: sherpa-onnx
+     Zipformer KWS model (~5.3 MB extracted) + a small Python venv
+     (sherpa-onnx + numpy) via scripts/setup-wake-kws.sh; without it the wake
+     word falls back to Whisper tiny. Skip with --no-wake-kws.
   6. Installs Piper TTS (uv tool preferred, else Python venv) and two Indonesian
      voices to ~/.local/share/xyrion/models/piper/:
        id_ID-news_tts-medium (female) and indo_goreng (male)
@@ -105,6 +113,9 @@ while [ "$#" -gt 0 ]; do
             ;;
         --no-deps)
             INSTALL_DEPS=0
+            ;;
+        --no-wake-kws)
+            INSTALL_WAKE_KWS=0
             ;;
         *)
             printf 'error: unknown option: %s\n\n' "$1" >&2
@@ -454,6 +465,27 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# 5b. Trained wake-word KWS helper (optional; Whisper tiny stays as fallback)
+# ---------------------------------------------------------------------------
+if [ "$INSTALL_WAKE_KWS" -eq 1 ]; then
+    KWS_SETUP="$SCRIPT_DIR/scripts/setup-wake-kws.sh"
+    if [ -f "$KWS_SETUP" ]; then
+        log "Setting up trained wake-word KWS helper (sherpa-onnx + Python venv, optional)"
+        if bash "$KWS_SETUP" --dest "$DATA_DIR" --model-dir "$MODELS_DIR/kws" --venv "$DATA_DIR/wake-venv"; then
+            ok "Wake-word KWS ready (model: $MODELS_DIR/kws, venv: $DATA_DIR/wake-venv)"
+            ok "Wake engine: auto → KWS "hey xiryuu"; falls back to Whisper tiny if the helper is unavailable."
+        else
+            warn "KWS setup failed (offline or pip issue); wake-word spotting falls back to Whisper tiny automatically."
+            warn "Re-run later: ./scripts/setup-wake-kws.sh"
+        fi
+    else
+        warn "scripts/setup-wake-kws.sh not found; wake word falls back to Whisper tiny."
+    fi
+else
+    info "--no-wake-kws given: skipping KWS setup; wake word uses Whisper tiny fallback."
+fi
+
+# ---------------------------------------------------------------------------
 # 6. Piper TTS + Indonesian voices (best effort; the app also runs without TTS)
 # ---------------------------------------------------------------------------
 log "Checking Piper TTS"
@@ -735,7 +767,11 @@ ${C_GREEN}${C_RESET}Xyrion is installed. Next steps:
   2. Launch the app:
        xyrion
      By default Xyrion starts hidden in the system tray and listens for the wake
-     phrase "hey xiryuu" (VAD-gated Whisper tiny model: $WAKE_MODEL_PATH).
+     phrase "hey xiryuu" with the trained KWS model in $MODELS_DIR/kws
+     (Whisper tiny fallback: $WAKE_MODEL_PATH). Cloud STT is optional: paste a
+     free Gemini API key (Google AI Studio) and/or a Groq API key in Settings ->
+     Voice -> Speech recognition; without keys Xyrion falls back to local
+     Whisper. Voice input also works with `xyrion trigger` / the Mic button.
      Show the window with the tray menu ("Tampilkan"), the wake phrase, or
      `xyrion trigger`. To open the window at launch instead, turn off "Start
      hidden" in Settings -> Appearance (ui.start_hidden = false).

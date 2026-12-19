@@ -1172,14 +1172,14 @@ impl Worker {
         let spawned = thread::Builder::new()
             .name("xyrion-stt".into())
             .spawn(move || {
-                let r = crate::voice::transcribe(&shared, &paths, &voice, &samples);
+                let r = crate::voice::transcribe_detailed(&shared, &paths, &voice, &samples);
                 let _ = tx.send(r);
             });
         if spawned.is_err() {
             self.voice_failure("Transkripsi gagal", "gagal membuat thread STT");
             return;
         }
-        let text = match self.wait_result(&rx, false) {
+        let (text, stt_engine) = match self.wait_result(&rx, false) {
             None => {
                 if self.cancelled() && !self.shutdown {
                     self.mark_stopped();
@@ -1188,7 +1188,7 @@ impl Worker {
                 }
                 return;
             }
-            Some(Ok(t)) => t,
+            Some(Ok(t)) => (t.text, t.engine),
             Some(Err(e)) => {
                 if self.cancelled() || self.shutdown {
                     if !self.shutdown {
@@ -1202,8 +1202,9 @@ impl Worker {
         };
         if voice_debug {
             eprintln!(
-                "xyrion voice: transcription took {}ms (chars={})",
+                "xyrion voice: transcription took {}ms (engine={}, chars={})",
                 stt_t0.elapsed().as_millis(),
+                stt_engine,
                 text.chars().count()
             );
         }
@@ -1233,7 +1234,10 @@ impl Worker {
                 ActivityKind::Stt,
                 "Transkripsi",
                 truncate_exact(&text, 140),
-                Some(format!("durasi: {:.1} dtk\nteks: {}", duration, text)),
+                Some(format!(
+                    "durasi: {:.1} dtk\nengine: {}\nteks: {}",
+                    duration, stt_engine, text
+                )),
                 true,
             );
         });

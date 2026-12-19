@@ -28,6 +28,11 @@ pub struct SettingsUi {
     pub language_voices: Vec<(String, String)>,
     /// Text buffer mirroring `draft.workspace.sensitive_paths` (one per line).
     pub sensitive_paths: String,
+    /// Text buffer mirroring `draft.voice.stt_vocabulary` (comma/newline separated).
+    pub stt_vocab_text: String,
+    /// Per-key "show" toggles for cloud STT keys.
+    pub show_gemini_key: bool,
+    pub show_groq_key: bool,
     pub error: Option<String>,
     /// Latest transient notice: (text, is_error, timestamp).
     pub notice: Option<(String, bool, Instant)>,
@@ -44,6 +49,9 @@ impl SettingsUi {
             mcp_allow: Vec::new(),
             language_voices: Vec::new(),
             sensitive_paths: String::new(),
+            stt_vocab_text: String::new(),
+            show_gemini_key: false,
+            show_groq_key: false,
             error: None,
             notice: None,
             confirm_reset: false,
@@ -55,6 +63,7 @@ impl SettingsUi {
     /// Refresh text buffers from the draft (after load / reset).
     pub fn sync_aux(&mut self) {
         self.sensitive_paths = self.draft.workspace.sensitive_paths.join("\n");
+        self.stt_vocab_text = self.draft.voice.stt_vocabulary.join(", ");
         self.mcp_args = self
             .draft
             .mcp
@@ -104,6 +113,13 @@ impl SettingsUi {
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect();
+        self.draft.voice.stt_vocabulary = self
+            .stt_vocab_text
+            .split(['\n', ',', ';'])
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
             .map(String::from)
             .collect();
         let args = self.mcp_args.clone();
@@ -198,6 +214,40 @@ impl SettingsUi {
         d.voice.tts_speed = d.voice.tts_speed.clamp(0.25, 4.0);
         d.voice.volume = d.voice.volume.clamp(0.0, 1.0);
         d.voice.default_voice = d.voice.default_voice.trim().to_string();
+        // Cloud STT / wake engine normalization (mirrors voice.rs).
+        d.voice.stt_provider = match d.voice.stt_provider.trim().to_ascii_lowercase().as_str() {
+            "gemini" => "gemini".into(),
+            "groq" => "groq".into(),
+            "local" => "local".into(),
+            _ => "auto".into(),
+        };
+        d.voice.stt_gemini_api_key = d.voice.stt_gemini_api_key.trim().to_string();
+        d.voice.stt_groq_api_key = d.voice.stt_groq_api_key.trim().to_string();
+        d.voice.stt_gemini_model = d.voice.stt_gemini_model.trim().to_string();
+        d.voice.stt_groq_model = d.voice.stt_groq_model.trim().to_string();
+        // Dedupe vocab preserving order; cap at Gemini's 1000-term limit.
+        let mut seen_vocab: Vec<String> = Vec::new();
+        for term in d.voice.stt_vocabulary.iter() {
+            let t = term.trim();
+            if !t.is_empty() && !seen_vocab.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                seen_vocab.push(t.to_string());
+            }
+            if seen_vocab.len() >= 1000 {
+                break;
+            }
+        }
+        d.voice.stt_vocabulary = seen_vocab;
+        d.audio.wake_engine = match d.audio.wake_engine.trim().to_ascii_lowercase().as_str() {
+            "kws" => "kws".into(),
+            "whisper" => "whisper".into(),
+            _ => "auto".into(),
+        };
+        d.audio.wake_kws_threshold = if d.audio.wake_kws_threshold.is_finite() {
+            d.audio.wake_kws_threshold.clamp(0.05, 0.8)
+        } else {
+            0.20
+        };
+        d.audio.wake_kws_model_dir = d.audio.wake_kws_model_dir.trim().to_string();
         d.updates.check_interval_hours = d.updates.check_interval_hours.clamp(1, 720);
         if !matches!(
             d.updates.channel.as_str(),
@@ -1769,17 +1819,175 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             ui.add_space(10.0);
             subhead(ui, theme, ctx.t("set_voice_stt_section"));
             grid("set_voice_grid").show(ui, |ui| {
-                widgets::form_label(ui, theme, ctx.t("set_stt_model"), "");
+                // ── Cloud STT engine (Gemini → Groq → local) ─────────────
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_stt_engine"),
+                    ctx.t("set_stt_engine_hint"),
+                );
+                let provider = state.draft.voice.stt_provider.trim().to_ascii_lowercase();
+                let provider_label = match provider.as_str() {
+                    "gemini" => ctx.t("set_stt_engine_gemini"),
+                    "groq" => ctx.t("set_stt_engine_groq"),
+                    "local" => ctx.t("set_stt_engine_local"),
+                    _ => ctx.t("set_stt_engine_auto"),
+                };
+                widgets::combo(ui, theme, "set_stt_engine", 300.0, provider_label, |ui| {
+                    for (value, key) in [
+                        ("auto", "set_stt_engine_auto"),
+                        ("gemini", "set_stt_engine_gemini"),
+                        ("groq", "set_stt_engine_groq"),
+                        ("local", "set_stt_engine_local"),
+                    ] {
+                        ui.selectable_value(
+                            &mut state.draft.voice.stt_provider,
+                            value.to_string(),
+                            RichText::new(ctx.t(key)).size(12.5).color(theme.text),
+                        );
+                    }
+                });
+                ui.end_row();
+
+                // Gemini key (masked, optional show).
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_stt_gemini_key"),
+                    ctx.t("set_stt_gemini_key_hint"),
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if state.show_gemini_key {
+                        text_field(
+                            ui,
+                            theme,
+                            &mut state.draft.voice.stt_gemini_api_key,
+                            "AIza… (or env GEMINI_API_KEY)",
+                            300.0,
+                        );
+                    } else {
+                        widgets::password_input(
+                            ui,
+                            theme,
+                            &mut state.draft.voice.stt_gemini_api_key,
+                            "AIza… (or env GEMINI_API_KEY)",
+                            300.0,
+                        );
+                    }
+                    let toggle_key = if state.show_gemini_key {
+                        "set_hide_key"
+                    } else {
+                        "set_show_key"
+                    };
+                    ui.checkbox(
+                        &mut state.show_gemini_key,
+                        RichText::new(ctx.t(toggle_key))
+                            .size(11.5)
+                            .color(theme.muted),
+                    );
+                });
+                ui.end_row();
+
+                widgets::form_label(ui, theme, ctx.t("set_stt_gemini_model"), "");
+                text_field(
+                    ui,
+                    theme,
+                    &mut state.draft.voice.stt_gemini_model,
+                    "gemini-transcribe-1",
+                    300.0,
+                );
+                ui.end_row();
+
+                // Groq key (masked, optional show).
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_stt_groq_key"),
+                    ctx.t("set_stt_groq_key_hint"),
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if state.show_groq_key {
+                        text_field(
+                            ui,
+                            theme,
+                            &mut state.draft.voice.stt_groq_api_key,
+                            "gsk_… (or env GROQ_API_KEY)",
+                            300.0,
+                        );
+                    } else {
+                        widgets::password_input(
+                            ui,
+                            theme,
+                            &mut state.draft.voice.stt_groq_api_key,
+                            "gsk_… (or env GROQ_API_KEY)",
+                            300.0,
+                        );
+                    }
+                    let toggle_key = if state.show_groq_key {
+                        "set_hide_key"
+                    } else {
+                        "set_show_key"
+                    };
+                    ui.checkbox(
+                        &mut state.show_groq_key,
+                        RichText::new(ctx.t(toggle_key))
+                            .size(11.5)
+                            .color(theme.muted),
+                    );
+                });
+                ui.end_row();
+
+                widgets::form_label(ui, theme, ctx.t("set_stt_groq_model"), "");
+                text_field(
+                    ui,
+                    theme,
+                    &mut state.draft.voice.stt_groq_model,
+                    "whisper-large-v3",
+                    300.0,
+                );
+                ui.end_row();
+
+                // Custom vocabulary (Gemini custom_vocabulary / Groq prompt).
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_stt_vocabulary"),
+                    ctx.t("set_stt_vocabulary_hint"),
+                );
+                ui.add(
+                    TextEdit::multiline(&mut state.stt_vocab_text)
+                        .desired_width(430.0)
+                        .desired_rows(3)
+                        .font(egui::FontId::new(12.0, egui::FontFamily::Monospace))
+                        .margin(Margin::symmetric(9, 7))
+                        .text_color(theme.text),
+                );
+                ui.end_row();
+
+                // ── Local Whisper fallback ───────────────────────────────
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_stt_model"),
+                    ctx.t("set_stt_model_hint"),
+                );
                 text_field(
                     ui,
                     theme,
                     &mut state.draft.voice.stt_model,
-                    "~/.local/share/xyrion/models/ggml-small-q5_0.bin",
+                    "~/.local/share/xyrion/models/ggml-small-q5_1.bin",
                     430.0,
                 );
                 ui.end_row();
 
-                widgets::form_label(ui, theme, ctx.t("set_stt_language"), "");
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_stt_language"),
+                    ctx.t("set_stt_language_hint"),
+                );
                 let stt_lang_label = match state.draft.voice.stt_language.as_str() {
                     "id" => ctx.t("lang_id"),
                     "en" => ctx.t("lang_en"),
@@ -1800,7 +2008,12 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 });
                 ui.end_row();
 
-                widgets::form_label(ui, theme, ctx.t("set_stt_initial_prompt"), "");
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_stt_initial_prompt"),
+                    ctx.t("set_stt_initial_prompt_hint"),
+                );
                 text_field(
                     ui,
                     theme,
@@ -1810,6 +2023,8 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 );
                 ui.end_row();
             });
+            ui.add_space(4.0);
+            hint_text(ui, theme, ctx.t("set_stt_cloud_hint"));
 
             // ── Speech output tuning (TTS) ───────────────────────────────
             ui.add_space(8.0);
@@ -1951,6 +2166,40 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 );
                 ui.end_row();
 
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_wake_engine"),
+                    ctx.t("set_wake_engine_hint"),
+                );
+                let wake_engine = state.draft.audio.wake_engine.trim().to_ascii_lowercase();
+                let wake_engine_label = match wake_engine.as_str() {
+                    "kws" => ctx.t("set_wake_engine_kws"),
+                    "whisper" => ctx.t("set_wake_engine_whisper"),
+                    _ => ctx.t("set_wake_engine_auto"),
+                };
+                widgets::combo(
+                    ui,
+                    theme,
+                    "set_wake_engine",
+                    300.0,
+                    wake_engine_label,
+                    |ui| {
+                        for (value, key) in [
+                            ("auto", "set_wake_engine_auto"),
+                            ("kws", "set_wake_engine_kws"),
+                            ("whisper", "set_wake_engine_whisper"),
+                        ] {
+                            ui.selectable_value(
+                                &mut state.draft.audio.wake_engine,
+                                value.to_string(),
+                                RichText::new(ctx.t(key)).size(12.5).color(theme.text),
+                            );
+                        }
+                    },
+                );
+                ui.end_row();
+
                 widgets::form_label(ui, theme, ctx.t("set_wake_phrase"), "");
                 text_field(
                     ui,
@@ -1961,7 +2210,25 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 );
                 ui.end_row();
 
-                widgets::form_label(ui, theme, ctx.t("set_wake_model"), "");
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_wake_kws_threshold"),
+                    ctx.t("set_wake_kws_threshold_hint"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut state.draft.audio.wake_kws_threshold, 0.05..=0.8)
+                        .fixed_decimals(2)
+                        .show_value(true),
+                );
+                ui.end_row();
+
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_wake_model"),
+                    ctx.t("set_wake_model_hint"),
+                );
                 text_field(
                     ui,
                     theme,
@@ -1976,6 +2243,21 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                     egui::Slider::new(&mut state.draft.audio.wake_threshold, 0.05..=1.0)
                         .fixed_decimals(2)
                         .show_value(true),
+                );
+                ui.end_row();
+
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_wake_kws_model_dir"),
+                    ctx.t("set_wake_kws_model_dir_hint"),
+                );
+                text_field(
+                    ui,
+                    theme,
+                    &mut state.draft.audio.wake_kws_model_dir,
+                    "~/.local/share/xyrion/models/kws",
+                    430.0,
                 );
                 ui.end_row();
             });
@@ -2748,6 +3030,54 @@ mod tests {
         assert_eq!(
             s.draft.llm.request_timeout_s,
             crate::config::MAX_REQUEST_TIMEOUT_S
+        );
+
+        // Cloud STT / wake engine normalization: unknown engines fall back to
+        // auto, vocabulary is trimmed/deduped (case-insensitive) and capped
+        // later by Gemini's 1000-term limit, thresholds clamp to sane bounds.
+        s.draft.voice.stt_provider = " Gemini ".into();
+        s.draft.audio.wake_engine = "kws".into();
+        // The UI edits the text buffer; normalize() writes it back into the
+        // config vec, trims, dedupes case-insensitively and skips blanks.
+        s.stt_vocab_text = " Xyrion , xyrion, , UAA009, Har 201 ".into();
+        s.draft.audio.wake_kws_threshold = 9.0;
+        s.normalize();
+        assert_eq!(s.draft.voice.stt_provider, "gemini");
+        assert_eq!(s.draft.audio.wake_engine, "kws");
+        assert_eq!(
+            s.draft.voice.stt_vocabulary,
+            vec![
+                "Xyrion".to_string(),
+                "UAA009".to_string(),
+                "Har 201".to_string()
+            ]
+        );
+        assert!((s.draft.audio.wake_kws_threshold - 0.8).abs() < 1e-6);
+
+        s.draft.voice.stt_provider = "bogus".into();
+        s.draft.audio.wake_engine = "nope".into();
+        s.draft.audio.wake_kws_threshold = 0.0;
+        s.stt_vocab_text = "   ".into();
+        s.normalize();
+        assert_eq!(s.draft.voice.stt_provider, "auto");
+        assert_eq!(s.draft.audio.wake_engine, "auto");
+        assert!((s.draft.audio.wake_kws_threshold - 0.05).abs() < 1e-6);
+        assert!(s.draft.voice.stt_vocabulary.is_empty());
+        s.draft.audio.wake_kws_threshold = f32::NAN;
+        s.normalize();
+        assert!((s.draft.audio.wake_kws_threshold - 0.20).abs() < 1e-6);
+
+        // Settings text buffers round-trip into the config fields.
+        s.stt_vocab_text = "G2-20, Kealmatan\nUAA009; Xyrion".into();
+        s.normalize();
+        assert_eq!(
+            s.draft.voice.stt_vocabulary,
+            vec![
+                "G2-20".to_string(),
+                "Kealmatan".to_string(),
+                "UAA009".to_string(),
+                "Xyrion".to_string()
+            ]
         );
     }
 }
