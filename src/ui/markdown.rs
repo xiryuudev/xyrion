@@ -113,11 +113,55 @@ impl Default for MarkdownCache {
     }
 }
 
+/// Host callback for inline Markdown images (`![alt](source)`).
+///
+/// Implemented by `ui::media::MediaUi`: it resolves local paths/URLs, loads
+/// the image in the background and draws it fit-to-width. Returning `false`
+/// makes the renderer fall back to the classic `[image: alt]` placeholder.
+pub trait InlineMediaHost {
+    fn inline_image(
+        &mut self,
+        ui: &mut Ui,
+        source: &str,
+        alt: &str,
+        max_width: f32,
+        mctx: &crate::media::MediaCtx,
+    ) -> bool;
+}
+
 /// Render CommonMark/GFM markdown into the current `ui`. `accent` is the theme
 /// accent colour (used for links, list markers and blockquote bars).
+///
+/// Inline images are shown as the classic `[image: alt]` placeholder; use
+/// [`render_with_media`] to render real images.
 pub fn render(ui: &mut Ui, markdown: &str, cache: &mut MarkdownCache, accent: egui::Color32) {
     let blocks = parse_document(markdown);
-    let mut renderer = Renderer { cache, accent };
+    let mut renderer = Renderer {
+        cache,
+        accent,
+        media: None,
+        mctx: None,
+    };
+    renderer.blocks(ui, &blocks);
+}
+
+/// Like [`render`], but inline images (`![alt](path-or-url)`) are passed to
+/// `media` (which loads and draws them). Fallback placeholder on `false`.
+pub fn render_with_media(
+    ui: &mut Ui,
+    markdown: &str,
+    cache: &mut MarkdownCache,
+    accent: egui::Color32,
+    media: &mut dyn InlineMediaHost,
+    mctx: &crate::media::MediaCtx,
+) {
+    let blocks = parse_document(markdown);
+    let mut renderer = Renderer {
+        cache,
+        accent,
+        media: Some(media),
+        mctx: Some(mctx),
+    };
     renderer.blocks(ui, &blocks);
 }
 
@@ -154,7 +198,7 @@ enum Inline {
     Code(String),
     SoftBreak,
     HardBreak,
-    Image(String),
+    Image { alt: String, url: String },
     Task(bool),
     Emphasis(Vec<Inline>),
     Strong(Vec<Inline>),
@@ -465,13 +509,14 @@ fn parse_inlines(events: &[Event<'_>], idx: &mut usize, depth: usize) -> Vec<Inl
                 eat_end(events, idx);
                 out.push(Inline::Link { url, children });
             }
-            Event::Start(Tag::Image { .. }) => {
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                let url = dest_url.to_string();
                 *idx += 1;
                 let children = parse_inlines(events, idx, depth + 1);
                 eat_end(events, idx);
                 let mut alt = String::new();
                 flatten_text(&children, &mut alt);
-                out.push(Inline::Image(alt));
+                out.push(Inline::Image { alt, url });
             }
             Event::Start(_) | Event::End(_) | Event::Rule => break,
         }
@@ -483,7 +528,7 @@ fn flatten_text(inlines: &[Inline], out: &mut String) {
     for inline in inlines {
         match inline {
             Inline::Text(text) | Inline::Code(text) => out.push_str(text),
-            Inline::Image(alt) => out.push_str(alt),
+            Inline::Image { alt, .. } => out.push_str(alt),
             Inline::Task(done) => out.push_str(if *done { "[x] " } else { "[ ] " }),
             Inline::SoftBreak | Inline::HardBreak => out.push(' '),
             Inline::Emphasis(children) | Inline::Strong(children) | Inline::Strike(children) => {
@@ -696,7 +741,7 @@ fn push_inlines(
                     });
                 }
             }
-            Inline::Image(alt) => {
+            Inline::Image { alt, .. } => {
                 let label = if alt.trim().is_empty() {
                     "[image]".to_string()
                 } else {
@@ -951,6 +996,8 @@ fn table_link_at<'a>(
 struct Renderer<'a> {
     cache: &'a mut MarkdownCache,
     accent: Color32,
+    media: Option<&'a mut dyn InlineMediaHost>,
+    mctx: Option<&'a crate::media::MediaCtx>,
 }
 
 impl<'a> Renderer<'a> {
@@ -1022,6 +1069,10 @@ impl<'a> Renderer<'a> {
     }
 
     fn paragraph(&mut self, ui: &mut Ui, inlines: &[Inline]) {
+        if inlines.iter().any(|i| matches!(i, Inline::Image { .. })) {
+            self.paragraph_with_media(ui, inlines);
+            return;
+        }
         let width = avail_width(ui);
         let (job, links) = build_inline_job(
             inlines,
@@ -1033,6 +1084,54 @@ impl<'a> Renderer<'a> {
             Align::LEFT,
         );
         render_inline_job(ui, job, &links, false);
+    }
+
+    /// Paragraph that contains one or more `![alt](source)` images: text runs
+    /// render as normal labels, each image is drawn (fit-to-width) on its own
+    /// line by the media host. Without a host (or when the host declines), the
+    /// classic `[image: alt]` placeholder is kept.
+    fn paragraph_with_media(&mut self, ui: &mut Ui, inlines: &[Inline]) {
+        let accent = self.accent;
+        let width = avail_width(ui);
+        let mut chunk: Vec<Inline> = Vec::new();
+        let flush_chunk = |ui: &mut Ui, chunk: &mut Vec<Inline>| {
+            let has_content = chunk.iter().any(|i| match i {
+                Inline::Text(t) => !t.trim().is_empty(),
+                Inline::SoftBreak | Inline::HardBreak => false,
+                Inline::Image { .. } => false,
+                _ => true,
+            });
+            if has_content {
+                let (job, links) =
+                    build_inline_job(chunk, BODY_SIZE, TEXT, accent, width, false, Align::LEFT);
+                render_inline_job(ui, job, &links, false);
+            }
+            chunk.clear();
+        };
+        for inline in inlines {
+            match inline {
+                Inline::Image { alt, url } => {
+                    // Drop whitespace-only text runs around images so the image
+                    // starts at the left margin.
+                    flush_chunk(ui, &mut chunk);
+                    let rendered = match (self.media.as_deref_mut(), self.mctx) {
+                        (Some(host), Some(mctx)) => host.inline_image(ui, url, alt, width, mctx),
+                        _ => false,
+                    };
+                    if !rendered {
+                        let label = if alt.trim().is_empty() {
+                            "[image]".to_string()
+                        } else {
+                            format!("[image: {}]", alt.trim())
+                        };
+                        ui.label(RichText::new(label).size(BODY_SIZE).color(MUTED));
+                    }
+                    ui.add_space(4.0);
+                }
+                other => chunk.push(other.clone()),
+            }
+        }
+        flush_chunk(ui, &mut chunk);
     }
 
     fn quote(&mut self, ui: &mut Ui, blocks: &[Block]) {

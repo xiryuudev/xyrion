@@ -16,14 +16,23 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 
-use crate::state::{Artifact, Shared};
+use crate::media::MediaCtx;
+use crate::state::{Artifact, BackendMsg, BackendTx, Shared};
 use crate::ui::markdown::{self, MarkdownCache};
+use crate::ui::media::MediaUi;
 use crate::ui::theme::{self, Theme};
 
-/// Fixed logical size of an artifact window. Chosen so four windows fit in a
-/// 2×2 grid on a 1536×864 logical desktop (1920×1080 @ 1.25 scale).
+/// Fixed logical size of a Markdown artifact window. Chosen so four windows
+/// fit in a 2×2 grid on a 1536×864 logical desktop (1920×1080 @ 1.25 scale).
 const ARTIFACT_W: f32 = 700.0;
 const ARTIFACT_H: f32 = 420.0;
+/// Default logical size of a media artifact window. Media windows are
+/// resizable (and centered/fitted into the available output on niri); the
+/// text artifacts stay fixed-size so several can float side by side.
+const MEDIA_W: f32 = 900.0;
+const MEDIA_H: f32 = 640.0;
+const MEDIA_MIN_W: f32 = 520.0;
+const MEDIA_MIN_H: f32 = 380.0;
 /// Minimum space between an artifact and the screen edges / other windows.
 const PLACE_MARGIN: f32 = 8.0;
 const PLACE_GAP: f32 = 8.0;
@@ -47,6 +56,9 @@ impl ArtifactWindows {
         shared: &Shared,
         artifacts: &[Artifact],
         theme: &Theme,
+        media_ui: &mut MediaUi,
+        mctx: &MediaCtx,
+        tx: &BackendTx,
     ) {
         // Drop caches of artifacts that are no longer present or were closed.
         let live: HashSet<u64> = artifacts
@@ -65,17 +77,37 @@ impl ArtifactWindows {
             let viewport_id = egui::ViewportId::from_hash_of(format!("xyrion-artifact-{}", art.id));
             let short_title = shorten_title(&art.title);
             let title = format!("Xyrion — {short_title}");
-            let builder = egui::ViewportBuilder::default()
+            let is_media = art.media.is_some();
+            let mut builder = egui::ViewportBuilder::default()
                 .with_title(title.clone())
                 .with_app_id("xyrion")
                 .with_icon(crate::ui::icon::app_icon())
-                .with_inner_size([ARTIFACT_W, ARTIFACT_H])
-                .with_min_inner_size([ARTIFACT_W, ARTIFACT_H])
-                .with_max_inner_size([ARTIFACT_W, ARTIFACT_H])
-                .with_resizable(false)
                 .with_decorations(false);
+            if is_media {
+                // Media previews get a larger, user-resizable window; on niri
+                // the placement helper moves the window into the floating
+                // layout first so it behaves like the text artifacts.
+                builder = builder
+                    .with_inner_size([MEDIA_W, MEDIA_H])
+                    .with_min_inner_size([MEDIA_MIN_W, MEDIA_MIN_H])
+                    .with_resizable(true);
+            } else {
+                builder = builder
+                    .with_inner_size([ARTIFACT_W, ARTIFACT_H])
+                    .with_min_inner_size([ARTIFACT_W, ARTIFACT_H])
+                    .with_max_inner_size([ARTIFACT_W, ARTIFACT_H])
+                    .with_resizable(false);
+            }
             let mut close_requested = false;
+            let mut dropped_sources: Vec<String> = Vec::new();
             ctx.show_viewport_immediate(viewport_id, builder, |vctx, _class| {
+                // Drag & drop of media files onto this artifact window opens a
+                // new preview window for them (handled after the frame).
+                vctx.input(|i| {
+                    for f in &i.raw.dropped_files {
+                        dropped_sources.push(f.path().to_string_lossy().to_string());
+                    }
+                });
                 if vctx.input(|i| i.viewport().close_requested())
                     || vctx.input(|i| i.key_pressed(egui::Key::Escape))
                 {
@@ -141,19 +173,31 @@ impl ArtifactWindows {
                             .fill(theme.bg)
                             .inner_margin(egui::Margin::symmetric(18, 14))
                             .show(ui, |ui| {
-                                egui::ScrollArea::vertical()
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        markdown::render(
-                                            ui,
-                                            &art.content,
-                                            cache,
-                                            theme.accent_bright,
-                                        );
-                                    });
+                                if art.media.is_some() {
+                                    media_ui.show_artifact(ui, art, mctx);
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            markdown::render_with_media(
+                                                ui,
+                                                &art.content,
+                                                cache,
+                                                theme.accent_bright,
+                                                media_ui,
+                                                mctx,
+                                            );
+                                        });
+                                }
                             });
                     });
             });
+            if !dropped_sources.is_empty() {
+                let _ = tx.send(BackendMsg::OpenMedia {
+                    title: None,
+                    sources: dropped_sources,
+                });
+            }
             if close_requested {
                 if let Ok(mut guard) = shared.lock() {
                     if let Some(found) = guard.artifacts.iter_mut().find(|a| a.id == art.id) {
@@ -161,7 +205,7 @@ impl ArtifactWindows {
                     }
                 }
             } else if self.placement_started.insert(art.id) {
-                spawn_niri_placement(art.id, title);
+                spawn_niri_placement(art.id, title, is_media);
             }
         }
     }
@@ -194,24 +238,28 @@ fn niri_available() -> bool {
     std::env::var_os("NIRI_SOCKET").is_some()
 }
 
-fn spawn_niri_placement(artifact_id: u64, title: String) {
+fn spawn_niri_placement(artifact_id: u64, title: String, allow_tiled: bool) {
     if !niri_available() {
         return;
     }
     let _ = std::thread::Builder::new()
         .name("xyrion-artifact-place".into())
-        .spawn(move || match place_artifact_on_niri(artifact_id, &title) {
-            Ok((x, y)) => {
-                if debug_enabled() {
-                    eprintln!("xyrion artifact {artifact_id}: placed at screen ({x:.1}, {y:.1})");
+        .spawn(
+            move || match place_artifact_on_niri(artifact_id, &title, allow_tiled) {
+                Ok((x, y)) => {
+                    if debug_enabled() {
+                        eprintln!(
+                            "xyrion artifact {artifact_id}: placed at screen ({x:.1}, {y:.1})"
+                        );
+                    }
                 }
-            }
-            Err(e) => {
-                if debug_enabled() {
-                    eprintln!("xyrion artifact {artifact_id}: niri placement skipped: {e}");
+                Err(e) => {
+                    if debug_enabled() {
+                        eprintln!("xyrion artifact {artifact_id}: niri placement skipped: {e}");
+                    }
                 }
-            }
-        });
+            },
+        );
 }
 
 /// Center a fixed-size auxiliary window (used by the compact-mode input
@@ -235,7 +283,7 @@ pub(crate) fn spawn_niri_center_window(title: String, w: f32, h: f32) {
 fn place_center_on_niri(title: &str, w: f32, h: f32) -> Result<(f32, f32), String> {
     let deadline = Instant::now() + Duration::from_millis(3_000);
     let wid = loop {
-        if let Some(id) = claim_niri_window(title) {
+        if let Some(id) = claim_niri_window(title, true) {
             break id;
         }
         if Instant::now() >= deadline {
@@ -328,20 +376,76 @@ fn is_xyrion_title(title: &str) -> bool {
     title == "Xyrion" || title.starts_with("Xyrion — ") || title.starts_with("Xyrion - ")
 }
 
-fn claim_niri_window(title: &str) -> Option<i64> {
+fn claim_niri_window(title: &str, allow_tiled: bool) -> Option<i64> {
     let windows = niri_windows()?;
     let claimed = CLAIMED_WINDOWS.get_or_init(|| Mutex::new(HashSet::new()));
     let mut guard = claimed.lock().unwrap_or_else(|p| p.into_inner());
     for w in &windows {
-        if w.get("title").and_then(|t| t.as_str()) == Some(title) && window_is_floating(w) {
-            if let Some(id) = w.get("id").and_then(|v| v.as_i64()) {
-                if guard.insert(id) {
-                    return Some(id);
-                }
+        if w.get("title").and_then(|t| t.as_str()) != Some(title) {
+            continue;
+        }
+        let Some(id) = w.get("id").and_then(|v| v.as_i64()) else {
+            continue;
+        };
+        if window_is_floating(w) {
+            if guard.insert(id) {
+                return Some(id);
             }
+            continue;
+        }
+        if allow_tiled {
+            // Resizable media windows are tiled by niri by default; move them
+            // into the floating layout before placing them. Claims the id so
+            // a concurrent helper cannot grab the same window.
+            if !guard.insert(id) {
+                continue;
+            }
+            if niri_move_to_floating(id) {
+                // Give niri a moment to finish the layout transition; the
+                // placement code re-reads the actual floating rect afterwards.
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if niri_windows()
+                        .map(|ws| {
+                            ws.iter().any(|x| {
+                                x.get("id").and_then(|v| v.as_i64()) == Some(id)
+                                    && window_is_floating(x)
+                            })
+                        })
+                        .unwrap_or(false)
+                    {
+                        return Some(id);
+                    }
+                }
+                return Some(id);
+            }
+            guard.remove(&id);
         }
     }
     None
+}
+
+/// Resize a floating niri window (used for resizable media artifacts whose
+/// initial size was overridden by the tiling layout before they were floated).
+fn niri_set_window_size(id: i64, w: i64, h: i64) {
+    let id_s = id.to_string();
+    let w_s = w.to_string();
+    let h_s = h.to_string();
+    let _ = Command::new("niri")
+        .args(["msg", "action", "set-window-width", "--id", &id_s, &w_s])
+        .status();
+    let _ = Command::new("niri")
+        .args(["msg", "action", "set-window-height", "--id", &id_s, &h_s])
+        .status();
+}
+
+fn niri_move_to_floating(id: i64) -> bool {
+    let id_s = id.to_string();
+    Command::new("niri")
+        .args(["msg", "action", "move-window-to-floating", "--id", &id_s])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 fn niri_move_window(id: i64, x: i64, y: i64) -> bool {
@@ -368,11 +472,16 @@ fn niri_move_window(id: i64, x: i64, y: i64) -> bool {
 /// Find the new artifact window, measure niri's workspace-view offset and the
 /// screen size, pick a random non-overlapping position and move the window.
 /// Returns the final reported top-left position.
-fn place_artifact_on_niri(artifact_id: u64, title: &str) -> Result<(f32, f32), String> {
-    // 1) Wait until niri reports the new window as floating.
+fn place_artifact_on_niri(
+    artifact_id: u64,
+    title: &str,
+    allow_tiled: bool,
+) -> Result<(f32, f32), String> {
+    // 1) Wait until niri reports the new window; resizable media windows are
+    //    moved into the floating layout first.
     let deadline = Instant::now() + Duration::from_millis(3_000);
     let wid = loop {
-        if let Some(id) = claim_niri_window(title) {
+        if let Some(id) = claim_niri_window(title, allow_tiled) {
             break id;
         }
         if Instant::now() >= deadline {
@@ -380,6 +489,14 @@ fn place_artifact_on_niri(artifact_id: u64, title: &str) -> Result<(f32, f32), S
         }
         std::thread::sleep(Duration::from_millis(80));
     };
+
+    // 1b) A resizable media window is tiled by niri at first, so moving it to
+    //     the floating layout keeps the tile size (e.g. 720x832). Restore the
+    //     intended media size before measuring/placing it.
+    if allow_tiled {
+        niri_set_window_size(wid, MEDIA_W.round() as i64, MEDIA_H.round() as i64);
+        std::thread::sleep(Duration::from_millis(280));
+    }
 
     // 2) Move to (0, 0) to learn niri's workspace-view offset (left panel/bar
     //    exclusive zones shift the reported coordinates), then read it back.

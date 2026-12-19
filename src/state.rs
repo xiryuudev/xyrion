@@ -393,8 +393,12 @@ pub struct VoiceOption {
 pub struct Artifact {
     pub id: u64,
     pub title: String,
-    /// Markdown content; fenced ```mermaid blocks are rendered as diagrams.
+    /// Markdown content (for Markdown artifacts); fenced ```mermaid blocks are
+    /// rendered as diagrams. Empty for pure media artifacts.
     pub content: String,
+    /// Media preview (single image/audio/video/PDF/Office/text or a gallery).
+    /// `Some` switches the artifact window to the resizable media viewer.
+    pub media: Option<crate::media::MediaSpec>,
     pub created: String,
     pub closed: bool,
 }
@@ -469,6 +473,12 @@ pub enum BackendMsg {
     InstallUpdate,
     /// Sent by the wake-word listener thread.
     WakeDetected,
+    /// Open a media preview artifact from the UI (drag & drop, inline image
+    /// click, gallery button). `sources` are local paths or http(s) URLs.
+    OpenMedia {
+        title: Option<String>,
+        sources: Vec<String>,
+    },
     Shutdown,
 }
 
@@ -640,10 +650,33 @@ impl SharedState {
             id,
             title: title.into(),
             content: content.into(),
+            media: None,
             created: Self::now_time(),
             closed: false,
         });
         // Keep the last 50 artifacts in memory.
+        if self.artifacts.len() > 50 {
+            let excess = self.artifacts.len() - 50;
+            self.artifacts.drain(0..excess);
+        }
+        id
+    }
+
+    /// Add a media-preview artifact (single item or gallery). Returns its id.
+    pub fn add_media_artifact(
+        &mut self,
+        title: impl Into<String>,
+        spec: crate::media::MediaSpec,
+    ) -> u64 {
+        let id = self.next_id();
+        self.artifacts.push(Artifact {
+            id,
+            title: title.into(),
+            content: String::new(),
+            media: Some(spec),
+            created: Self::now_time(),
+            closed: false,
+        });
         if self.artifacts.len() > 50 {
             let excess = self.artifacts.len() - 50;
             self.artifacts.drain(0..excess);

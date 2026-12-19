@@ -529,6 +529,7 @@ impl Worker {
             BackendMsg::CheckUpdate => self.start_update_check(true),
             BackendMsg::InstallUpdate => self.handle_install_update(),
             BackendMsg::WakeDetected => self.handle_wake_detected(),
+            BackendMsg::OpenMedia { title, sources } => self.handle_open_media(title, sources),
             BackendMsg::Shutdown => {
                 self.cancel.store(true, Ordering::SeqCst);
                 self.shutdown = true;
@@ -913,6 +914,35 @@ impl Worker {
 
     fn bump_window_show_request(&mut self) {
         crate::state::with_shared(&self.shared, |s| s.window_show_request += 1);
+    }
+
+    /// Open a media preview artifact requested by the UI (drag & drop, inline
+    /// image click, gallery button). Media files stay display-only: the same
+    /// sensitive-path guard as `tampilkan` applies via `media::build_spec`.
+    fn handle_open_media(&mut self, title: Option<String>, sources: Vec<String>) {
+        if sources.is_empty() {
+            return;
+        }
+        let cfg = crate::state::with_shared(&self.shared, |s| s.config.clone());
+        let mctx = crate::media::MediaCtx::from_config(&self.paths, &cfg);
+        match crate::media::build_spec(&sources, None, &mctx) {
+            Ok(spec) => {
+                let title = title
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| spec.first_title())
+                    .unwrap_or_else(|| "Media".into());
+                let label = title.clone();
+                crate::state::with_shared(&self.shared, |s| {
+                    s.add_media_artifact(title, spec);
+                    s.toast(format!("Jendela media: {label}"), false);
+                });
+            }
+            Err(e) => {
+                crate::state::with_shared(&self.shared, |s| {
+                    s.toast(format!("Media gagal dibuka: {}", e.message), true)
+                });
+            }
+        }
     }
 
     fn handle_wake_detected(&mut self) {

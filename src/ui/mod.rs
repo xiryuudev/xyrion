@@ -16,6 +16,7 @@ pub mod icon;
 pub mod inbox;
 pub mod input;
 pub mod markdown;
+pub mod media;
 pub mod memory;
 pub mod orb;
 pub mod overlay;
@@ -426,6 +427,7 @@ pub struct App {
     minimized_prev: bool,
     artifacts: artifacts::ArtifactWindows,
     input_ui: input::InputUi,
+    media_ui: media::MediaUi,
     last_input_request: u64,
 }
 
@@ -508,6 +510,7 @@ impl App {
             minimized_prev: false,
             artifacts: artifacts::ArtifactWindows::default(),
             input_ui: input::InputUi::default(),
+            media_ui: media::MediaUi::new(),
             last_input_request: 0,
         }
     }
@@ -618,9 +621,28 @@ impl eframe::App for App {
         let snap = Snapshot::capture(&self.shared, self.expanded, self.tab);
         let lang = resolve(&snap.config.ui.language);
         let theme = Theme::from_config(&snap.config.ui);
+        let mctx = crate::media::MediaCtx::from_config(&self.paths, &snap.config);
+        self.media_ui.set_lang(lang);
         if self.applied_accent != snap.config.ui.accent {
             theme.apply(&ctx);
             self.applied_accent = snap.config.ui.accent.clone();
+        }
+
+        // Drag & drop anywhere on the main window: open a media preview for
+        // the dropped files (multiple files become a gallery). Drops on an
+        // artifact viewport are handled inside `ArtifactWindows::show`.
+        let dropped: Vec<String> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_string_lossy().to_string())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let _ = self.tx.send(BackendMsg::OpenMedia {
+                title: None,
+                sources: dropped,
+            });
         }
 
         // ── Tray actions, hide/show requests and close handling ──────────
@@ -771,7 +793,14 @@ impl eframe::App for App {
                             bottom: 12,
                         }))
                         .show(ui, |ui| match self.tab {
-                            Tab::Chat => chat::show(ui, &c, &mut self.chat, &mut self.input_ui),
+                            Tab::Chat => chat::show(
+                                ui,
+                                &c,
+                                &mut self.chat,
+                                &mut self.input_ui,
+                                &mut self.media_ui,
+                                &mctx,
+                            ),
                             Tab::Activity => activity::show(ui, &c, &mut self.activity),
                             Tab::Skills => skills::show(ui, &c, &mut self.skills),
                             Tab::Diff => diff::show(ui, &c),
@@ -802,8 +831,22 @@ impl eframe::App for App {
         if hide_request.get() {
             self.hide_to_tray(&ctx);
         }
-        self.artifacts
-            .show(&ctx, &self.shared, &snap.artifacts, &theme);
+        self.artifacts.show(
+            &ctx,
+            &self.shared,
+            &snap.artifacts,
+            &theme,
+            &mut self.media_ui,
+            &mctx,
+            &self.tx,
+        );
+        // Inline chat image / gallery click → open a real media artifact window.
+        for req in self.media_ui.take_open_requests() {
+            let _ = self.tx.send(BackendMsg::OpenMedia {
+                title: req.title,
+                sources: req.sources,
+            });
+        }
         drop(theme);
         drop(snap);
         self.handle_screenshot(&ctx);
@@ -823,6 +866,14 @@ impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // Match the shader / theme background (#05090f) in sRGB gamma space.
         [5.0 / 255.0, 9.0 / 255.0, 15.0 / 255.0, 1.0]
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Stop any audio/video player owned by the media viewer when the app
+        // exits (cpal streams / libmpv contexts must not outlive the UI).
+        self.media_ui.stop_all();
     }
 }
 

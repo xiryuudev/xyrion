@@ -2372,3 +2372,449 @@ fn worker_tanya_user_answers_and_cancel() {
     let _ = responder.join();
     shutdown(&tx, &root);
 }
+
+// ── tampilkan & OpenMedia: media preview, gallery, Markdown & errors ───────
+
+#[test]
+fn worker_tampilkan_auto_detects_media_artifact() {
+    use crate::media::MediaKind;
+    use std::sync::Mutex;
+
+    let (paths, root) = temp_paths("tampilkan-media");
+    // WebP bytes in a file named .jpg: auto-detection must look at content.
+    let img = root.join("wallpaper.jpg");
+    fs::write(&img, b"RIFF\x24\x00\x00\x00WEBPVP8 \x00\x00\x00\x00").expect("tulis fixture gambar");
+    let img_path = img.to_string_lossy().to_string();
+
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen2 = seen.clone();
+    let server = MockServer::start(move |req| {
+        if has_tool_result(req) {
+            let tr = tool_results(req).join("\n");
+            seen2.lock().unwrap().push(tr);
+            return mock_final("Wallpaper sudah dibuka di jendela media.");
+        }
+        mock_tool(
+            "call_wallpaper",
+            "tampilkan",
+            &json!({ "title": "Wallpaper", "content": img_path }),
+        )
+    });
+    let cfg = test_config(server.port);
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+
+    assert!(
+        send_and_wait(&shared, &tx, "tampilkan wallpaper", 2),
+        "turn tampilkan media gagal"
+    );
+    let (conv, artifacts, activity) = with_shared(&shared, |s| {
+        (
+            s.conversation.clone(),
+            s.artifacts.clone(),
+            s.activity.clone(),
+        )
+    });
+    assert_eq!(
+        conv.last().unwrap().text,
+        "Wallpaper sudah dibuka di jendela media."
+    );
+    assert_eq!(conv.last().unwrap().steps, vec!["tampilkan".to_string()]);
+    assert_eq!(artifacts.len(), 1, "artifact media tidak dibuat");
+    let art = &artifacts[0];
+    assert_eq!(art.title, "Wallpaper");
+    assert!(
+        art.content.is_empty(),
+        "artifact media harus ber-content kosong, dapat: {:?}",
+        art.content
+    );
+    let spec = art.media.as_ref().expect("artifact harus punya MediaSpec");
+    assert_eq!(spec.len(), 1, "harus satu item media");
+    assert_eq!(
+        spec.items[0].kind,
+        MediaKind::Image,
+        "WebP bernama .jpg harus terdeteksi Image"
+    );
+    assert_eq!(
+        spec.items[0].source,
+        fs::canonicalize(&img).unwrap().to_string_lossy()
+    );
+
+    // The LLM sees the classic success message...
+    let tool_msgs = seen.lock().unwrap().clone();
+    assert_eq!(tool_msgs.len(), 1, "tool result tidak terkirim ke LLM");
+    assert!(
+        tool_msgs[0].contains("Ditampilkan di jendela: Wallpaper"),
+        "tool result={}",
+        tool_msgs[0]
+    );
+    // ...and Activity records the media summary with item count + kinds.
+    let act = activity
+        .iter()
+        .rev()
+        .find(|a| a.title == "tampilkan")
+        .expect("activity tampilkan tidak ada");
+    assert!(act.ok, "activity tampilkan harus ok: {}", act.summary);
+    assert!(
+        act.summary
+            .contains("jendela media: Wallpaper (1 item, image)"),
+        "summary={}",
+        act.summary
+    );
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn worker_tampilkan_gallery_text_markdown_and_errors() {
+    use crate::media::MediaKind;
+    use std::sync::Mutex;
+
+    let (paths, root) = temp_paths("tampilkan-galeri");
+    let img1 = root.join("foto-1.png");
+    let img2 = root.join("foto-2.png");
+    fs::write(&img1, b"\x89PNG\r\n\x1a\nfirst").expect("tulis png 1");
+    fs::write(&img2, b"\x89PNG\r\n\x1a\nsecond").expect("tulis png 2");
+    let csv = root.join("data.csv");
+    fs::write(&csv, "nama,nilai\nBudi,90\nSiti,85\n").expect("tulis csv");
+    let txt = root.join("catatan.log");
+    fs::write(&txt, "baris satu\nbaris dua\n").expect("tulis log");
+    let missing = root.join("tidak-ada.png");
+
+    let p1 = img1.to_string_lossy().to_string();
+    let p2 = img2.to_string_lossy().to_string();
+    let csv_path = csv.to_string_lossy().to_string();
+    let txt_path = txt.to_string_lossy().to_string();
+    let missing_path = missing.to_string_lossy().to_string();
+
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen2 = seen.clone();
+    let server = MockServer::start(move |req| {
+        if has_tool_result(req) {
+            let tr = tool_results(req).join("\n");
+            seen2.lock().unwrap().push(tr);
+            return mock_final("Selesai.");
+        }
+        let text = last_user_text(req);
+        let args = if text.contains("galeri") {
+            // No `content` and no `title`: gallery via `paths` only.
+            json!({ "format": "gallery", "paths": [p1.clone(), p2.clone()] })
+        } else if text.contains("csv") {
+            json!({ "title": "Data", "content": csv_path.clone() })
+        } else if text.contains("log") {
+            json!({ "title": "Catatan", "content": txt_path.clone() })
+        } else if text.contains("markdown") {
+            json!({
+                "title": "Laporan",
+                "content": "# Laporan\n\nIni **Markdown** literal.",
+                "format": "markdown"
+            })
+        } else if text.contains("hilang") {
+            // `files` is accepted as an alias for `paths`.
+            json!({ "title": "Hilang", "files": [missing_path.clone()] })
+        } else if text.contains("sensitif") {
+            json!({ "title": "Rahasia", "paths": ["~/.ssh/id_rsa"] })
+        } else {
+            json!({ "title": "Tak dikenal", "content": "x" })
+        };
+        mock_tool("call_t", "tampilkan", &args)
+    });
+    let cfg = test_config(server.port);
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+
+    // Each turn = user + assistant = 2 conversation messages.
+    let turns = [
+        "tampilkan galeri",
+        "tampilkan csv",
+        "tampilkan log",
+        "tampilkan markdown",
+        "tampilkan file hilang",
+        "tampilkan file sensitif",
+    ];
+    for (i, text) in turns.iter().enumerate() {
+        assert!(
+            send_and_wait(&shared, &tx, text, (i + 1) * 2),
+            "turn '{text}' gagal"
+        );
+    }
+
+    let (conv, artifacts, activity) = with_shared(&shared, |s| {
+        (
+            s.conversation.clone(),
+            s.artifacts.clone(),
+            s.activity.clone(),
+        )
+    });
+    assert_eq!(conv.len(), 12, "6 turn × 2 pesan");
+    assert_eq!(
+        artifacts.len(),
+        4,
+        "artifact harus: galeri, csv, log, markdown (error tidak menambah)"
+    );
+
+    // 1) Gallery via `paths` (content omitted): 2 items, auto title from first file.
+    let gal = &artifacts[0];
+    assert_eq!(gal.title, "foto-1", "title otomatis dari nama file pertama");
+    assert!(gal.content.is_empty());
+    let gal_spec = gal.media.as_ref().expect("galeri harus punya MediaSpec");
+    assert_eq!(gal_spec.len(), 2, "galeri harus 2 item");
+    assert_eq!(gal_spec.items[0].kind, MediaKind::Image);
+    assert_eq!(gal_spec.items[1].kind, MediaKind::Image);
+    assert_eq!(
+        gal_spec.items[0].source,
+        fs::canonicalize(&img1).unwrap().to_string_lossy()
+    );
+    assert_eq!(
+        gal_spec.items[1].source,
+        fs::canonicalize(&img2).unwrap().to_string_lossy()
+    );
+
+    // 2) CSV file via auto detection → Media artifact kind Csv.
+    let csv_art = &artifacts[1];
+    assert_eq!(csv_art.title, "Data");
+    assert!(csv_art.content.is_empty());
+    let csv_spec = csv_art.media.as_ref().expect("csv harus Media");
+    assert_eq!(csv_spec.len(), 1);
+    assert_eq!(csv_spec.items[0].kind, MediaKind::Csv);
+    assert_eq!(
+        csv_spec.items[0].source,
+        fs::canonicalize(&csv).unwrap().to_string_lossy()
+    );
+
+    // 3) Text/log file via auto detection → Media artifact kind Text.
+    let txt_art = &artifacts[2];
+    assert_eq!(txt_art.title, "Catatan");
+    assert!(txt_art.content.is_empty());
+    let txt_spec = txt_art.media.as_ref().expect("log harus Media");
+    assert_eq!(txt_spec.len(), 1);
+    assert_eq!(txt_spec.items[0].kind, MediaKind::Text);
+    assert_eq!(
+        txt_spec.items[0].source,
+        fs::canonicalize(&txt).unwrap().to_string_lossy()
+    );
+
+    // 4) Markdown literal stays a text artifact with content preserved.
+    let md_art = &artifacts[3];
+    assert_eq!(md_art.title, "Laporan");
+    assert!(md_art.media.is_none(), "Markdown literal bukan media");
+    assert_eq!(md_art.content, "# Laporan\n\nIni **Markdown** literal.");
+
+    // Tool results to the LLM.
+    let tool_msgs = seen.lock().unwrap().clone();
+    assert_eq!(tool_msgs.len(), 6, "harus ada 6 tool result");
+    assert!(
+        tool_msgs[0].contains("Ditampilkan di jendela: foto-1"),
+        "{}",
+        tool_msgs[0]
+    );
+    assert!(
+        tool_msgs[1].contains("Ditampilkan di jendela: Data"),
+        "{}",
+        tool_msgs[1]
+    );
+    assert!(
+        tool_msgs[2].contains("Ditampilkan di jendela: Catatan"),
+        "{}",
+        tool_msgs[2]
+    );
+    assert!(
+        tool_msgs[3].contains("Ditampilkan di jendela: Laporan"),
+        "{}",
+        tool_msgs[3]
+    );
+    // 5) Missing file via `files` alias → error surfaced to the LLM, no artifact.
+    assert!(
+        tool_msgs[4].contains("Tampilkan gagal:") && tool_msgs[4].contains("File not found:"),
+        "missing result={}",
+        tool_msgs[4]
+    );
+    // 6) Sensitive path → blocked error surfaced to the LLM, no artifact.
+    assert!(
+        tool_msgs[5].contains("Tampilkan gagal:") && tool_msgs[5].contains("Preview blocked"),
+        "sensitive result={}",
+        tool_msgs[5]
+    );
+
+    // Activity: 4 ok + 2 error, with media summaries (item count + kinds).
+    let acts: Vec<_> = activity.iter().filter(|a| a.title == "tampilkan").collect();
+    assert_eq!(acts.len(), 6, "activity tampilkan: {}", acts.len());
+    let oks: Vec<bool> = acts.iter().map(|a| a.ok).collect();
+    assert_eq!(oks, vec![true, true, true, true, false, false]);
+    assert!(
+        acts[0]
+            .summary
+            .contains("jendela media: foto-1 (2 item, image)"),
+        "summary={}",
+        acts[0].summary
+    );
+    assert!(
+        acts[1]
+            .summary
+            .contains("jendela media: Data (1 item, csv)"),
+        "summary={}",
+        acts[1].summary
+    );
+    assert!(
+        acts[2]
+            .summary
+            .contains("jendela media: Catatan (1 item, text)"),
+        "summary={}",
+        acts[2].summary
+    );
+    assert!(
+        acts[3].summary.contains("jendela: Laporan") && acts[3].summary.contains("markdown"),
+        "summary={}",
+        acts[3].summary
+    );
+    assert!(
+        acts[4].summary.contains("Tampilkan gagal") && acts[4].summary.contains("File not found"),
+        "summary={}",
+        acts[4].summary
+    );
+    assert!(
+        acts[5].summary.contains("Preview blocked"),
+        "summary={}",
+        acts[5].summary
+    );
+
+    // Failed calls are also appended to tool-errors.log for diagnostics.
+    let log_path = paths.data_dir.join("logs").join("tool-errors.log");
+    let log = fs::read_to_string(&log_path).expect("tool-errors.log harus dibuat");
+    assert!(log.contains("tampilkan"), "log={log}");
+    assert!(log.contains("File not found"), "log={log}");
+    assert!(log.contains("Preview blocked"), "log={log}");
+
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn worker_open_media_creates_media_artifact_and_rejects_bad_sources() {
+    use crate::media::MediaKind;
+
+    // UI drag/drop (or inline-image click) sends `BackendMsg::OpenMedia` directly.
+    // No LLM turn is expected; the mock only exists so config/spawn stays offline.
+    let server = MockServer::start(|_req| mock_final("(tidak terduga: OpenMedia memicu LLM)"));
+    let (paths, root) = temp_paths("open-media");
+    let img = root.join("drop.png");
+    fs::write(&img, b"\x89PNG\r\n\x1a\ndrop-fixture").expect("tulis fixture drop");
+    let missing = root.join("hilang.png");
+
+    let cfg = test_config(server.port);
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+
+    tx.send(BackendMsg::OpenMedia {
+        title: Some("Drop".into()),
+        sources: vec![img.to_string_lossy().to_string()],
+    })
+    .expect("kirim OpenMedia");
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| {
+            s.artifacts.iter().any(|a| a.media.is_some())
+        }),
+        "artifact media drag/drop tidak muncul"
+    );
+    let (artifacts, conv, toasts) = with_shared(&shared, |s| {
+        (
+            s.artifacts.clone(),
+            s.conversation.clone(),
+            s.toasts.clone(),
+        )
+    });
+    assert_eq!(artifacts.len(), 1, "harus satu artifact media");
+    assert!(conv.is_empty(), "OpenMedia tidak boleh memicu turn LLM");
+    let art = &artifacts[0];
+    assert_eq!(art.title, "Drop");
+    assert!(art.content.is_empty(), "content harus kosong untuk media");
+    let spec = art.media.as_ref().expect("artifact harus punya MediaSpec");
+    assert_eq!(spec.len(), 1);
+    assert_eq!(spec.items[0].kind, MediaKind::Image);
+    assert_eq!(
+        spec.items[0].source,
+        fs::canonicalize(&img).unwrap().to_string_lossy()
+    );
+    assert!(
+        toasts
+            .iter()
+            .any(|t| !t.error && t.text.contains("Jendela media: Drop")),
+        "toast sukses tidak ada: {toasts:?}"
+    );
+
+    // Missing file → error toast, no new artifact.
+    tx.send(BackendMsg::OpenMedia {
+        title: Some("Hilang".into()),
+        sources: vec![missing.to_string_lossy().to_string()],
+    })
+    .expect("kirim OpenMedia missing");
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| {
+            s.toasts
+                .iter()
+                .any(|t| t.error && t.text.contains("File not found"))
+        }),
+        "toast error missing tidak muncul"
+    );
+    assert_eq!(
+        with_shared(&shared, |s| s.artifacts.len()),
+        1,
+        "sumber missing tidak boleh menambah artifact"
+    );
+
+    // Sensitive path (nonexistent under ~/.ssh) is blocked lexically → error
+    // toast, no new artifact.
+    tx.send(BackendMsg::OpenMedia {
+        title: Some("Rahasia".into()),
+        sources: vec!["~/.ssh/id_rsa".into()],
+    })
+    .expect("kirim OpenMedia sensitif");
+    assert!(
+        wait_until(&shared, Duration::from_secs(10), |s| {
+            s.toasts
+                .iter()
+                .any(|t| t.error && t.text.contains("Preview blocked"))
+        }),
+        "toast error sensitive tidak muncul"
+    );
+    let (artifacts2, conv2, toasts2) = with_shared(&shared, |s| {
+        (
+            s.artifacts.clone(),
+            s.conversation.clone(),
+            s.toasts.clone(),
+        )
+    });
+    assert_eq!(
+        artifacts2.len(),
+        1,
+        "sumber sensitif tidak boleh menambah artifact"
+    );
+    assert!(
+        conv2.is_empty(),
+        "OpenMedia error tidak boleh memicu turn LLM"
+    );
+    assert!(
+        toasts2
+            .iter()
+            .any(|t| t.error && t.text.contains("Media gagal dibuka")),
+        "toast error media tidak ada: {toasts2:?}"
+    );
+
+    shutdown(&tx, &root);
+}

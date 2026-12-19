@@ -733,10 +733,12 @@ impl Worker {
         }
     }
 
-    // ── tampilkan (extra artifact window) ───────────────────────────────────
+    // ── tampilkan (artifact window: Markdown or media preview / gallery) ────
 
-    /// Show rich content (Markdown / code / mermaid diagram / text) in an extra
-    /// artifact window. `format=mermaid` wraps the content in a ```mermaid fence.
+    /// Show content in an extra artifact window. Classic Markdown / code /
+    /// mermaid output stays a text artifact; a single existing path/URL or a
+    /// `paths` array becomes a media preview (or gallery) artifact instead.
+    /// Classification and validation live in `crate::media::plan_tampilkan`.
     pub(crate) fn tool_tampilkan(&mut self, cfg: &Config, args: &Value) -> ToolOutcome {
         let kind = ActivityKind::System;
         let title = value_as_string(args.get("title"));
@@ -751,79 +753,155 @@ impl Worker {
             })
             .unwrap_or_default();
         let content = raw_content.trim();
-        if content.is_empty() {
-            return ToolOutcome::err(
-                kind,
-                "Argumen 'content' wajib diisi (Markdown/teks/diagram yang mau ditampilkan).",
-            );
-        }
         let format = value_as_string(args.get("format")).to_ascii_lowercase();
         let format = if format.is_empty() {
             "auto".to_string()
         } else {
             format
         };
+
+        // `paths` (array of local paths / http(s) URLs) for media previews,
+        // galleries, or when `content` is empty. `files` is a forgiving alias;
+        // a bare string is accepted as a single path.
+        let mut paths: Vec<String> = Vec::new();
+        for key in ["paths", "files"] {
+            match args.get(key) {
+                Some(Value::Array(items)) => {
+                    for item in items {
+                        if let Some(s) = item.as_str() {
+                            let s = s.trim();
+                            if !s.is_empty() {
+                                paths.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+                Some(Value::String(s)) => {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        paths.push(s.to_string());
+                    }
+                }
+                _ => {}
+            }
+            if !paths.is_empty() {
+                break;
+            }
+        }
+        if content.is_empty() && paths.is_empty() {
+            return ToolOutcome::err(
+                kind,
+                "Tampilkan gagal: argumen 'content' atau 'paths' wajib diisi (Markdown/teks/diagram, atau path/URL media).",
+            );
+        }
+
+        // Permission request: system category as before; detail mentions the
+        // format, title and item count so the user knows what will open.
+        let perm_label = if !title.is_empty() {
+            truncate_exact(&title, 60)
+        } else if let Some(t) = crate::media::suggest_title(content, &paths) {
+            truncate_exact(&t, 60)
+        } else if content.is_empty() {
+            "Media".to_string()
+        } else {
+            truncate_exact(content, 60)
+        };
+        let item_count = if !paths.is_empty() {
+            paths.len()
+        } else {
+            content
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count()
+                .max(1)
+        };
         if let Err(e) = self.require_permission(
             cfg,
             "system",
+            &format!("Tampilkan jendela: {}", perm_label),
             &format!(
-                "Tampilkan jendela: {}",
-                truncate_exact(
-                    if title.is_empty() {
-                        content
-                    } else {
-                        title.as_str()
-                    },
-                    60
-                )
-            ),
-            &format!(
-                "Format: {}\nJudul: {}\nUkuran konten: {} karakter",
+                "Format: {}\nJudul: {}\nItem: {}\nUkuran konten: {} karakter",
                 format,
                 if title.is_empty() {
                     "(otomatis)"
                 } else {
                     title.as_str()
                 },
+                item_count,
                 content.chars().count()
             ),
         ) {
             return ToolOutcome::err(kind, e);
         }
-        let title = if title.is_empty() {
-            let first_line = content
-                .lines()
-                .map(|l| l.trim().trim_start_matches('#').trim())
-                .find(|l| !l.is_empty())
-                .unwrap_or("Jendela");
-            truncate_exact(first_line, 60)
-        } else {
-            truncate_exact(&title, 120)
+
+        let mctx = crate::media::MediaCtx::from_config(&self.paths, cfg);
+        let plan = match crate::media::plan_tampilkan(content, &format, &paths, &mctx) {
+            Ok(plan) => plan,
+            Err(msg) => return ToolOutcome::err(kind, format!("Tampilkan gagal: {msg}")),
         };
-        let body = match format.as_str() {
-            "mermaid" => {
-                if content.starts_with("```") {
-                    content.to_string()
+
+        match plan {
+            crate::media::TampilkanPlan::Markdown(body) => {
+                let title = if title.is_empty() {
+                    let first_line = content
+                        .lines()
+                        .map(|l| l.trim().trim_start_matches('#').trim())
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("Jendela");
+                    truncate_exact(first_line, 60)
                 } else {
-                    format!("```mermaid\n{content}\n```")
+                    truncate_exact(&title, 120)
+                };
+                let chars = body.chars().count();
+                {
+                    let title_clone = title.clone();
+                    let body_clone = body.clone();
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.add_artifact(title_clone, body_clone);
+                    });
                 }
+                ToolOutcome::ok(
+                    kind,
+                    format!("Ditampilkan di jendela: {}", title),
+                    format!("jendela: {} ({} karakter, {})", title, chars, format),
+                )
             }
-            // auto / markdown / text (and unknown formats) are shown as-is.
-            _ => content.to_string(),
-        };
-        {
-            let title_clone = title.clone();
-            let body_clone = body.clone();
-            crate::state::with_shared(&self.shared, |s| {
-                s.add_artifact(title_clone, body_clone);
-            });
+            crate::media::TampilkanPlan::Media(spec) => {
+                let title = if !title.is_empty() {
+                    truncate_exact(&title, 120)
+                } else if let Some(t) = crate::media::suggest_title(content, &paths) {
+                    truncate_exact(&t, 120)
+                } else if let Some(t) = spec.first_title() {
+                    truncate_exact(&t, 120)
+                } else {
+                    "Media".to_string()
+                };
+                let item_count = spec.len();
+                let mut kind_labels: Vec<&'static str> = Vec::new();
+                for item in &spec.items {
+                    let label = item.kind.label();
+                    if !kind_labels.contains(&label) {
+                        kind_labels.push(label);
+                    }
+                }
+                let kinds = if kind_labels.is_empty() {
+                    "file".to_string()
+                } else {
+                    kind_labels.join(", ")
+                };
+                {
+                    let title_clone = title.clone();
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.add_media_artifact(title_clone, spec);
+                    });
+                }
+                ToolOutcome::ok(
+                    kind,
+                    format!("Ditampilkan di jendela: {}", title),
+                    format!("jendela media: {} ({} item, {})", title, item_count, kinds),
+                )
+            }
         }
-        let chars = body.chars().count();
-        ToolOutcome::ok(
-            kind,
-            format!("Ditampilkan di jendela: {}", title),
-            format!("jendela: {} ({} karakter, {})", title, chars, format),
-        )
     }
 
     // ── ingat / lupa ────────────────────────────────────────────────────────

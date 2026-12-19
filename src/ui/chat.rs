@@ -87,6 +87,8 @@ fn bubble(
     extra: Option<String>,
     render_markdown: bool,
     md_cache: &mut crate::ui::markdown::MarkdownCache,
+    media_ui: &mut super::media::MediaUi,
+    mctx: &crate::media::MediaCtx,
 ) {
     let theme = ctx.theme;
     let max_w = (ui.available_width() * 0.70).clamp(180.0, 600.0);
@@ -134,7 +136,14 @@ fn bubble(
                 });
                 ui.add_space(3.0);
                 if render_markdown {
-                    crate::ui::markdown::render(ui, &msg.text, md_cache, theme.accent_bright);
+                    crate::ui::markdown::render_with_media(
+                        ui,
+                        &msg.text,
+                        md_cache,
+                        theme.accent_bright,
+                        media_ui,
+                        mctx,
+                    );
                 } else {
                     ui.add(
                         Label::new(RichText::new(&msg.text).size(13.5).color(text_color))
@@ -152,6 +161,8 @@ fn message(
     idx: usize,
     msgs: &[ChatMessage],
     md_cache: &mut crate::ui::markdown::MarkdownCache,
+    media_ui: &mut super::media::MediaUi,
+    mctx: &crate::media::MediaCtx,
 ) {
     let theme = ctx.theme;
     let msg = &msgs[idx];
@@ -187,6 +198,8 @@ fn message(
                     None,
                     false,
                     md_cache,
+                    media_ui,
+                    mctx,
                 );
             });
             ui.add_space(6.0);
@@ -219,6 +232,8 @@ fn message(
                         extra,
                         true,
                         md_cache,
+                        media_ui,
+                        mctx,
                     );
                 });
             } else {
@@ -235,6 +250,8 @@ fn message(
                         extra,
                         true,
                         md_cache,
+                        media_ui,
+                        mctx,
                     );
                 });
             }
@@ -332,7 +349,14 @@ fn message(
     }
 }
 
-pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut ChatUi, input_ui: &mut super::input::InputUi) {
+pub fn show(
+    ui: &mut Ui,
+    ctx: &Ctx,
+    state: &mut ChatUi,
+    input_ui: &mut super::input::InputUi,
+    media_ui: &mut super::media::MediaUi,
+    mctx: &crate::media::MediaCtx,
+) {
     let theme = ctx.theme;
     let snap = ctx.snap;
     let msgs: &[ChatMessage] = &snap.conversation;
@@ -579,7 +603,7 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut ChatUi, input_ui: &mut super::in
                 );
             } else {
                 for idx in 0..msgs.len() {
-                    message(ui, ctx, idx, msgs, &mut state.markdown);
+                    message(ui, ctx, idx, msgs, &mut state.markdown, media_ui, mctx);
                 }
                 // Live thinking preview while the model reasons (hidden while
                 // waiting for user input so the input panel is the focus).
