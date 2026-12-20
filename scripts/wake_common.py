@@ -93,6 +93,27 @@ DETECTION_COOLDOWN_SECONDS = 0.8
 # 1..WARMUP_CHUNKS-1 (i.e. < 25) and scores from chunk 25 (= 2.0 s) onward.
 WARMUP_CHUNKS = WINDOW_FRAMES + 9  # first scoreable chunk (1-based) = 25 = 2.0 s
 
+# Energy / noise gate applied before a scored window is allowed to trigger.
+# A model can score stationary fan/room noise moderately; the gate estimates
+# the noise floor from the 24 warm-up chunks and only allows a detection when
+# the trailing 2.0 s window RMS shows speech-like energy:
+#   * quiet room (warm-up median < 0.020):  window >= 0.045 and >= 1.5x p20;
+#   * audible stationary fan/room (0.020 <= median < 0.060): window >= 0.060
+#     or (window >= 0.045 and >= 2.5x p20);
+#   * warm-up already loud/speech (median >= 0.060, e.g. a --test-wav clip
+#     that starts mid-phrase): window >= 0.045 and >= 1.5x p20.
+# Calibrated on the user's real fan recordings (fan25: window RMS max 0.036;
+# fan60 + 5 s chunks: max 0.051) versus TTS positives (min 0.052) and speech
+# mixed with fan at 10-20 dB SNR (>= 0.087).  The gate only blocks triggers; raw
+# model scores (score_history / --test-wav SCORE) are unchanged.
+NOISE_GATE_ABS_MIN = 0.045
+NOISE_GATE_STRONG_RMS = 0.060
+NOISE_GATE_QUIET_MED = 0.020
+NOISE_GATE_LOUD_MED = 0.060
+NOISE_GATE_REL_QUIET = 1.5
+NOISE_GATE_REL_LOUD = 2.5
+NOISE_GATE_WINDOW_CHUNKS = 25  # 2.0 s trailing window RMS
+
 # Silence appended after a WAV in --test-wav / trainer evaluation so a phrase
 # that ends near the file boundary is still covered by a full context window.
 TRAILING_SILENCE_SECONDS = 1.5
@@ -783,6 +804,7 @@ class WakeDetector:
         threshold: Optional[float] = None,
         cooldown_seconds: float = DETECTION_COOLDOWN_SECONDS,
         warmup_chunks: int = WARMUP_CHUNKS,
+        noise_gate: bool = True,
         on_score=None,
     ) -> None:
         self.models = models
@@ -795,6 +817,7 @@ class WakeDetector:
         # Chunks 1..warmup_chunks-1 are skipped; chunk `warmup_chunks` is the
         # first padding-free window (chunk 25 = 2.0 s, see WARMUP_CHUNKS).
         self.warmup_chunks = max(1, int(warmup_chunks))
+        self.noise_gate = bool(noise_gate)
         self._on_score = on_score
         self.reset()
 
@@ -809,6 +832,37 @@ class WakeDetector:
         self.max_score_at = 0
         self.detections = 0
         self.score_history: List[Tuple[int, float]] = []
+        # Noise gate state: per-chunk RMS, warm-up floor, last gate decision.
+        self._chunk_rms: List[float] = []
+        self.gate_floor_p20 = 0.0
+        self.gate_floor_med = 0.0
+        self.gate_window_rms = 0.0
+        self.gate_allowed = False
+        self.gate_ready = False
+        self.gate_blocks = 0
+
+    @staticmethod
+    def _noise_gate_allows(window_rms: float, floor_p20: float, floor_med: float) -> bool:
+        """Return True when the trailing 2 s window may trigger (see constants)."""
+        if floor_med >= NOISE_GATE_LOUD_MED:
+            # Warm-up already loud/speech-like (e.g. --test-wav clip that starts
+            # mid-phrase): use the absolute floor plus relative-to-p20 check.
+            return (
+                window_rms >= NOISE_GATE_ABS_MIN
+                and window_rms >= NOISE_GATE_REL_QUIET * max(floor_p20, 0.0)
+            )
+        if floor_med >= NOISE_GATE_QUIET_MED:
+            # Audible stationary fan/room: reject stationary windows; accept
+            # clearly louder windows or bursts far above the p20 floor.
+            return window_rms >= NOISE_GATE_STRONG_RMS or (
+                window_rms >= NOISE_GATE_ABS_MIN
+                and window_rms >= NOISE_GATE_REL_LOUD * max(floor_p20, 0.0)
+            )
+        # Quiet room: absolute speech-energy floor plus relative check.
+        return (
+            window_rms >= NOISE_GATE_ABS_MIN
+            and window_rms >= NOISE_GATE_REL_QUIET * max(floor_p20, 0.0)
+        )
 
     def feed(self, pcm_int16: np.ndarray) -> List[Tuple[int, float, bool]]:
         """Feed PCM (any length); return ``(samples_seen, score, detected)`` per chunk."""
@@ -826,6 +880,10 @@ class WakeDetector:
         events: List[Tuple[int, float, bool]] = []
         for i in range(n_full):
             chunk = np.ascontiguousarray(buf[i * CHUNK_SAMPLES : (i + 1) * CHUNK_SAMPLES])
+            # Per-chunk RMS in full-scale units (int16 / 32768), used by the
+            # noise gate.  Computed for every chunk including the warm-up.
+            cf = chunk.astype(np.float32) * np.float32(1.0 / 32768.0)
+            self._chunk_rms.append(float(np.sqrt(np.mean(cf * cf))))
             windows = self.features.process(chunk)
             if not windows:
                 continue
@@ -837,23 +895,47 @@ class WakeDetector:
             # the first fully real window and matches streaming_windows row 0.
             if self.chunks_seen < self.warmup_chunks:
                 continue
+            if self.chunks_seen == self.warmup_chunks and not self.gate_ready:
+                warm = self._chunk_rms[: self.warmup_chunks - 1]
+                if warm:
+                    self.gate_floor_p20 = float(np.percentile(warm, 20))
+                    self.gate_floor_med = float(np.median(warm))
+                self.gate_ready = True
             window = windows[0]
             score = self.scorer.score(window)
             if score > self.max_score:
                 self.max_score = score
                 self.max_score_at = self.samples_seen
+            # Energy/noise gate: only windows with speech-like energy may
+            # trigger; stationary fan/room noise is rejected even when the
+            # model score is high.  Raw scores are still recorded.
+            win_rms_list = self._chunk_rms[-NOISE_GATE_WINDOW_CHUNKS:]
+            self.gate_window_rms = (
+                float(np.sqrt(np.mean(np.square(win_rms_list)))) if win_rms_list else 0.0
+            )
+            self.gate_allowed = self._noise_gate_allows(
+                self.gate_window_rms, self.gate_floor_p20, self.gate_floor_med
+            )
             self.score_history.append((self.samples_seen, score))
             if self._on_score is not None:
                 self._on_score(self.samples_seen, score)
             detected = False
-            if score >= self.threshold and self.samples_seen >= self.cooldown_until:
+            if self.noise_gate and not self.gate_allowed:
+                self.gate_blocks += 1
+            elif score >= self.threshold and self.samples_seen >= self.cooldown_until:
                 detected = True
                 self.detections += 1
                 self.cooldown_until = self.samples_seen + self.cooldown_samples
                 # Reset the feature stream right after a hit so a repeated or
-                # trailing audio cannot re-trigger on the same context.
+                # trailing audio cannot re-trigger on the same context.  The
+                # noise-gate state restarts with the new stream (next 2 s are
+                # warm-up again).
                 self.features.reset()
                 self.chunks_seen = 0
+                self._chunk_rms = []
+                self.gate_ready = False
+                self.gate_floor_p20 = 0.0
+                self.gate_floor_med = 0.0
             events.append((self.samples_seen, score, detected))
         rest = buf[n_full * CHUNK_SAMPLES :]
         self._pending = rest.astype(np.int16, copy=True) if rest.size else np.zeros(0, dtype=np.int16)
@@ -941,6 +1023,131 @@ def _expit(z: np.ndarray) -> np.ndarray:
     return out
 
 
+# Above this many samples the N x N Newton solve (O(N^2 D + N^3)) becomes the
+# training bottleneck; L-BFGS on the same convex objective is O(N D) per
+# iteration and converges to the same optimum far faster for the large,
+# heavily augmented negative sets used by the hardened trainer.
+LBFGS_MIN_SAMPLES = 1000
+LBFGS_MEMORY = 15
+LBFGS_MAX_ITER = 250
+
+
+def _fit_logistic_lbfgs(
+    X: np.ndarray,
+    y: np.ndarray,
+    sw: np.ndarray,
+    C: float,
+    max_iter: int = LBFGS_MAX_ITER,
+    tol: float = 1e-7,
+    debug=None,
+) -> Tuple[np.ndarray, float, Dict[str, Any]]:
+    """L-BFGS minimiser for the same objective as :func:`fit_logistic_regression`."""
+    n, d = X.shape
+    X = np.ascontiguousarray(X, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    sw = np.asarray(sw, dtype=np.float64).reshape(-1)
+
+    def obj_grad(x: np.ndarray) -> Tuple[float, np.ndarray]:
+        w = x[:d]
+        b = x[d]
+        z = X @ w + b
+        loss = np.logaddexp(0.0, z) - y * z
+        obj = 0.5 * float(np.dot(w, w)) + C * float(np.dot(sw, loss))
+        p = _expit(z)
+        r = sw * (p - y)
+        gw = w + C * (X.T @ r)
+        gb = C * float(np.sum(r))
+        g = np.empty(d + 1, dtype=np.float64)
+        g[:d] = gw
+        g[d] = gb
+        return obj, g
+
+    x = np.zeros(d + 1, dtype=np.float64)
+    f, g = obj_grad(x)
+    s_hist: List[np.ndarray] = []
+    y_hist: List[np.ndarray] = []
+    rho_hist: List[float] = []
+    deltas: List[float] = []
+    iters_done = 0
+    for it in range(1, int(max_iter) + 1):
+        gnorm = float(np.linalg.norm(g))
+        if gnorm <= 1e-9:
+            break
+        # Two-loop recursion.
+        q = g.copy()
+        alphas: List[float] = []
+        for s_i, y_i, rho_i in zip(
+            reversed(s_hist), reversed(y_hist), reversed(rho_hist)
+        ):
+            a = rho_i * float(np.dot(s_i, q))
+            q -= a * y_i
+            alphas.append(a)
+        if s_hist:
+            sy = float(np.dot(s_hist[-1], y_hist[-1]))
+            yy = float(np.dot(y_hist[-1], y_hist[-1]))
+            gamma = sy / yy if yy > 1e-18 and sy > 0.0 else 1.0
+        else:
+            gamma = 1.0 / max(1.0, gnorm)
+        r = gamma * q
+        for s_i, y_i, rho_i, a in zip(
+            s_hist, y_hist, rho_hist, reversed(alphas)
+        ):
+            beta = rho_i * float(np.dot(y_i, r))
+            r += (a - beta) * s_i
+        direction = -r
+        gd = float(np.dot(g, direction))
+        if gd >= 0.0:
+            direction = -g
+            gd = -gnorm * gnorm
+        # Armijo backtracking line search.
+        step = 1.0
+        f_new = f
+        x_new = x
+        for _ in range(40):
+            x_try = x + step * direction
+            f_try, g_try = obj_grad(x_try)
+            if math.isfinite(f_try) and f_try <= f + 1e-4 * step * gd:
+                x_new, f_new, g_new = x_try, f_try, g_try
+                break
+            step *= 0.5
+        else:
+            break
+        s_vec = x_new - x
+        y_vec = g_new - g
+        sy = float(np.dot(s_vec, y_vec))
+        if sy > 1e-14:
+            if len(s_hist) >= LBFGS_MEMORY:
+                s_hist.pop(0)
+                y_hist.pop(0)
+                rho_hist.pop(0)
+            s_hist.append(s_vec)
+            y_hist.append(y_vec)
+            rho_hist.append(1.0 / sy)
+        delta = abs(f - f_new)
+        delta_rel = delta / max(1.0, abs(f))
+        x, f, g = x_new, f_new, g_new
+        deltas.append(delta_rel)
+        iters_done = it
+        if debug is not None and (it == 1 or it % 10 == 0 or delta_rel < tol):
+            debug(
+                f"lbfgs iter {it:3d}: objective={f:.8f} step={step:g} "
+                f"delta_rel={delta_rel:.3e} gnorm={float(np.linalg.norm(g)):.3e}"
+            )
+        if delta_rel < float(tol) or (step * float(np.max(np.abs(direction))) < 1e-10):
+            break
+    info = {
+        "iterations": iters_done,
+        "objective": float(f),
+        "deltas": deltas,
+        "n_samples": int(n),
+        "n_features": int(d),
+        "C": float(C),
+        "solver": "lbfgs",
+        "grad_norm": float(np.linalg.norm(g)),
+    }
+    return x[:d].copy(), float(x[d]), info
+
+
 def fit_logistic_regression(
     features: np.ndarray,
     labels: np.ndarray,
@@ -984,6 +1191,16 @@ def fit_logistic_regression(
             raise WakeError("sample_weight must be finite and non-negative")
         if float(np.sum(sw)) <= 0.0:
             raise WakeError("sample_weight must have positive total weight")
+
+    if n >= int(LBFGS_MIN_SAMPLES):
+        w, b, info = _fit_logistic_lbfgs(
+            X, y, sw, C,
+            max_iter=max(60, int(max_iter)),
+            tol=min(float(tol), 1e-9),
+            debug=debug,
+        )
+        info["solver"] = "lbfgs"
+        return w, float(b), info
 
     w = np.zeros(d, dtype=np.float64)
     b = 0.0
@@ -1100,6 +1317,7 @@ def fit_logistic_regression(
         "n_samples": int(n),
         "n_features": int(d),
         "C": float(C),
+        "solver": "newton",
     }
     return w, float(b), info
 

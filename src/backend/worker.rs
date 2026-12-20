@@ -84,6 +84,8 @@ impl Worker {
             last_update_channel: String::new(),
             finish_listening: None,
             wake_train_cancel: Arc::new(AtomicBool::new(false)),
+            wake_origin_listening: false,
+            wake_false_triggers: Vec::new(),
             pending_images: Vec::new(),
             scheduled_ask: false,
             scheduled_ask_speak: false,
@@ -554,7 +556,10 @@ impl Worker {
     fn handle_msg(&mut self, msg: BackendMsg) {
         match msg {
             BackendMsg::UserText { text, speak } => self.handle_user_text(&text, speak),
-            BackendMsg::StartListening => self.handle_start_listening(),
+            BackendMsg::StartListening => {
+                self.wake_origin_listening = false;
+                self.handle_start_listening();
+            }
             // Normally consumed by `pump_control` while a recording thread is active.
             // If it arrives while idle it is simply a no-op.
             BackendMsg::FinishListening => {}
@@ -632,6 +637,11 @@ impl Worker {
         let cfg = self.config();
         // Drop MCP clients so they reconnect lazily with the new server config.
         self.mcp.reset();
+        self.wake_false_triggers.clear();
+        crate::state::with_shared(&self.shared, |s| {
+            s.wake_custom_suppressed_until = None;
+            s.wake_paused_until = None;
+        });
         self.refresh_all();
         crate::wake_train::refresh_model_info(&self.shared, &self.paths);
 
@@ -1058,6 +1068,12 @@ impl Worker {
             });
             return;
         }
+        // A fresh training run clears the false-trigger circuit breaker.
+        self.wake_false_triggers.clear();
+        crate::state::with_shared(&self.shared, |s| {
+            s.wake_custom_suppressed_until = None;
+            s.wake_paused_until = None;
+        });
         if let Err(e) = crate::wake_train::start_training(
             self.shared.clone(),
             self.paths.clone(),
@@ -1090,6 +1106,7 @@ impl Worker {
             });
             return;
         }
+        self.wake_false_triggers.clear();
         match crate::wake_train::delete_model(&self.paths) {
             Ok(()) => {
                 crate::state::with_shared(&self.shared, |s| {
@@ -1099,6 +1116,8 @@ impl Worker {
                     s.wake_train.stage = "idle".into();
                     s.wake_train.message = String::new();
                     s.wake_train.progress = 0.0;
+                    s.wake_custom_suppressed_until = None;
+                    s.wake_paused_until = None;
                 });
                 crate::wake_train::refresh_model_info(&self.shared, &self.paths);
                 crate::state::with_shared(&self.shared, |s| {
@@ -1130,7 +1149,69 @@ impl Worker {
             // Busy (thinking/executing/speaking/listening): ignore the wake event.
             return;
         }
+        self.wake_origin_listening = true;
         self.handle_start_listening();
+    }
+
+    /// Decide the reaction to one more wake-origin false trigger.
+    /// Returns `(suppress_custom_model, pause_all_wake)`.
+    ///
+    /// * 1 false trigger  -> just ignore the transcript + cooldown (wake loop).
+    /// * 2 within 90 s    -> bypass the custom model for 120 s (KWS/Whisper).
+    /// * 3 within 90 s    -> pause all wake listening for 60 s.
+    fn false_trigger_actions(count: usize, custom_active: bool) -> (bool, bool) {
+        (custom_active && count >= 2, count >= 3)
+    }
+
+    /// A wake-detected listening turn produced a transcript that does not
+    /// contain the wake phrase (fan/room noise, a hallucinated STT phrase, or
+    /// somebody talking nearby). Never send it to the LLM/TTS: drop it, show
+    /// why, and suspend the custom model / wake after repeated false triggers.
+    fn handle_false_wake(&mut self, transcript: &str, phrase: &str, stt_engine: &str) {
+        let now = Instant::now();
+        self.wake_false_triggers
+            .retain(|t| now.duration_since(*t) < Duration::from_secs(90));
+        self.wake_false_triggers.push(now);
+        let count = self.wake_false_triggers.len();
+        let cfg = self.config();
+        let engine_name = cfg.audio.wake_engine.trim().to_ascii_lowercase();
+        let custom_active = matches!(engine_name.as_str(), "auto" | "custom")
+            && crate::wake_train::custom_model_available(&self.paths);
+        let (suppress_custom, pause_all) = Self::false_trigger_actions(count, custom_active);
+        let heard = crate::backend::truncate_exact(transcript.trim(), 90);
+        crate::state::with_shared(&self.shared, |s| {
+            s.set_state(AssistantState::Idle, "Siap");
+            s.status = "Bukan frasa wake — diabaikan".into();
+            let mut detail = format!(
+                "frasa wake: \"{phrase}\"\nSTT: {stt_engine}\ndurasi: false trigger ke-{count} dalam 90 dtk"
+            );
+            if suppress_custom {
+                detail.push_str("\nmodel pribadi dijeda 120 dtk (fallback KWS/Whisper)");
+            }
+            if pause_all {
+                detail.push_str("\nwake dijeda 60 dtk");
+            }
+            s.add_activity(
+                ActivityKind::Wake,
+                "Wake diabaikan (bukan frasa wake)",
+                format!("Terdengar: \"{heard}\""),
+                Some(detail),
+                false,
+            );
+            let mut msg = format!(
+                "Wake diabaikan: terdengar \"{}\" (bukan frasa wake).",
+                crate::backend::truncate_exact(transcript.trim(), 60)
+            );
+            if suppress_custom {
+                s.wake_custom_suppressed_until = Some(now + Duration::from_secs(120));
+                msg.push_str(" Model pribadi dijeda 2 menit — memakai KWS/Whisper. Latih ulang dengan rekaman negatif suara ruangan/kipas.");
+            }
+            if pause_all {
+                s.wake_paused_until = Some(now + Duration::from_secs(60));
+                msg.push_str(" Wake dijeda 60 detik karena false trigger berulang.");
+            }
+            s.toast(msg, true);
+        });
     }
 
     fn handle_reload_skills(&mut self) {
@@ -1249,6 +1330,8 @@ impl Worker {
     }
 
     fn handle_start_listening(&mut self) {
+        let from_wake = self.wake_origin_listening;
+        self.wake_origin_listening = false;
         let training = crate::state::with_shared(&self.shared, |s| s.wake_train.active);
         if training {
             crate::state::with_shared(&self.shared, |s| {
@@ -1417,6 +1500,32 @@ impl Worker {
                 s.status = "Tidak ada suara terdeteksi".into();
             });
             return;
+        }
+        // A wake-triggered turn must still contain the wake phrase after STT.
+        // Fan/room noise can make the personal model fire and STT hallucinate
+        // unrelated phrases ("Terima kasih telah menonton!"); dropping those
+        // transcripts here stops the wake -> message -> TTS -> wake loop before
+        // any chat/LLM/TTS work happens.
+        if from_wake {
+            let cfg_now = self.config();
+            let phrase = {
+                let p = cfg_now.audio.wake_phrase.trim();
+                if p.is_empty() {
+                    "Hei Xyrion".to_string()
+                } else {
+                    p.to_string()
+                }
+            };
+            let threshold = if cfg_now.audio.wake_threshold.is_finite() {
+                cfg_now.audio.wake_threshold.clamp(0.1, 1.0)
+            } else {
+                0.5
+            };
+            if !crate::voice::matches_wake_phrase(&text, &phrase, threshold) {
+                self.handle_false_wake(&text, &phrase, &stt_engine);
+                return;
+            }
+            self.wake_false_triggers.clear();
         }
         crate::state::with_shared(&self.shared, |s| {
             s.add_activity(
@@ -2544,4 +2653,24 @@ fn download_voice_task(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod false_trigger_tests {
+    use super::Worker;
+
+    #[test]
+    fn false_trigger_actions_escalate_from_ignore_to_suspend_to_pause() {
+        // One false trigger: only the transcript is ignored (+ wake cooldown).
+        assert_eq!(Worker::false_trigger_actions(1, true), (false, false));
+        assert_eq!(Worker::false_trigger_actions(1, false), (false, false));
+        // Two in 90 s: bypass the custom model (KWS/Whisper fallback).
+        assert_eq!(Worker::false_trigger_actions(2, true), (true, false));
+        // Without a custom model there is nothing to suppress until the third.
+        assert_eq!(Worker::false_trigger_actions(2, false), (false, false));
+        // Three or more: also pause all wake listening for a minute.
+        assert_eq!(Worker::false_trigger_actions(3, true), (true, true));
+        assert_eq!(Worker::false_trigger_actions(3, false), (false, true));
+        assert_eq!(Worker::false_trigger_actions(5, true), (true, true));
+    }
 }

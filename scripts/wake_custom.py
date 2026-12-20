@@ -67,14 +67,16 @@ file:
     WAV <path> <count> WAKE[,WAKE...]
     SCORE <max_score>
 
-`count` is the number of detections (0 is normal for negatives) and the path is
-echoed exactly as given.  `SCORE` is the maximum over the continuous stream
-(no reset, same trailing silence, same warm-up skip) in 6 decimals; it is the
-same per-clip score the trainer uses for threshold selection, and
-`count > 0` exactly when `SCORE >= threshold` (the first crossing happens before
-any reset; a reset+cooldown detector only runs when SCORE crosses).  The helper
-exits 0 when every file could be read, nonzero otherwise; unreadable files are
-reported on stderr and skipped.
+`count` is the number of runtime detections and the path is echoed exactly as
+given.  `SCORE` is the maximum raw model score over the continuous stream (no
+reset, same trailing silence, same warm-up skip) in 6 decimals; it is the same
+per-clip score the trainer uses for threshold evaluation (`count > 0` requires
+`SCORE >= threshold` **and** the runtime energy/noise gate to pass — stationary
+fan/room noise is gated even when its raw score crosses the threshold, so a
+gated-out clip can show `SCORE >= threshold` with `count = 0`).  A reset+cooldown
+detector only runs when `SCORE` crosses the threshold.  The helper exits 0 when
+every file could be read, nonzero otherwise; unreadable files are reported on
+stderr and skipped.
 
 Model / feature files
 ---------------------

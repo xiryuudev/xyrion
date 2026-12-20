@@ -645,11 +645,12 @@ fn run_training(
         t.neg_target_ms = NEG_TARGET_MS;
         t.neg_done_ms = 0;
         t.message = format!(
-            "Rekam negatif 0/{NEG_TARGET_MS} dtk — bicara biasa atau biarkan suara ruangan (jangan ucapkan frasa wake)"
+            "Rekam negatif 0/{NEG_TARGET_MS} dtk — bicara biasa dengan suaramu (mis. hitung 1–10 / baca kalimat) sambil suara ruangan/kipas tetap terdengar; jangan ucapkan frasa wake"
         );
         t.progress = 0.51;
     });
     sleep_cancel(500, &cancel);
+    let mut neg_rms: Vec<f32> = Vec::with_capacity(NEG_CHUNKS as usize);
     for j in 1..=NEG_CHUNKS {
         if cancel.load(Ordering::SeqCst) {
             cancel_training_state(&shared);
@@ -670,6 +671,7 @@ fn run_training(
                 return;
             }
         };
+        neg_rms.push(rms(&samples));
         let path = neg_dir.join(format!("neg_{j:02}.wav"));
         if let Err(e) = write_wav_16k(&path, &samples) {
             fail_training(&shared, &format!("gagal menyimpan rekaman negatif: {e}"));
@@ -679,11 +681,22 @@ fn run_training(
         update(&shared, |t| {
             t.neg_done_ms = done;
             t.progress = 0.51 + 0.1 * (j as f32 / NEG_CHUNKS as f32);
-            t.message =
-                format!("Rekam negatif {done}/{NEG_TARGET_MS} dtk — bicara biasa / suara ruangan…");
+            t.message = format!(
+                "Rekam negatif {done}/{NEG_TARGET_MS} dtk — bicara biasa dengan suaramu (hitung 1–10 / baca kalimat); kipas/ruangan boleh tetap menyala…"
+            );
         });
     }
-
+    // Sanity-check the recordings before spending a minute training. A muted
+    // mic produces digital silence for the negatives (no fan/room noise at all),
+    // and positives quieter than the background can never separate from it.
+    let neg_max_rms = neg_rms.iter().copied().fold(0.0f32, f32::max);
+    if neg_max_rms < 0.0003 {
+        fail_training(
+            &shared,
+            "Rekaman negatif benar-benar hening (mikrofon mati?). Pastikan mic aktif — bicara biasa dengan suaramu sambil suara ruangan/kipas tetap terdengar selama 25 dtk, lalu coba lagi.",
+        );
+        return;
+    }
     // 5) Trainer subprocess: synthetic TTS (optional) + features + training + eval.
     update(&shared, |t| {
         t.stage = "training".into();

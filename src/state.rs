@@ -694,6 +694,13 @@ pub struct SharedState {
     pub job_save_result: Option<JobSaveResult>,
     /// In-app wake-word training progress + current custom-model info.
     pub wake_train: WakeTrainState,
+    /// While `Some(t)` with `t > now`, the custom personal wake model is
+    /// bypassed (auto falls back to KWS/Whisper) after repeated wake false
+    /// triggers (e.g. fan/room noise scoring above the model threshold).
+    pub wake_custom_suppressed_until: Option<Instant>,
+    /// While `Some(t)` with `t > now`, all wake listening is paused after a
+    /// burst of false triggers (non-wake transcripts from wake-origin turns).
+    pub wake_paused_until: Option<Instant>,
     pub confirm: Option<ConfirmRequest>,
     pub confirm_waiters: HashMap<u64, Sender<bool>>,
     pub input_request: Option<InputRequest>,
@@ -740,6 +747,8 @@ impl SharedState {
             job_runs: Vec::new(),
             job_save_result: None,
             wake_train: WakeTrainState::default(),
+            wake_custom_suppressed_until: None,
+            wake_paused_until: None,
             confirm: None,
             confirm_waiters: HashMap::new(),
             input_request: None,

@@ -175,6 +175,14 @@ pub(crate) struct Worker {
     /// Cancel flag for the in-app wake-word trainer thread (recording loop +
     /// trainer subprocess); `WakeTrainCancel` sets it.
     pub(crate) wake_train_cancel: Arc<AtomicBool>,
+    /// True when the listening session in progress was started by a wake
+    /// event (not Mic/`xyrion trigger`). After STT the transcript must still
+    /// contain the wake phrase, otherwise it is treated as a false trigger and
+    /// dropped before any message/LLM/TTS work.
+    pub(crate) wake_origin_listening: bool,
+    /// Timestamps of recent wake-origin false triggers (pruned to 90 s) used
+    /// to temporarily suspend the custom model / pause wake listening.
+    pub(crate) wake_false_triggers: Vec<std::time::Instant>,
     /// Vision images queued by the currently executing tool (e.g. `baca_file`
     /// on an image or scanned PDF). Drained after each tool call and attached
     /// to the next model request, never shared across turns.

@@ -6389,6 +6389,12 @@ fn choose_wake_engine(
     }
 }
 
+/// Cooldown before wake listening re-arms after any active state (listening,
+/// thinking, speaking, training, a rejected false trigger) or after a
+/// detection. Gives TTS/room echo time to decay and prevents a false-trigger
+/// loop from re-firing within a few hundred milliseconds.
+const WAKE_REARM_COOLDOWN: Duration = Duration::from_millis(1800);
+
 fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
     let mut warned = false;
     let mut kws: Option<KwsEngine> = None;
@@ -6397,26 +6403,43 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
     let mut custom_warned = false;
     let mut custom_failed_sig: Option<Option<std::time::SystemTime>> = None;
     let mut custom_start_failed = false;
+    let mut rearm_at = Instant::now();
     loop {
-        let (enabled, idle, training, audio, voice) = {
+        let now = Instant::now();
+        let (enabled, idle, training, custom_suppressed, wake_paused, audio, voice) = {
             let s = shared.lock().unwrap_or_else(|p| p.into_inner());
             (
                 s.config.audio.wake_enabled,
                 s.state == AssistantState::Idle,
                 s.wake_train.active,
+                s.wake_custom_suppressed_until
+                    .map(|t| now < t)
+                    .unwrap_or(false),
+                s.wake_paused_until.map(|t| now < t).unwrap_or(false),
                 s.config.audio.clone(),
                 s.config.voice.clone(),
             )
         };
-        if !enabled || !idle || training {
-            // Release the helper while a turn/training is active so it cannot
-            // latch stale audio or hold the microphone; it is respawned lazily
-            // on the next idle session.
+        if !enabled || !idle || training || wake_paused {
+            // Release the helper while a turn/training/false-trigger pause is
+            // active so it cannot latch stale audio or hold the microphone;
+            // it is respawned lazily after `WAKE_REARM_COOLDOWN`.
             if kws.is_some() {
                 kws = None;
                 kws_mode = None;
             }
+            if !idle || training || wake_paused {
+                rearm_at = now + WAKE_REARM_COOLDOWN;
+            }
             std::thread::sleep(Duration::from_millis(120));
+            continue;
+        }
+        if now < rearm_at {
+            if kws.is_some() {
+                kws = None;
+                kws_mode = None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
             continue;
         }
         let model_sig = std::fs::metadata(crate::wake_train::model_file(&paths))
@@ -6426,7 +6449,11 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
             custom_start_failed = false;
             custom_failed_sig = None;
         }
-        let custom_available = crate::wake_train::custom_model_available(&paths);
+        // A false-trigger burst suspends the personal model temporarily; the
+        // same audio then runs through KWS/Whisper until the suppression ends
+        // (or the user retrains / saves settings / deletes the model).
+        let custom_available =
+            crate::wake_train::custom_model_available(&paths) && !custom_suppressed;
         let kws_supported = kws_keywords_for_phrase(&audio.wake_phrase).is_some();
         let mut want = choose_wake_engine(&audio.wake_engine, custom_available, kws_supported);
         if want == WakeEngineChoice::Custom && custom_start_failed {
@@ -6491,8 +6518,15 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
                 } else {
                     match run_kws_session(&shared, engine, &audio) {
                         Ok(true) => {
+                            // Send the wake event, drop the helper at once and
+                            // hold off re-arming for the cooldown so a false
+                            // trigger cannot fire again before the worker has
+                            // even started listening.
                             let _ = tx.send(BackendMsg::WakeDetected);
-                            std::thread::sleep(Duration::from_millis(300));
+                            kws = None;
+                            kws_mode = None;
+                            rearm_at = Instant::now() + WAKE_REARM_COOLDOWN;
+                            std::thread::sleep(Duration::from_millis(120));
                             continue;
                         }
                         Ok(false) => continue,
@@ -6649,8 +6683,31 @@ mod v02_tests {
         // the fuzzy fallback must accept it and still reject near-misses.
         assert!(matches_wake_phrase("Hei Xyrion", "Hei Xyrion", 0.5));
         assert!(matches_wake_phrase("Hai Xyrion!", "Hei Xyrion", 0.5));
+        assert!(matches_wake_phrase(
+            "Hei Xyrion, tolong buka browser",
+            "Hei Xyrion",
+            0.5
+        ));
         assert!(!matches_wake_phrase("hey jarvis", "Hei Xyrion", 0.5));
         assert!(!matches_wake_phrase("halo semuanya", "Hei Xyrion", 0.5));
+        // Fan/room-noise false triggers make STT hallucinate unrelated
+        // phrases; wake-origin transcripts like these must be rejected before
+        // any chat/LLM/TTS work (otherwise the wake loop spams messages).
+        for nonsense in [
+            "Terima kasih telah menonton!",
+            "Terima kasih.",
+            "Hmm.",
+            "Halo semuanya apa kabar?",
+            "Jangan lupa like, comment, dan subscribe.",
+            "Sampai jumpa di video berikutnya.",
+            "",
+            "   ",
+        ] {
+            assert!(
+                !matches_wake_phrase(nonsense, "Hei Xyrion", 0.5),
+                "false-trigger transcript must not match wake phrase: {nonsense:?}"
+            );
+        }
     }
 
     #[test]
