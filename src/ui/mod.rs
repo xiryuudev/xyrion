@@ -300,6 +300,10 @@ pub struct Snapshot {
     pub diffs: Vec<DiffEntry>,
     pub facts: Vec<MemoryFact>,
     pub notes: Vec<NoteInfo>,
+    /// Epochs of the shared facts/notes lists (always captured, like
+    /// `job_runs`) so the Memory tab can reconcile optimistic deletes.
+    pub facts_epoch: u64,
+    pub notes_epoch: u64,
     pub inbox: Vec<InboxItem>,
     pub jobs: Vec<JobInfo>,
     /// Recent job execution history (always cloned: capturing it only for the
@@ -343,6 +347,8 @@ impl Snapshot {
             diffs: Vec::new(),
             facts: Vec::new(),
             notes: Vec::new(),
+            facts_epoch: s.facts_epoch,
+            notes_epoch: s.notes_epoch,
             inbox: s.inbox.clone(),
             jobs: s.jobs.clone(),
             job_runs: s.job_runs.clone(),

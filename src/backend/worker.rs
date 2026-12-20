@@ -138,6 +138,14 @@ impl Worker {
                 BackendMsg::Confirm { id, approved } => {
                     crate::state::resolve_confirm(&self.shared, id, approved);
                 }
+                // Memory / Inbox UI mutations only touch SQLite + SharedState,
+                // so service them immediately even while a turn is waiting on
+                // the LLM, TTS, recording, a question or a confirmation modal.
+                BackendMsg::DeleteFact(id) => self.handle_delete_fact(id),
+                BackendMsg::AddFact(content) => self.handle_add_fact(content),
+                BackendMsg::DeleteNote(id) => self.handle_delete_note(id),
+                BackendMsg::MarkInboxRead(id) => self.handle_mark_inbox_read(id),
+                BackendMsg::ClearInbox => self.handle_clear_inbox(),
                 BackendMsg::FinishListening => {
                     if let Some(flag) = &self.finish_listening {
                         flag.store(true, Ordering::SeqCst);
@@ -193,15 +201,96 @@ impl Worker {
 
     pub(crate) fn refresh_facts(&mut self) {
         match self.db.list_facts() {
-            Ok(list) => crate::state::with_shared(&self.shared, |s| s.facts = list),
+            Ok(list) => crate::state::with_shared(&self.shared, |s| {
+                s.facts = list;
+                s.facts_epoch = s.facts_epoch.wrapping_add(1);
+            }),
             Err(e) => eprintln!("xyrion: gagal memuat fakta: {e}"),
         }
     }
 
     pub(crate) fn refresh_notes(&mut self) {
         match self.db.list_notes() {
-            Ok(list) => crate::state::with_shared(&self.shared, |s| s.notes = list),
+            Ok(list) => crate::state::with_shared(&self.shared, |s| {
+                s.notes = list;
+                s.notes_epoch = s.notes_epoch.wrapping_add(1);
+            }),
             Err(e) => eprintln!("xyrion: gagal memuat catatan: {e}"),
+        }
+    }
+
+    /// Lightweight UI mutations that are safe to service while a turn / TTS /
+    /// recording / confirmation is in progress. Without this, deleting a fact
+    /// in the Memory tab stayed visually stuck until the running turn finished
+    /// (the message waited in `pending`), which looked like "Delete does
+    /// nothing until I close and reopen the dashboard".
+    pub(crate) fn handle_delete_fact(&mut self, id: i64) {
+        match self.db.delete_fact(id) {
+            Ok(()) => self.refresh_facts(),
+            Err(e) => {
+                // Bump the epoch even on failure so an optimistic UI row that
+                // was hidden while pending reappears with the error toast.
+                crate::state::with_shared(&self.shared, |s| {
+                    s.facts_epoch = s.facts_epoch.wrapping_add(1);
+                    s.toast(format!("Gagal menghapus fakta: {e}"), true);
+                });
+            }
+        }
+    }
+
+    pub(crate) fn handle_add_fact(&mut self, content: String) {
+        let content = content.trim().to_string();
+        if content.is_empty() {
+            return;
+        }
+        match self.db.add_fact(&content) {
+            Ok(added) => {
+                self.refresh_facts();
+                if added {
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.toast("Fakta ditambahkan ke memori", false);
+                    });
+                }
+            }
+            Err(e) => {
+                crate::state::with_shared(&self.shared, |s| {
+                    s.toast(format!("Gagal menambah fakta: {e}"), true);
+                });
+            }
+        }
+    }
+
+    pub(crate) fn handle_delete_note(&mut self, id: i64) {
+        match self.db.delete_note(id) {
+            Ok(()) => self.refresh_notes(),
+            Err(e) => {
+                crate::state::with_shared(&self.shared, |s| {
+                    s.notes_epoch = s.notes_epoch.wrapping_add(1);
+                    s.toast(format!("Gagal menghapus catatan: {e}"), true);
+                });
+            }
+        }
+    }
+
+    pub(crate) fn handle_mark_inbox_read(&mut self, id: i64) {
+        match self.db.mark_inbox_read(id) {
+            Ok(()) => self.refresh_inbox(),
+            Err(e) => {
+                crate::state::with_shared(&self.shared, |s| {
+                    s.toast(format!("Gagal menandai inbox: {e}"), true);
+                });
+            }
+        }
+    }
+
+    pub(crate) fn handle_clear_inbox(&mut self) {
+        match self.db.clear_inbox() {
+            Ok(()) => self.refresh_inbox(),
+            Err(e) => {
+                crate::state::with_shared(&self.shared, |s| {
+                    s.toast(format!("Gagal membersihkan inbox: {e}"), true);
+                });
+            }
         }
     }
 
@@ -478,43 +567,9 @@ impl Worker {
             BackendMsg::RunSkillTest { slug, args_json } => {
                 self.handle_run_skill_test(&slug, &args_json)
             }
-            BackendMsg::DeleteFact(id) => match self.db.delete_fact(id) {
-                Ok(()) => self.refresh_facts(),
-                Err(e) => {
-                    crate::state::with_shared(&self.shared, |s| {
-                        s.toast(format!("Gagal menghapus fakta: {e}"), true)
-                    });
-                }
-            },
-            BackendMsg::AddFact(content) => {
-                let content = content.trim().to_string();
-                if content.is_empty() {
-                    return;
-                }
-                match self.db.add_fact(&content) {
-                    Ok(added) => {
-                        self.refresh_facts();
-                        if added {
-                            crate::state::with_shared(&self.shared, |s| {
-                                s.toast("Fakta ditambahkan ke memori", false);
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        crate::state::with_shared(&self.shared, |s| {
-                            s.toast(format!("Gagal menambah fakta: {e}"), true)
-                        });
-                    }
-                }
-            }
-            BackendMsg::DeleteNote(id) => match self.db.delete_note(id) {
-                Ok(()) => self.refresh_notes(),
-                Err(e) => {
-                    crate::state::with_shared(&self.shared, |s| {
-                        s.toast(format!("Gagal menghapus catatan: {e}"), true)
-                    });
-                }
-            },
+            BackendMsg::DeleteFact(id) => self.handle_delete_fact(id),
+            BackendMsg::AddFact(content) => self.handle_add_fact(content),
+            BackendMsg::DeleteNote(id) => self.handle_delete_note(id),
             BackendMsg::DeleteJob(id) => match self.db.delete_job(id) {
                 Ok(()) => {
                     self.refresh_jobs();
@@ -533,22 +588,8 @@ impl Worker {
             BackendMsg::SnoozeJob { id, seconds } => self.handle_snooze_job(id, seconds),
             BackendMsg::DuplicateJob(id) => self.handle_duplicate_job(id),
             BackendMsg::ClearJobHistory => self.handle_clear_job_history(),
-            BackendMsg::MarkInboxRead(id) => match self.db.mark_inbox_read(id) {
-                Ok(()) => self.refresh_inbox(),
-                Err(e) => {
-                    crate::state::with_shared(&self.shared, |s| {
-                        s.toast(format!("Gagal menandai inbox: {e}"), true)
-                    });
-                }
-            },
-            BackendMsg::ClearInbox => match self.db.clear_inbox() {
-                Ok(()) => self.refresh_inbox(),
-                Err(e) => {
-                    crate::state::with_shared(&self.shared, |s| {
-                        s.toast(format!("Gagal membersihkan inbox: {e}"), true)
-                    });
-                }
-            },
+            BackendMsg::MarkInboxRead(id) => self.handle_mark_inbox_read(id),
+            BackendMsg::ClearInbox => self.handle_clear_inbox(),
             BackendMsg::RollbackDiff(id) => self.handle_rollback_diff(id),
             BackendMsg::NewSession => self.handle_new_session(),
             BackendMsg::RunJob(id) => self.handle_run_job(id),
@@ -2017,6 +2058,7 @@ impl Worker {
                 crate::state::with_shared(&shared, |s| {
                     if !added.is_empty() {
                         s.facts = db_facts;
+                        s.facts_epoch = s.facts_epoch.wrapping_add(1);
                         let detail = added
                             .iter()
                             .map(|f| format!("+ {f}"))

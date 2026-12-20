@@ -611,6 +611,11 @@ pub struct SharedState {
     pub diffs: Vec<DiffEntry>,
     pub facts: Vec<MemoryFact>,
     pub notes: Vec<NoteInfo>,
+    /// Bumped whenever `facts` / `notes` are replaced from the DB (or a
+    /// mutation fails). The Memory tab uses these to reconcile optimistic
+    /// delete state even when the backend was busy when Delete was clicked.
+    pub facts_epoch: u64,
+    pub notes_epoch: u64,
     pub inbox: Vec<InboxItem>,
     pub jobs: Vec<JobInfo>,
     /// Recent job execution history (newest first), capped by
@@ -657,6 +662,8 @@ impl SharedState {
             diffs: Vec::new(),
             facts: Vec::new(),
             notes: Vec::new(),
+            facts_epoch: 0,
+            notes_epoch: 0,
             inbox: Vec::new(),
             jobs: Vec::new(),
             job_runs: Vec::new(),

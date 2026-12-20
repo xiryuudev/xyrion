@@ -2063,6 +2063,115 @@ fn worker_jobs_notify_opens_chat_when_configured_and_catch_up_skip_policy() {
     shutdown(&tx, &root);
 }
 
+#[test]
+fn worker_memory_deletes_and_adds_are_serviced_while_turn_busy() {
+    // Reproduces the "Delete in Memory does nothing until I close and reopen
+    // the dashboard" report: the worker used to queue DeleteFact/AddFact while
+    // an LLM/TTS/recording wait was in progress, so the Memory list stayed
+    // stale until the turn finished. Memory/inbox UI mutations are now
+    // serviced immediately from pump_control, and the UI also hides the row
+    // optimistically.
+    let server = MockServer::start(|req| {
+        if is_memory_extraction(req) {
+            return mock_final("[]");
+        }
+        let text = last_user_text(req);
+        if text.contains("lambat") {
+            std::thread::sleep(Duration::from_millis(2200));
+            return mock_final("Selesai lambat.");
+        }
+        mock_final("?")
+    });
+    let (paths, root) = temp_paths("memory-busy");
+    let id = {
+        let db = Database::open(&paths.db_file()).expect("buka db");
+        assert!(db
+            .add_fact("Fakta uji yang akan dihapus saat sibuk")
+            .unwrap());
+        db.list_facts().expect("list facts")[0].id
+    };
+    let cfg = test_config(server.port);
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle
+                && !s.skills.is_empty()
+                && s.facts.iter().any(|f| f.id == id)
+        }),
+        "worker tidak siap / fakta awal tidak termuat"
+    );
+
+    // Start a slow foreground turn (mock LLM sleeps ~2.2 s).
+    let t0 = std::time::Instant::now();
+    let _ = tx.send(BackendMsg::UserText {
+        text: "Jawab lambat ya".into(),
+        speak: false,
+    });
+    assert!(
+        wait_until(&shared, Duration::from_secs(5), |s| {
+            s.state == AssistantState::Thinking
+        }),
+        "turn lambat tidak mulai; state={:?}",
+        with_shared(&shared, |s| s.state)
+    );
+
+    // DeleteFact must be processed immediately, well before the slow turn ends.
+    let _ = tx.send(BackendMsg::DeleteFact(id));
+    assert!(
+        wait_until(&shared, Duration::from_millis(1200), |s| {
+            s.facts.iter().all(|f| f.id != id)
+        }),
+        "DeleteFact tidak diproses saat turn sibuk; elapsed={:?} state={:?} facts={:?}",
+        t0.elapsed(),
+        with_shared(&shared, |s| s.state),
+        with_shared(&shared, |s| s.facts.clone())
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(1700),
+        "delete harus selesai sebelum turn lambat selesai (elapsed {:?})",
+        t0.elapsed()
+    );
+
+    // AddFact during the same busy turn must also be immediate.
+    let _ = tx.send(BackendMsg::AddFact("Fakta baru saat sibuk".into()));
+    assert!(
+        wait_until(&shared, Duration::from_millis(1200), |s| {
+            s.facts.iter().any(|f| f.content == "Fakta baru saat sibuk")
+        }),
+        "AddFact tidak diproses saat turn sibuk; elapsed={:?}",
+        t0.elapsed()
+    );
+
+    // The slow turn still completes normally after servicing the UI mutations.
+    assert!(
+        wait_until(&shared, Duration::from_secs(12), |s| {
+            s.state == AssistantState::Idle
+                && s.conversation.iter().any(|m| m.text == "Selesai lambat.")
+        }),
+        "turn lambat tidak selesai; conv={:?}",
+        with_shared(&shared, |s| s.conversation.clone())
+    );
+    let db = Database::open(&paths.db_file()).expect("buka db");
+    let contents: Vec<String> = db
+        .list_facts()
+        .expect("list facts")
+        .into_iter()
+        .map(|f| f.content)
+        .collect();
+    assert!(
+        !contents.iter().any(|c| c.contains("akan dihapus")),
+        "fakta yang dihapus masih ada di DB: {:?}",
+        contents
+    );
+    assert!(
+        contents.iter().any(|c| c == "Fakta baru saat sibuk"),
+        "fakta baru tidak ada di DB: {:?}",
+        contents
+    );
+    shutdown(&tx, &root);
+}
+
 // ── extra integration tests ─────────────────────────────────────────────────
 
 /// Minimal GET-only HTTP server returning a fixed HTML body.
