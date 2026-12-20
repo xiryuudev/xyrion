@@ -175,8 +175,10 @@ pub fn endpoint_url(base_url: &str) -> Result<String, String> {
     }
 }
 
-/// `reasoning_effort` is only sent when explicitly configured (never for
-/// `""` or `"auto"`).
+/// Configured reasoning effort, or `None` when unset / `"auto"`.
+///
+/// `"none"` and its aliases (`"off"`, `"disabled"`) are not sent as
+/// `reasoning_effort`; see [`thinking_disabled`] and [`build_request_body`].
 fn reasoning_effort_value(profile: &LlmProfile) -> Option<&str> {
     let effort = profile.reasoning_effort.trim();
     if effort.is_empty() || effort.eq_ignore_ascii_case("auto") {
@@ -186,7 +188,27 @@ fn reasoning_effort_value(profile: &LlmProfile) -> Option<&str> {
     }
 }
 
-/// Convert tool definitions (already OpenAI-shaped) into the request body.
+/// Whether the configured effort asks to turn thinking off.
+///
+/// Some OpenAI-compatible gateways (e.g. openkodo for DeepSeek models)
+/// advertise `"none"` in `/models` but ignore `reasoning_effort: "none"` and
+/// still return `reasoning_content` / reasoning tokens. They honor
+/// `enable_thinking: false` instead (verified for both blocking and SSE
+/// streaming requests, including tool calls).
+fn thinking_disabled(effort: &str) -> bool {
+    matches!(
+        effort.to_ascii_lowercase().as_str(),
+        "none" | "off" | "disabled"
+    )
+}
+
+/// Build the (blocking) Chat Completions request body. Tools are included only
+/// when the profile supports them. Reasoning mapping:
+/// - unset / `"auto"` → neither `reasoning_effort` nor `enable_thinking`;
+/// - `"none"` / `"off"` / `"disabled"` → `enable_thinking: false` and no
+///   `reasoning_effort` (avoids sending a conflicting effort hint);
+/// - any other explicit effort (`"low"`, `"medium"`, `"high"`, `"max"`, …) →
+///   `reasoning_effort` only; `enable_thinking` is not sent.
 pub fn build_request_body(
     profile: &LlmProfile,
     messages: &[OutgoingMessage],
@@ -204,14 +226,19 @@ pub fn build_request_body(
         body["tool_choice"] = json!("auto");
     }
     if let Some(effort) = reasoning_effort_value(profile) {
-        body["reasoning_effort"] = json!(effort);
+        if thinking_disabled(effort) {
+            body["enable_thinking"] = json!(false);
+        } else {
+            body["reasoning_effort"] = json!(effort);
+        }
     }
     body
 }
 
 /// Request body for an SSE streaming call. `include_stream_options` adds
 /// `stream_options.include_usage` (retried without it when a provider rejects
-/// the field).
+/// the field). Reasoning fields follow the same mapping as
+/// [`build_request_body`] (so `"none"` streams with `enable_thinking: false`).
 pub fn build_stream_request_body(
     profile: &LlmProfile,
     messages: &[OutgoingMessage],

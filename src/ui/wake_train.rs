@@ -31,7 +31,7 @@ use super::{theme, widgets, Ctx};
 /// Fallback wake phrase shown when no model / no phrase was provided yet.
 const DEFAULT_PHRASE: &str = "Hei Xyrion";
 /// Positive clip count used for display before the backend reports a target.
-const DEFAULT_POS_TARGET: u32 = 24;
+const DEFAULT_POS_TARGET: u32 = 36;
 /// Negative recording length used for display before the backend reports one.
 const DEFAULT_NEG_TARGET_MS: u32 = 25_000;
 /// Minimum metric-tile width; tiles wrap into balanced rows below this.
@@ -399,7 +399,7 @@ fn seed_phrase(state: &mut SettingsUi, model: Option<&WakeModelInfo>) {
         if state.wake_train_phrase.trim().is_empty() {
             state.wake_train_phrase = default_phrase(model);
         }
-        state.wake_train_synthetic = true;
+        state.wake_train_synthetic = false;
         state.wake_train_phrase_init = true;
         return;
     }
@@ -700,6 +700,9 @@ fn progress_panel(ui: &mut Ui, ctx: &Ctx, state: &SettingsUi, wt: &WakeTrainStat
     } else {
         DEFAULT_POS_TARGET
     };
+    let pos_far_from = wt.pos_far_from;
+    let current_pos = (pos_done + 1).min(pos_target);
+    let pos_is_far = pos_far_from > 0 && current_pos >= pos_far_from;
     let neg_done_ms = wt.neg_done_ms;
     let neg_target_ms = if wt.neg_target_ms > 0 {
         wt.neg_target_ms
@@ -759,8 +762,7 @@ fn progress_panel(ui: &mut Ui, ctx: &Ctx, state: &SettingsUi, wt: &WakeTrainStat
                 // done/target.
                 let msg = wt.message.trim();
                 let heading = if is_pos {
-                    let current = (pos_done + 1).min(pos_target);
-                    pos_heading(ctx.t("wake_train_big_pos_prefix"), current, pos_target)
+                    pos_heading(ctx.t("wake_train_big_pos_prefix"), current_pos, pos_target)
                 } else if is_neg {
                     ctx.t("wake_train_big_neg").to_string()
                 } else {
@@ -794,7 +796,11 @@ fn progress_panel(ui: &mut Ui, ctx: &Ctx, state: &SettingsUi, wt: &WakeTrainStat
                         .selectable(false),
                     );
                     let fallback = if is_pos {
-                        fill_phrase(ctx.t("wake_train_pos_instruction"), phrase)
+                        if pos_is_far {
+                            fill_phrase(ctx.t("wake_train_pos_instruction_far"), phrase)
+                        } else {
+                            fill_phrase(ctx.t("wake_train_pos_instruction"), phrase)
+                        }
                     } else {
                         ctx.t("wake_train_neg_instruction").to_string()
                     };
@@ -1447,6 +1453,7 @@ mod tests {
         "wake_train_big_pos_prefix",
         "wake_train_big_neg",
         "wake_train_pos_instruction",
+        "wake_train_pos_instruction_far",
         "wake_train_neg_instruction",
         "wake_train_counter_pos",
         "wake_train_counter_neg",
@@ -1804,7 +1811,7 @@ mod tests {
     #[test]
     fn default_phrase_constant_is_used_by_form_steps() {
         assert_eq!(DEFAULT_PHRASE, "Hei Xyrion");
-        assert_eq!(DEFAULT_POS_TARGET, 24);
+        assert_eq!(DEFAULT_POS_TARGET, 36);
         assert_eq!(DEFAULT_NEG_TARGET_MS, 25_000);
     }
 }

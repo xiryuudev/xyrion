@@ -75,6 +75,32 @@ fn state_hint(lang: Lang, state: AssistantState) -> &'static str {
     crate::i18n::t(lang, super::compact::hint_key(state))
 }
 
+/// Maximum width of a message bubble for the available row width.
+///
+/// At most 70% of the row, capped at 600 logical px, and always leaving an
+/// 8 px margin on the right so a long prompt can never touch or cross the
+/// window edge (the user bubble is right-aligned).
+fn bubble_max_width(available: f32) -> f32 {
+    let avail = if available.is_finite() {
+        available.max(0.0)
+    } else {
+        0.0
+    };
+    (avail * 0.70)
+        .clamp(180.0, 600.0)
+        .min((avail - 8.0).max(120.0))
+}
+
+/// Shorten the collapsed tool-step summary header ("3 steps: a → b → c") so a
+/// long list of step names cannot widen the chat column.
+fn steps_summary(n: usize, word: &str, steps: &[String]) -> String {
+    let joined = steps.join(" → ");
+    let mut chars = joined.chars();
+    let short: String = chars.by_ref().take(96).collect();
+    let suffix = if chars.next().is_some() { "…" } else { "" };
+    format!("{n} {word}: {short}{suffix}")
+}
+
 fn bubble(
     ui: &mut Ui,
     ctx: &Ctx,
@@ -91,14 +117,17 @@ fn bubble(
     mctx: &crate::media::MediaCtx,
 ) {
     let theme = ctx.theme;
-    let max_w = (ui.available_width() * 0.70).clamp(180.0, 600.0);
+    let max_w = bubble_max_width(ui.available_width());
+    // Frame adds 12 px inner margin on both sides; constrain the inner width so
+    // the whole bubble (content + padding) stays within `max_w`.
+    let inner_max = (max_w - 24.0).max(80.0);
     Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
-            ui.set_max_width(max_w);
+            ui.set_max_width(inner_max);
             // Explicit vertical layout: `Frame` inherits the parent layout, and
             // in a right-to-left row the caption/text would otherwise sit side
             // by side.
@@ -145,11 +174,16 @@ fn bubble(
                         mctx,
                     );
                 } else {
-                    ui.add(
-                        Label::new(RichText::new(&msg.text).size(13.5).color(text_color))
-                            .wrap_mode(TextWrapMode::Wrap)
-                            .selectable(true),
-                    );
+                    // Plain user prompt: explicit width scope + Wrap; egui's
+                    // Label breaks long unbroken tokens anywhere when wrapping.
+                    ui.scope(|ui| {
+                        ui.set_max_width(inner_max);
+                        ui.add(
+                            Label::new(RichText::new(&msg.text).size(13.5).color(text_color))
+                                .wrap_mode(TextWrapMode::Wrap)
+                                .selectable(true),
+                        );
+                    });
                 }
             });
         });
@@ -299,8 +333,7 @@ fn message(
                 } else {
                     ctx.t("chat_steps")
                 };
-                let joined = msg.steps.join(" → ");
-                let header = format!("{n} {word}: {joined}");
+                let header = steps_summary(n, word, &msg.steps);
                 ui.add_space(2.0);
                 let max_w = (ui.available_width() * 0.82).clamp(200.0, 720.0);
                 ui.scope(|ui| {
@@ -337,6 +370,7 @@ fn message(
                                             .monospace()
                                             .color(theme.text),
                                     )
+                                    .wrap_mode(TextWrapMode::Wrap)
                                     .selectable(true),
                                 );
                             });
@@ -593,6 +627,11 @@ pub fn show(
         .auto_shrink([false, false])
         .stick_to_bottom(true)
         .show(ui, |ui| {
+            // Pin the transcript content to the viewport width. A wide child
+            // (long token, table, code block, tool step) must never widen the
+            // scroll content, because right-aligned user bubbles would then be
+            // anchored to the expanded right edge and clipped by the window.
+            ui.set_width(max_w);
             ui.set_max_width(max_w);
             if msgs.is_empty() {
                 widgets::empty_state(
@@ -603,7 +642,11 @@ pub fn show(
                 );
             } else {
                 for idx in 0..msgs.len() {
-                    message(ui, ctx, idx, msgs, &mut state.markdown, media_ui, mctx);
+                    ui.scope(|ui| {
+                        ui.set_width(max_w);
+                        ui.set_max_width(max_w);
+                        message(ui, ctx, idx, msgs, &mut state.markdown, media_ui, mctx);
+                    });
                 }
                 // Live thinking preview while the model reasons (hidden while
                 // waiting for user input so the input panel is the focus).
@@ -661,5 +704,40 @@ pub fn show(
 
     if finish_requested || finish_enter {
         let _ = ctx.tx.send(BackendMsg::FinishListening);
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    #[test]
+    fn bubble_width_never_exceeds_the_row_or_600px() {
+        for avail in [0.0f32, 120.0, 320.0, 800.0, 1115.0, 1475.0, 1920.0] {
+            let w = bubble_max_width(avail);
+            assert!(w <= 600.0, "avail {avail}: {w} > 600");
+            assert!(
+                w <= (avail - 8.0).max(120.0) + 0.001,
+                "avail {avail}: {w} exceeds row minus margin"
+            );
+            assert!(w >= 120.0);
+        }
+        // 70% of a narrow row, 180 px floor, 600 px cap.
+        assert!((bubble_max_width(300.0) - 210.0).abs() < 0.01);
+        assert!((bubble_max_width(100.0) - 120.0).abs() < 0.01);
+        assert!((bubble_max_width(1475.0) - 600.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn steps_summary_is_truncated_so_it_cannot_widen_the_chat() {
+        let steps = vec!["a".repeat(120), "b".repeat(80)];
+        let header = steps_summary(2, "steps", &steps);
+        assert!(header.ends_with('…'));
+        assert!(header.chars().count() <= 2 + 1 + 5 + 2 + 97);
+        let short = vec!["baca_file".to_string(), "tampilkan".to_string()];
+        assert_eq!(
+            steps_summary(2, "steps", &short),
+            "2 steps: baca_file → tampilkan"
+        );
     }
 }

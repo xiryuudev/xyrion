@@ -404,6 +404,7 @@ fn model_option_label(id: &str, name: &str) -> String {
 fn effort_label(ctx: &Ctx, effort: &str) -> String {
     match effort {
         "" | "auto" => ctx.t("set_profile_reasoning_auto").to_string(),
+        "none" | "off" | "disabled" => ctx.t("set_effort_none").to_string(),
         "low" => ctx.t("set_effort_low").to_string(),
         "medium" => ctx.t("set_effort_medium").to_string(),
         "high" => ctx.t("set_effort_high").to_string(),

@@ -71,12 +71,18 @@ file:
 given.  `SCORE` is the maximum raw model score over the continuous stream (no
 reset, same trailing silence, same warm-up skip) in 6 decimals; it is the same
 per-clip score the trainer uses for threshold evaluation (`count > 0` requires
-`SCORE >= threshold` **and** the runtime energy/noise gate to pass — stationary
-fan/room noise is gated even when its raw score crosses the threshold, so a
-gated-out clip can show `SCORE >= threshold` with `count = 0`).  A reset+cooldown
-detector only runs when `SCORE` crosses the threshold.  The helper exits 0 when
-every file could be read, nonzero otherwise; unreadable files are reported on
-stderr and skipped.
+`SCORE >= threshold` **and** the model's adaptive noise gate to allow the
+window).  The gate follows `model.json` `noise_gate` (missing field -> ON, the
+safe default): the trainer turns it OFF only when fan/room clips were supplied
+(`session/noise/*.wav` or `--noise-wav`) and their conservative augmented score
+`fan_raw_max_aug` (clips at 1.0-2.2x gains + 30 s tiled streams) is at least
+0.20 below the threshold AND <= 0.30 absolute; otherwise stationary fan/room
+noise is gated even when its raw score crosses the threshold (a gated-out clip
+can show `SCORE >= threshold` with `count = 0`).  If `--threshold` is lowered
+below the model's `fan_raw_max` or `fan_raw_max_aug`, the gate is forced ON.  A reset+cooldown detector only
+runs when `SCORE` crosses the threshold.  The helper exits 0 when every file
+could be read, nonzero otherwise; unreadable files are reported on stderr and
+skipped.
 
 Model / feature files
 ---------------------
@@ -211,10 +217,15 @@ def build_detector(
     """Create the feature model + scorer + detector (raises WakeError)."""
     scorer = wc.ModelScorer(paths["model"])
     models = wc.FeatureModels(paths["feature_dir"], ncpu=1, debug=debug)
+    # Adaptive energy gate: model.json noise_gate=False only when the trainer
+    # verified fan_raw_max <= threshold - 0.20; older models have no field and
+    # default to the safe gate ON.
+    noise_gate = bool(paths["model"].get("noise_gate", True))
     return wc.WakeDetector(
         models,
         scorer,
         threshold=threshold,
+        noise_gate=noise_gate,
         on_score=on_score,
     )
 
@@ -364,6 +375,9 @@ def run_test_wav(
     scorer: wc.ModelScorer,
     files: Sequence[str],
     threshold: Optional[float],
+    noise_gate: bool = True,
+    fan_raw_max: Optional[float] = None,
+    fan_raw_max_aug: Optional[float] = None,
     debug: bool = False,
 ) -> int:
     """Scan WAV files, print `WAV <path> <count> <labels>` + `SCORE <max>`.
@@ -399,8 +413,17 @@ def run_test_wav(
         detections = 0
         if max_score >= effective_threshold:
             # Count runtime detections with reset + cooldown semantics.  Only
-            # needed when the clip crosses the threshold at least once.
-            detector = wc.WakeDetector(models, scorer, threshold=effective_threshold)
+            # needed when the clip crosses the threshold at least once.  The
+            # model's adaptive noise_gate is applied; if --threshold is lowered
+            # below the model's fan_raw_max, force the gate ON for safety.
+            gate = bool(noise_gate)
+            if not gate and fan_raw_max is not None and effective_threshold < float(fan_raw_max):
+                gate = True
+            if not gate and fan_raw_max_aug is not None and effective_threshold < float(fan_raw_max_aug):
+                gate = True
+            detector = wc.WakeDetector(
+                models, scorer, threshold=effective_threshold, noise_gate=gate
+            )
             detector.feed(pcm)
             detector.feed_silence(wc.TRAILING_SILENCE_SECONDS)
             detections = detector.detections
@@ -449,8 +472,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             scorer = wc.ModelScorer(paths["model"])
             models = wc.FeatureModels(paths["feature_dir"], ncpu=1, debug=debug)
             _log(debug, "feature models + scorer loaded")
+            model = paths["model"]
             return run_test_wav(
-                models, scorer, args.test_wav, args.threshold, debug=debug
+                models,
+                scorer,
+                args.test_wav,
+                args.threshold,
+                noise_gate=bool(model.get("noise_gate", True)),
+                fan_raw_max=(
+                    float(model["fan_raw_max"])
+                    if isinstance(model.get("fan_raw_max"), (int, float))
+                    else None
+                ),
+                fan_raw_max_aug=(
+                    float(model["fan_raw_max_aug"])
+                    if isinstance(model.get("fan_raw_max_aug"), (int, float))
+                    else None
+                ),
+                debug=debug,
             )
 
         def on_score(seen: int, score: float) -> None:

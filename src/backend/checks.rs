@@ -613,18 +613,46 @@ pub fn run(paths: &AppPaths) -> Result<(), String> {
             "body LLM: tools tetap dikirim walau supports_tools=false",
         ));
     }
-    // reasoning_effort is only sent when explicitly configured (not "" / "auto").
+    // Reasoning mapping: explicit levels go out as `reasoning_effort` only;
+    // "none" disables thinking via `enable_thinking: false` and omits
+    // `reasoning_effort`; "" / "auto" sends neither.
     let mut effort_profile = profile.clone();
     effort_profile.reasoning_effort = "high".into();
     let body3 = llm::build_request_body(&effort_profile, &msgs, &openai_tools);
     if body3.get("reasoning_effort").and_then(|v| v.as_str()) != Some("high") {
         return Err(fail("body LLM: reasoning_effort 'high' tidak dikirim"));
     }
+    if body3.get("enable_thinking").is_some() {
+        return Err(fail(
+            "body LLM: enable_thinking tidak boleh dikirim untuk effort 'high'",
+        ));
+    }
+    effort_profile.reasoning_effort = "low".into();
+    let body_low = llm::build_request_body(&effort_profile, &msgs, &openai_tools);
+    if body_low.get("reasoning_effort").and_then(|v| v.as_str()) != Some("low")
+        || body_low.get("enable_thinking").is_some()
+    {
+        return Err(fail(
+            "body LLM: effort 'low' harus mengirim reasoning_effort tanpa enable_thinking",
+        ));
+    }
+    effort_profile.reasoning_effort = "none".into();
+    let body_none = llm::build_request_body(&effort_profile, &msgs, &openai_tools);
+    if body_none.get("enable_thinking").and_then(|v| v.as_bool()) != Some(false) {
+        return Err(fail(
+            "body LLM: effort 'none' harus mengirim enable_thinking=false",
+        ));
+    }
+    if body_none.get("reasoning_effort").is_some() {
+        return Err(fail(
+            "body LLM: effort 'none' tidak boleh mengirim reasoning_effort",
+        ));
+    }
     effort_profile.reasoning_effort = "auto".into();
     let body4 = llm::build_request_body(&effort_profile, &msgs, &openai_tools);
-    if body4.get("reasoning_effort").is_some() {
+    if body4.get("reasoning_effort").is_some() || body4.get("enable_thinking").is_some() {
         return Err(fail(
-            "body LLM: reasoning_effort 'auto' tidak boleh dikirim",
+            "body LLM: reasoning_effort 'auto' tidak boleh mengirim reasoning_effort/enable_thinking",
         ));
     }
     // Streaming body: stream=true + stream_options.include_usage (retry variant without it).
@@ -644,6 +672,17 @@ pub fn run(paths: &AppPaths) -> Result<(), String> {
     {
         return Err(fail(
             "body stream retry: stream_options seharusnya tidak dikirim",
+        ));
+    }
+    // Streaming with effort "none": same enable_thinking=false mapping + stream=true.
+    effort_profile.reasoning_effort = "none".into();
+    let stream_none = llm::build_stream_request_body(&effort_profile, &msgs, &openai_tools, true);
+    if stream_none.get("enable_thinking").and_then(|v| v.as_bool()) != Some(false)
+        || stream_none.get("reasoning_effort").is_some()
+        || stream_none.get("stream").and_then(|v| v.as_bool()) != Some(true)
+    {
+        return Err(fail(
+            "body stream 'none': harus enable_thinking=false + stream=true tanpa reasoning_effort",
         ));
     }
     // Mock response parsing: content parts + tool_calls + usage.

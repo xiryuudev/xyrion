@@ -300,6 +300,152 @@ fn selftest_checks_pass_in_temp_dir() {
 }
 
 #[test]
+fn request_body_reasoning_effort_mapping() {
+    use crate::backend::llm::{build_request_body, build_stream_request_body, OutgoingMessage};
+
+    let msgs = vec![
+        OutgoingMessage::system("sistem"),
+        OutgoingMessage::user("halo"),
+    ];
+    let mut profile = LlmProfile::default();
+    profile.model = "mock-model".into();
+
+    // Auto / empty → neither reasoning field (blocking and streaming).
+    for effort in ["", "auto", " AUTO "] {
+        profile.reasoning_effort = effort.into();
+        let body = build_request_body(&profile, &msgs, &[]);
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "auto/empty tidak boleh mengirim reasoning_effort: {effort:?}"
+        );
+        assert!(
+            body.get("enable_thinking").is_none(),
+            "auto/empty tidak boleh mengirim enable_thinking: {effort:?}"
+        );
+        let stream = build_stream_request_body(&profile, &msgs, &[], true);
+        assert!(stream.get("reasoning_effort").is_none());
+        assert!(stream.get("enable_thinking").is_none());
+        assert_eq!(stream.get("stream").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    // Explicit levels → reasoning_effort only; never enable_thinking.
+    for effort in ["low", "medium", "high", "max"] {
+        profile.reasoning_effort = effort.into();
+        let body = build_request_body(&profile, &msgs, &[]);
+        assert_eq!(
+            body.get("reasoning_effort").and_then(|v| v.as_str()),
+            Some(effort)
+        );
+        assert!(
+            body.get("enable_thinking").is_none(),
+            "level {effort} tidak boleh mengirim enable_thinking"
+        );
+        let stream = build_stream_request_body(&profile, &msgs, &[], false);
+        assert_eq!(
+            stream.get("reasoning_effort").and_then(|v| v.as_str()),
+            Some(effort)
+        );
+        assert!(stream.get("enable_thinking").is_none());
+        assert!(stream.get("stream_options").is_none());
+    }
+
+    // "none" (plus aliases, case-insensitive) → enable_thinking:false and no
+    // reasoning_effort, in both blocking and streaming bodies.
+    for effort in ["none", "NONE", " None ", "off", "disabled"] {
+        profile.reasoning_effort = effort.into();
+        let body = build_request_body(&profile, &msgs, &[]);
+        assert_eq!(
+            body.get("enable_thinking").and_then(|v| v.as_bool()),
+            Some(false),
+            "effort {effort:?} harus mengirim enable_thinking=false"
+        );
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "effort {effort:?} tidak boleh mengirim reasoning_effort"
+        );
+        let stream = build_stream_request_body(&profile, &msgs, &[], true);
+        assert_eq!(
+            stream.get("enable_thinking").and_then(|v| v.as_bool()),
+            Some(false),
+            "stream effort {effort:?}"
+        );
+        assert!(stream.get("reasoning_effort").is_none());
+        assert_eq!(stream.get("stream").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            stream
+                .get("stream_options")
+                .and_then(|v| v.get("include_usage"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+}
+
+#[test]
+fn chat_stream_request_body_for_none_and_low_effort() {
+    use crate::backend::llm::{chat_stream, OutgoingMessage};
+    use std::sync::Mutex;
+
+    // Mock server returns plain JSON (like providers that ignore stream:true);
+    // chat_stream still sends the streaming body, which is what we assert on.
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_for_server = seen.clone();
+    let server = MockServer::start(move |req| {
+        seen_for_server.lock().unwrap().push(req.clone());
+        mock_final("jawaban tanpa reasoning")
+    });
+    let mut profile = LlmProfile::default();
+    profile.base_url = format!("http://127.0.0.1:{}/v1", server.port);
+    profile.api_key = "sk-test-mock".into();
+    profile.model = "mock-model".into();
+    let cancel = AtomicBool::new(false);
+
+    // effort "none": enable_thinking=false, no reasoning_effort.
+    profile.reasoning_effort = "none".into();
+    let mut reasoning_out = String::new();
+    let resp = chat_stream(
+        &profile,
+        &[OutgoingMessage::user("halo")],
+        &[],
+        10,
+        &cancel,
+        &mut |delta| reasoning_out.push_str(delta),
+    )
+    .expect("chat_stream effort none");
+    assert_eq!(resp.content, "jawaban tanpa reasoning");
+    assert!(resp.reasoning.is_empty());
+    assert!(reasoning_out.is_empty());
+
+    // effort "low": reasoning_effort=low, no enable_thinking.
+    profile.reasoning_effort = "low".into();
+    let resp = chat_stream(
+        &profile,
+        &[OutgoingMessage::user("halo")],
+        &[],
+        10,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("chat_stream effort low");
+    assert_eq!(resp.content, "jawaban tanpa reasoning");
+
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 2, "dua request streaming terkirim");
+    assert_eq!(
+        reqs[0].get("enable_thinking").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert!(reqs[0].get("reasoning_effort").is_none());
+    assert_eq!(reqs[0].get("stream").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        reqs[1].get("reasoning_effort").and_then(|v| v.as_str()),
+        Some("low")
+    );
+    assert!(reqs[1].get("enable_thinking").is_none());
+    assert_eq!(reqs[1].get("stream").and_then(|v| v.as_bool()), Some(true));
+}
+
+#[test]
 fn job_time_helpers() {
     use crate::backend::tools::jobs::{format_local, parse_at};
     use crate::schedule::{ScheduleKind, ScheduleSpec};

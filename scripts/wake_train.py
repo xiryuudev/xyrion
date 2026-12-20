@@ -252,6 +252,35 @@ NEGATIVE_TRAILING_SILENCE = 1.5
 # the model cannot learn "quiet = wake phrase" (real user positives are quiet,
 # ~0.015-0.04 RMS, while their talking negatives are louder, ~0.045-0.06 RMS).
 POSITIVE_GAINS = (0.6, 0.8, 1.3, 1.7, 2.2)
+# Far-field positives: the user standing away from the laptop -> speech is
+# attenuated while room/fan noise remains at its natural level.  Variants:
+# (tag, speech_attenuation, noise_gain).  Noise gain 1.0 = user's room-tone
+# RMS (from low-energy frames), 1.8-2.2 = fan audible, 3.0 = loud fan.
+FAR_VARIANTS = (
+    ("far0.35", 0.35, 1.0),
+    ("far0.5", 0.5, 1.0),
+    ("far0.35quiet", 0.35, 0.5),
+)
+FAR_FALLBACK_NOISE_RMS = 0.011
+# Adaptive runtime energy gate: without noise clips the model is not verified on
+# fan audio, so the gate stays ON.  With fan/room clips (session/noise/*.wav or
+# --noise-wav) the trainer evaluates their raw streaming scores; the gate is
+# turned OFF only when the model itself keeps fan_raw_max at least this far
+# below the selected threshold (so far/quiet wake calls are not energy-gated).
+NOISE_GATE_MARGIN = 0.20
+# Conservative absolute cap on the augmented fan/noise score (see 5b): in the
+# v0.9.3 36-clip simulations a model whose augmented noise-clip max was > 0.30
+# still scored 0.72-0.93 on longer/full fan captures (margin +0.03 / -0.08 vs
+# threshold), so the gate is only turned OFF when BOTH the relative margin and
+# this absolute cap hold.  Models with aug max <= 0.30 had full-fan margin
+# >= +0.15 (0.64 vs 0.80).
+NOISE_GATE_ABS_MAX = 0.30
+# Augmented fan/noise evaluation: each noise clip is scored at several gains
+# and the clips are also scored as longer tiled streams (both orders), because
+# short clips at 1.0x can miss bursts/continuation effects that a longer fan
+# capture triggers.
+FAN_AUG_GAINS = (1.0, 1.5, 2.0, 2.2)
+FAN_AUG_STREAM_SECONDS = 30.0
 AUGMENT_NOISE_SIGMA = 0.010  # additive white Gaussian noise (~-40 dBFS)
 AUGMENT_SHIFT_SECONDS = 0.08
 POS_MAX_WINDOWS_PER_VARIANT = 3  # speech-aware context starts kept per variant
@@ -563,13 +592,38 @@ def load_clip_list(
     return clips
 
 
+def stratified_holdout_indices(n: int, k: int) -> List[int]:
+    """Pick ``k`` evenly spread indices across recording order (0..n-1).
+
+    The last-N holdout is confounded with recording order: users often record
+    near/loud clips first and far/standing clips last (or try a new position at
+    the end), so a last-N holdout evaluates ONLY the hard far clips while
+    training gets only near clips.  Evenly spaced indices keep every recording
+    phase (near and far) represented in both train and held-out sets.
+    """
+    if k <= 0 or n <= 0:
+        return []
+    k = min(k, n)
+    picked: List[int] = []
+    for i in range(k):
+        j = int(math.floor((i + 0.5) * n / float(k)))
+        j = min(n - 1, max(0, j))
+        while j in picked and j + 1 < n:
+            j += 1
+        while j in picked and j - 1 >= 0:
+            j -= 1
+        picked.append(j)
+    return sorted(set(picked))
+
+
 def holdout_counts(n_pos: int, n_neg: int) -> Tuple[int, int]:
     """How many of the last user clips to hold out for evaluation.
 
-    Positives: min(5, max(2, round(n_pos/5))) for n_pos >= 8 (5 of 24, 2 of 12),
-    fewer (max 2) for tiny sessions, never leaving zero training positives.
-    Negatives: last 2 (1 when only 2 clips, 0 when only 1) so at least one
-    negative stays in training.
+    Positives: min(5, max(2, round(n_pos/5))) for n_pos >= 8 (5 of 24, 5 of 36,
+    2 of 12), fewer (max 2) for tiny sessions, never leaving zero training
+    positives.  Negatives: 1 when there are 2-5 clips (v0.9.3: 2 silent fan +
+    3 talking -> all talking negatives stay in training; the one held-out
+    negative is the second silent clip), 2 when more than 5, 0 when only 1.
     """
     if n_pos <= 1:
         hp = 0
@@ -581,7 +635,12 @@ def holdout_counts(n_pos: int, n_neg: int) -> Tuple[int, int]:
         hp = min(hp, n_pos - 1)
     if n_neg <= 1:
         hn = 0
-    elif n_neg == 2:
+    elif n_neg <= 5:
+        # v0.9.3 negative plan: 2 silent fan/room clips + 3 talking clips.  Hold
+        # out only ONE negative (the interleaved index 1, i.e. the second silent
+        # clip) so ALL talking negatives stay in training: holding out an unseen
+        # talking style risks a false positive on the user's own ordinary speech
+        # (measured: hardest held-out talking clip scored 0.96 when excluded).
         hn = 1
     else:
         hn = 2
@@ -1160,18 +1219,57 @@ def positive_window_starts(
 
 
 # ── Positive / negative training examples ────────────────────────────────────
+def _make_far_variant(
+    pcm: np.ndarray,
+    atten: float,
+    noise_source: Optional[np.ndarray],
+    noise_rms: float,
+    noise_gain: float,
+    seed: int,
+) -> np.ndarray:
+    """Simulate a far-field capture: attenuated speech + natural room/fan noise."""
+    clip = np.asarray(pcm, dtype=np.int16).reshape(-1)
+    base = wc.int16_to_float(clip)
+    need = clip.size
+    if need == 0:
+        return clip
+    rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+    src = np.asarray(noise_source if noise_source is not None else [], dtype=np.int16).reshape(-1)
+    target = float(noise_rms or FAR_FALLBACK_NOISE_RMS) * float(noise_gain)
+    if src.size:
+        reps = int(math.ceil(need / float(src.size))) + 1
+        tiled = np.tile(src, reps)
+        off = int(rng.integers(0, max(1, tiled.size - need)))
+        nz = wc.int16_to_float(tiled[off : off + need])
+        cur = float(np.sqrt(np.mean(nz * nz)))
+        if cur > 1e-9 and target > 0.0:
+            nz = nz * np.float32(target / cur)
+        else:
+            nz = rng.normal(0.0, max(0.005, target), size=need).astype(np.float32)
+    else:
+        nz = rng.normal(0.0, max(0.005, target), size=need).astype(np.float32)
+    out = base * np.float32(atten) + nz.astype(np.float32)
+    return wc.float_to_int16(out)
+
+
 def positive_variants(
     pcm: np.ndarray,
     noise_seed: int,
     augment: bool = True,
+    noise_source: Optional[np.ndarray] = None,
+    noise_rms: float = 0.0,
 ) -> List[Tuple[str, np.ndarray, float]]:
     """Build ``(tag, waveform, trailing_silence_seconds)`` variants for one positive clip.
 
     ``orig`` gets the full 1.5 s context (also used for evaluation); augmented
     variants get 0.5 s trailing silence, enough for their context windows.
-    Augmentations: gain 0.7, gain 1.3, mild Gaussian noise, +80 ms start shift
-    (prepend silence), -80 ms start shift (trim up to 80 ms of leading silence
-    and pad the end).  Nothing is trimmed past the start of speech.
+    Augmentations: gain 0.6/0.8/1.3/1.7/2.2, mild Gaussian noise, +80 ms start
+    shift (prepend silence), -80 ms start shift (trim up to 80 ms of leading
+    silence and pad the end), and far-field simulation (speech attenuated
+    0.35/0.45/0.5x plus room/fan noise at natural/louder levels; see
+    FAR_VARIANTS) so the model learns the user calling from away from the
+    laptop (standing, far from mic) instead of only near/loud clips.
+    Nothing is trimmed past the start of speech.
     """
     clip = _pad_to_seconds(pcm, POSITIVE_MIN_SECONDS)
     base = wc.int16_to_float(clip)
@@ -1220,6 +1318,17 @@ def positive_variants(
                 POSITIVE_AUG_TRAILING_SILENCE,
             )
         )
+    # Far-field variants (always added: real user far clips are the hard cases;
+    # with no usable room-noise source a neutral room-tone noise is used).
+    for i, (tag, atten, noise_gain) in enumerate(FAR_VARIANTS):
+        seed = (int(noise_seed) ^ (0xFA4 + i * 0x101)) & 0xFFFFFFFF
+        variants.append(
+            (
+                tag,
+                _make_far_variant(clip, atten, noise_source, noise_rms, noise_gain, seed),
+                POSITIVE_AUG_TRAILING_SILENCE,
+            )
+        )
     return variants
 
 
@@ -1236,6 +1345,8 @@ def build_positive_examples(
     pcm: np.ndarray,
     name: str,
     augment: bool,
+    noise_source: Optional[np.ndarray] = None,
+    noise_rms: float = 0.0,
     debug: bool = False,
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     """Extract positive training windows + runtime-equivalent eval windows.
@@ -1249,7 +1360,9 @@ def build_positive_examples(
     equals the set ``--test-wav`` takes its ``SCORE`` from.
     """
     seed = (TRAIN_SEED + zlib.crc32(name.encode("utf-8"))) & 0xFFFFFFFF
-    variants = positive_variants(pcm, seed, augment=augment)
+    variants = positive_variants(
+        pcm, seed, augment=augment, noise_source=noise_source, noise_rms=noise_rms
+    )
     seen = set()
     blocks: List[np.ndarray] = []
     eval_windows: Optional[np.ndarray] = None
@@ -1370,51 +1483,51 @@ def extract_noise_source(
         need = int(round(NOISE_FALLBACK_MAX_SECONDS / wc.CHUNK_SECONDS))
         selected = cand[:need]
         source = "fallback-quietest<=%.3f" % limit
-    # External fan/room captures are pure noise: use all their low-energy frames
-    # (up to NOISE_EXTERNAL_MAX_SECONDS) so they dominate the fan part of the
-    # noise source while quiet user frames contribute the room tone.
-    ext_chunks: List[np.ndarray] = []
+    # External fan/room captures are pure noise: keep them CONTIGUOUS (a random
+    # slice per file), never shuffled 80 ms chunks.  Shuffling destroys the
+    # fan's temporal/spectral continuity; a model trained on shuffled noise did
+    # not reject real continuous fan (measured: pure-noise 0.05 vs real fan
+    # 0.99).  Quiet user frames contribute the room-tone part.
+    ext_segments: List[np.ndarray] = []
     if extra_noise:
-        ext_all: List[np.ndarray] = []
-        for _name, pcm in extra_noise:
-            x = wc.int16_to_float(pcm)
-            n = wc.CHUNK_SAMPLES
-            for i in range(0, x.size - n + 1, n):
-                ext_all.append(np.ascontiguousarray(pcm[i : i + n], dtype=np.int16))
+        per_file = NOISE_EXTERNAL_MAX_SECONDS / float(len(extra_noise))
         rng_e = np.random.default_rng(TRAIN_SEED ^ 0x46414E21)  # "FAN!"
-        order_e = rng_e.permutation(len(ext_all))
-        take_e = min(len(ext_all), int(round(NOISE_EXTERNAL_MAX_SECONDS / wc.CHUNK_SECONDS)))
-        ext_chunks = [ext_all[int(i)] for i in order_e[:take_e]]
-        source += f" + external-fan({take_e * wc.CHUNK_SECONDS:.1f}s)"
-
-    if selected and ext_chunks:
-        # Balance: ~40% quiet-frame room tone + ~60% external fan chunks.
+        for _name, pcm in extra_noise:
+            n = min(pcm.size, int(round(per_file * SAMPLE_RATE)))
+            if n <= 0:
+                continue
+            start = int(rng_e.integers(0, max(1, pcm.size - n + 1)))
+            ext_segments.append(np.ascontiguousarray(pcm[start : start + n], dtype=np.int16))
+        source += (
+            f" + external-fan-contiguous({sum(x.size for x in ext_segments) / SAMPLE_RATE:.1f}s)"
+        )
+    max_user_quiet = max(
+        0.0, NOISE_SOURCE_MAX_SECONDS - sum(x.size for x in ext_segments) / SAMPLE_RATE
+    )
+    user_room: List[np.ndarray] = []
+    if selected and max_user_quiet > 0.0:
         rng = np.random.default_rng(TRAIN_SEED ^ 0x4E4F4953)  # "NOIS"
-        n_total = int(round(NOISE_SOURCE_MAX_SECONDS / wc.CHUNK_SECONDS))
-        n_ext = min(len(ext_chunks), int(round(0.6 * n_total)))
-        n_user = min(len(selected), n_total - n_ext)
-        order_u = rng.permutation(len(selected))[:n_user]
-        order_e2 = rng.permutation(len(ext_chunks))[:n_ext]
-        chosen = [selected[int(i)] for i in order_u] + [ext_chunks[int(i)] for i in order_e2]
-        rng.shuffle(chosen)
-        out = np.concatenate(chosen).astype(np.int16)
-    elif ext_chunks:
-        rng = np.random.default_rng(TRAIN_SEED ^ 0x4E4F4953)
-        order_e2 = rng.permutation(len(ext_chunks))[: int(round(NOISE_SOURCE_MAX_SECONDS / wc.CHUNK_SECONDS))]
-        out = np.concatenate([ext_chunks[int(i)] for i in order_e2]).astype(np.int16)
+        order_u = rng.permutation(len(selected))
+        n_u = min(len(selected), int(round(max_user_quiet / wc.CHUNK_SECONDS)))
+        user_room = [selected[int(i)][1] for i in order_u[:n_u]]
+    if ext_segments or user_room:
+        # Room tone (stationary chunks) first, then the contiguous fan capture,
+        # so random slices through the source still contain long continuous fan
+        # segments for mixing and pure-noise negatives.
+        out = np.concatenate(user_room + ext_segments).astype(np.int16)
     elif selected:
         rng = np.random.default_rng(TRAIN_SEED ^ 0x4E4F4953)
         order = rng.permutation(len(selected))
         take = min(len(selected), int(round(NOISE_SOURCE_MAX_SECONDS / wc.CHUNK_SECONDS)))
-        chosen = [selected[int(i)] for i in order[:take]]
-        out = np.concatenate([c[1] for c in chosen]).astype(np.int16)
+        out = np.concatenate([selected[int(i)][1] for i in order[:take]]).astype(np.int16)
     else:
         return np.zeros(0, dtype=np.int16)
     _dbg(
         debug,
         f"noise source: {len(chunks)} user frames inspected, {len(selected)} eligible "
-        f"({source}), {len(ext_chunks)} external chunks -> {out.size / SAMPLE_RATE:.2f}s, "
-        f"rms={_clip_rms(out):.4f}",
+        f"({source}); room-tone {sum(x.size for x in user_room) / SAMPLE_RATE:.2f}s + "
+        f"fan {sum(x.size for x in ext_segments) / SAMPLE_RATE:.2f}s -> "
+        f"{out.size / SAMPLE_RATE:.2f}s, rms={_clip_rms(out):.4f}",
     )
     return out
 
@@ -1776,13 +1889,20 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
             "(butuh neg/*.wav)"
         )
     hp, hn = holdout_counts(len(user_pos), len(user_neg))
-    n_train_pos = len(user_pos) - hp
-    train_pos_clips = user_pos[:n_train_pos]
-    eval_pos_clips = user_pos[n_train_pos:] if hp > 0 else list(user_pos)
-    train_neg_clips = user_neg[: len(user_neg) - hn]
-    eval_neg_clips = user_neg[len(user_neg) - hn :] if hn > 0 else list(user_neg)
+    pos_holdout_idx = set(stratified_holdout_indices(len(user_pos), hp))
+    neg_holdout_idx = set(stratified_holdout_indices(len(user_neg), hn))
+    train_pos_clips = [c for i, c in enumerate(user_pos) if i not in pos_holdout_idx]
+    eval_pos_clips = [c for i, c in enumerate(user_pos) if i in pos_holdout_idx]
+    train_neg_clips = [c for i, c in enumerate(user_neg) if i not in neg_holdout_idx]
+    eval_neg_clips = [c for i, c in enumerate(user_neg) if i in neg_holdout_idx]
     eval_pos_on_train = hp == 0
     eval_neg_on_train = hn == 0
+    _dbg(
+        debug,
+        f"stratified holdout: pos indices {sorted(pos_holdout_idx)} "
+        f"({[n for n, _ in eval_pos_clips]}), neg indices {sorted(neg_holdout_idx)} "
+        f"({[n for n, _ in eval_neg_clips]})",
+    )
     _dbg(
         debug,
         f"user clips: pos={len(user_pos)} (train={len(train_pos_clips)}, heldout={hp}), "
@@ -1922,7 +2042,15 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
         pos_weights.append(np.full(windows.shape[0], float(total_weight) / windows.shape[0]))
 
     for name, pcm in train_pos_clips:
-        wins, eval_w = build_positive_examples(models, pcm, name, augment=True, debug=debug)
+        wins, eval_w = build_positive_examples(
+            models,
+            pcm,
+            name,
+            augment=True,
+            noise_source=noise_source,
+            noise_rms=noise_rms,
+            debug=debug,
+        )
         _add_pos_clip(wins, POS_USER_CLIP_WEIGHT)
         if eval_w is not None:
             eval_pos_windows[name] = eval_w
@@ -2024,6 +2152,7 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
     pos_total_weight = float(W_pos.sum())
     total_neg_weight = NEG_TO_POS_WEIGHT_RATIO * pos_total_weight
     if n_synth_neg == 0:
+        synth_neg_window_weight = 0.0
         if n_noise_neg == 0:
             user_neg_window_weight = total_neg_weight / float(max(1, n_user_neg))
             noise_neg_window_weight = 0.0
@@ -2031,9 +2160,13 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
             user_neg_window_weight = 0.0
             noise_neg_window_weight = total_neg_weight / float(n_noise_neg)
         else:
-            denom = NEG_USER_TO_SYNTH_WEIGHT * float(n_user_neg) + NEG_NOISE_TO_SYNTH_WEIGHT * float(n_noise_neg)
-            noise_neg_window_weight = total_neg_weight / denom
-            user_neg_window_weight = NEG_USER_TO_SYNTH_WEIGHT * noise_neg_window_weight
+            denom = (
+                NEG_USER_TO_SYNTH_WEIGHT * float(n_user_neg)
+                + NEG_NOISE_TO_SYNTH_WEIGHT * float(n_noise_neg)
+            )
+            unit_weight = total_neg_weight / denom
+            user_neg_window_weight = NEG_USER_TO_SYNTH_WEIGHT * unit_weight
+            noise_neg_window_weight = NEG_NOISE_TO_SYNTH_WEIGHT * unit_weight
     else:
         denom = (
             NEG_USER_TO_SYNTH_WEIGHT * float(n_user_neg)
@@ -2224,6 +2357,70 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
         f"FP {all_neg_fp}/{len(all_neg_scores)} negatif",
     )
 
+    # ── 5b. Fan/noise gate decision (conservative) ──────────────────────────
+    # `fan_raw_max`: original fan/room clips only (1.0x), same streaming eval as
+    # --test-wav/held-out positives (1.5 s trailing silence, runtime windows,
+    # raw model score, no gate).
+    # `fan_raw_max_aug`: max over those clips at gains FAN_AUG_GAINS (1.0-2.2x)
+    # AND over longer tiled streams built from the clips (both orders, 30 s) —
+    # short clips at 1.0x can miss bursts/continuation effects that full fan
+    # captures trigger.  The energy gate is turned OFF only when BOTH:
+    #   fan_raw_max_aug <= threshold - NOISE_GATE_MARGIN (0.20)  AND
+    #   fan_raw_max_aug <= NOISE_GATE_ABS_MAX (0.30)
+    # (and noise clips exist); otherwise noise_gate=true (safe default).
+    fan_raw_scores: Dict[str, float] = {}
+    fan_aug_scores: Dict[str, float] = {}
+    for nm, pcm in external_noise:
+        nw = models.streaming_windows(_context_audio(pcm, wc.TRAILING_SILENCE_SECONDS))
+        fan_raw_scores[nm] = _max_score_windows(scorer, nw)
+        base = wc.int16_to_float(pcm)
+        for gain in FAN_AUG_GAINS:
+            gwave = wc.float_to_int16(base * np.float32(gain))
+            gw = models.streaming_windows(_context_audio(gwave, wc.TRAILING_SILENCE_SECONDS))
+            fan_aug_scores[f"{nm}@{gain:g}x"] = _max_score_windows(scorer, gw)
+    if external_noise:
+        # Tiled longer streams (both clip orders) to expose continuation/burst
+        # sensitivity that 5 s clips alone may miss.
+        clips_i16 = [pcm for _nm, pcm in external_noise]
+        stream_n = int(round(FAN_AUG_STREAM_SECONDS * SAMPLE_RATE))
+        for order_tag, ordered in (("fwd", clips_i16), ("rev", list(reversed(clips_i16)))):
+            unit = np.concatenate(ordered).astype(np.int16)
+            reps = int(math.ceil(stream_n / float(max(1, unit.size))))
+            long_stream = np.tile(unit, reps)[:stream_n].astype(np.int16)
+            lw = models.streaming_windows(_context_audio(long_stream, wc.TRAILING_SILENCE_SECONDS))
+            fan_aug_scores[f"tiled_{order_tag}"] = _max_score_windows(scorer, lw)
+    fan_raw_max: Optional[float] = max(fan_raw_scores.values()) if fan_raw_scores else None
+    fan_raw_max_aug: Optional[float] = max(fan_aug_scores.values()) if fan_aug_scores else None
+    if fan_raw_max_aug is not None and fan_raw_max_aug <= float(threshold) - NOISE_GATE_MARGIN and fan_raw_max_aug <= NOISE_GATE_ABS_MAX:
+        noise_gate = False
+        noise_gate_reason = (
+            f"fan_raw_max_aug <= min(threshold - {NOISE_GATE_MARGIN:g}, {NOISE_GATE_ABS_MAX:g}) "
+            f"({fan_raw_max_aug:.3f} <= {min(float(threshold) - NOISE_GATE_MARGIN, NOISE_GATE_ABS_MAX):.3f}); "
+            "fan safely below threshold"
+        )
+    elif fan_raw_max_aug is not None:
+        noise_gate = True
+        noise_gate_reason = (
+            f"fan_raw_max_aug {fan_raw_max_aug:.3f} not safely below threshold "
+            f"(need <= {float(threshold) - NOISE_GATE_MARGIN:.2f} relative and <= {NOISE_GATE_ABS_MAX:g} "
+            f"absolute); energy gate kept ON"
+        )
+    else:
+        noise_gate = True
+        noise_gate_reason = "no fan/noise clips (session/noise/*.wav or --noise-wav); energy gate kept ON"
+    _dbg(
+        debug,
+        f"noise gate: fan_raw_max="
+        f"{'n/a' if fan_raw_max is None else f'{fan_raw_max:.4f}'} "
+        f"fan_raw_max_aug="
+        f"{'n/a' if fan_raw_max_aug is None else f'{fan_raw_max_aug:.4f}'} "
+        f"threshold={threshold:.2f} -> noise_gate={noise_gate} ({noise_gate_reason}); "
+        f"raw="
+        + ", ".join(f"{k}={v:.3f}" for k, v in fan_raw_scores.items())
+        + "; aug="
+        + ", ".join(f"{k}={v:.3f}" for k, v in fan_aug_scores.items()),
+    )
+
     # ── 6. Assemble metrics, write model.json + metrics.json + --json-out ────
     trained_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     model_path = (out_dir / MODEL_FILENAME).resolve()
@@ -2323,6 +2520,17 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
             "synth_pos_level_jitter": list(SYNTH_POS_LEVEL_JITTER),
             "synth_neg_level_jitter": list(SYNTH_NEG_LEVEL_JITTER),
             "threshold_scan": threshold_scan,
+            "noise_gate": bool(noise_gate),
+            "fan_raw_max": None if fan_raw_max is None else round(float(fan_raw_max), 6),
+            "fan_raw_max_aug": None if fan_raw_max_aug is None else round(float(fan_raw_max_aug), 6),
+            "fan_raw_scores": {k: round(float(v), 6) for k, v in fan_raw_scores.items()},
+            "fan_aug_scores": {k: round(float(v), 6) for k, v in fan_aug_scores.items()},
+            "fan_aug_gains": list(FAN_AUG_GAINS),
+            "fan_aug_stream_seconds": float(FAN_AUG_STREAM_SECONDS),
+            "noise_clips": [nm for nm, _ in external_noise],
+            "noise_gate_margin": float(NOISE_GATE_MARGIN),
+            "noise_gate_abs_max": float(NOISE_GATE_ABS_MAX),
+            "noise_gate_reason": noise_gate_reason,
             "holdout_pos_scores": {k: round(float(v), 6) for k, v in heldout_pos_scores.items()},
             "holdout_neg_scores": {k: round(float(v), 6) for k, v in heldout_neg_scores.items()},
             "all_pos_hits": int(all_pos_hits),
@@ -2337,6 +2545,11 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
     base_model["phrase"] = phrase
     base_model["trained_at"] = trained_at
     base_model["threshold"] = round(float(threshold), 4)
+    base_model["noise_gate"] = bool(noise_gate)
+    base_model["fan_raw_max"] = None if fan_raw_max is None else round(float(fan_raw_max), 6)
+    base_model["fan_raw_max_aug"] = (
+        None if fan_raw_max_aug is None else round(float(fan_raw_max_aug), 6)
+    )
     base_model["metrics"] = metrics
 
     progress(98, f"Menulis model ke {out_dir}…")

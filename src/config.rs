@@ -202,7 +202,10 @@ pub struct LlmProfile {
     pub vision: bool,
     /// Total context window in tokens (input + output). 0 = unknown.
     pub context_window: u32,
-    /// Reasoning effort: "" (auto/default), "low", "medium", "high", "max".
+    /// Reasoning effort: "" (auto/default), "low", "medium", "high", "max",
+    /// or "none" (also "off"/"disabled"). Explicit levels are sent as
+    /// `reasoning_effort`; "none" disables thinking via `enable_thinking:
+    /// false` because some gateways ignore `reasoning_effort: "none"`.
     pub reasoning_effort: String,
 }
 

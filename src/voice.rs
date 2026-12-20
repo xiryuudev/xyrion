@@ -6436,6 +6436,11 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
     let mut custom_warned = false;
     let mut custom_failed_sig: Option<Option<std::time::SystemTime>> = None;
     let mut custom_start_failed = false;
+    // After a transient custom-helper failure, retry the personal model after
+    // this deadline instead of staying on KWS/Whisper until the model file
+    // changes (a crash or a momentary audio error must not disable the
+    // personal model for the rest of the session).
+    let mut custom_retry_at: Option<Instant> = None;
     let mut rearm_at = Instant::now();
     loop {
         let now = Instant::now();
@@ -6481,6 +6486,16 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
         if custom_failed_sig != Some(model_sig) {
             custom_start_failed = false;
             custom_failed_sig = None;
+            custom_retry_at = None;
+        }
+        if custom_start_failed {
+            if let Some(at) = custom_retry_at {
+                if Instant::now() >= at {
+                    custom_start_failed = false;
+                    custom_failed_sig = None;
+                    custom_retry_at = None;
+                }
+            }
         }
         // A false-trigger burst suspends the personal model temporarily; the
         // same audio then runs through KWS/Whisper until the suppression ends
@@ -6517,6 +6532,7 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
                             custom_warned = false;
                             custom_start_failed = false;
                             custom_failed_sig = None;
+                            custom_retry_at = None;
                         } else {
                             kws_warned = false;
                         }
@@ -6525,6 +6541,7 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
                         if want == WakeEngineChoice::Custom {
                             custom_start_failed = true;
                             custom_failed_sig = Some(model_sig);
+                            custom_retry_at = Some(Instant::now() + Duration::from_secs(30));
                             if !custom_warned {
                                 eprintln!(
                                     "xyrion wake: model custom tidak bisa dimuat ({e}); fallback ke KWS/Whisper."
@@ -6570,6 +6587,7 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
                                 );
                                 custom_start_failed = true;
                                 custom_failed_sig = Some(model_sig);
+                                custom_retry_at = Some(Instant::now() + Duration::from_secs(30));
                                 custom_warned = false;
                             } else {
                                 eprintln!("xyrion wake: KWS error: {e}; fallback ke Whisper tiny.");

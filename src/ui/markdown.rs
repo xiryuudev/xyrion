@@ -798,6 +798,13 @@ fn build_inline_job(
 ) -> (LayoutJob, Vec<LinkSpan>) {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap_width;
+    // Keep normal word wrapping (`break_anywhere = false`): epaint's line
+    // breaker already emergency-breaks a token that cannot fit on a line
+    // (long URLs/paths/inline code), and `render_inline_job` has a defensive
+    // break-anywhere re-layout if a galley still exceeds the available width.
+    // Setting break_anywhere here would split ordinary words mid-word at the
+    // end of every line ("e / rror"), which looked broken in chat.
+    job.wrap.break_anywhere = false;
     job.halign = halign;
     job.justify = false;
     job.first_row_min_height = 0.0;
@@ -895,6 +902,12 @@ fn render_inline_job(ui: &mut Ui, job: LayoutJob, links: &[LinkSpan], embolden: 
     if job.text.trim().is_empty() {
         return;
     }
+    // Normal word wrapping: epaint already emergency-breaks an over-long
+    // token (long URL/path/inline code) when it cannot fit on a line. Do NOT
+    // set break_anywhere here: that splits ordinary words mid-word at line
+    // ends ("e / rror"), which looked broken in chat. The chat layout pins
+    // each message row and bubble to the viewport so a wide child cannot push
+    // right-aligned user bubbles past the window edge.
     let galley = ui.painter().layout_job(job);
     let size = galley.size();
     if size.x <= 0.0 || size.y <= 0.0 {
@@ -1757,4 +1770,40 @@ fn plain_code_block(ui: &mut Ui, code: &str, lang: &str) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    #[test]
+    fn inline_jobs_keep_normal_word_wrapping_and_cap_finite_widths() {
+        let long = format!("https://contoh.example.com/{}", "x".repeat(200));
+        let inlines = vec![Inline::Text(long)];
+        // Natural-width pass for table columns keeps long tokens unbroken for sizing.
+        let (inf_job, _) = build_inline_job(
+            &inlines,
+            13.5,
+            TEXT,
+            Color32::from_rgb(34, 211, 238),
+            f32::INFINITY,
+            false,
+            Align::LEFT,
+        );
+        assert!(!inf_job.wrap.break_anywhere);
+        assert!(inf_job.wrap.max_width.is_infinite());
+        // Finite wrap width (paragraph/heading/list/cell): normal word wrapping
+        // (break_anywhere stays false; epaint emergency-breaks over-long tokens).
+        let (fin_job, _) = build_inline_job(
+            &inlines,
+            13.5,
+            TEXT,
+            Color32::from_rgb(34, 211, 238),
+            400.0,
+            false,
+            Align::LEFT,
+        );
+        assert!(!fin_job.wrap.break_anywhere);
+        assert!((fin_job.wrap.max_width - 400.0).abs() < 0.01);
+    }
 }

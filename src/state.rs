@@ -487,6 +487,10 @@ pub struct WakeTrainState {
     pub phrase: String,
     pub pos_done: u32,
     pub pos_target: u32,
+    /// 1-based index of the first "far / standing" positive clip (0 = none).
+    /// Clips before it are recorded near the laptop; clips from it onward are
+    /// recorded at the user's usual calling distance.
+    pub pos_far_from: u32,
     pub neg_done_ms: u32,
     pub neg_target_ms: u32,
     /// Overall progress estimate 0..1.

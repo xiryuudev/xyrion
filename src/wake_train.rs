@@ -27,7 +27,13 @@ use serde_json::Value;
 use crate::config::AppPaths;
 use crate::state::{Shared, WakeModelInfo, WakeTrainMetrics, WakeTrainState};
 
-pub const POS_TARGET: u32 = 24;
+/// Positive clips: 24 near the laptop + 12 at the user's usual calling
+/// distance ("far"/standing) so the model learns both levels, not just a
+/// close-to-the-mic voice.
+pub const POS_TARGET: u32 = 36;
+/// Number of near-laptop positive clips; the remaining `POS_TARGET - POS_NEAR`
+/// clips are recorded standing/far.
+pub const POS_NEAR: u32 = 24;
 const POS_CLIP_MS: u64 = 2000;
 const POS_GAP_MS: u64 = 900;
 pub const NEG_TARGET_MS: u32 = 25_000;
@@ -478,6 +484,7 @@ pub fn start_training(
             phrase: phrase.clone(),
             pos_done: 0,
             pos_target: POS_TARGET,
+            pos_far_from: POS_NEAR + 1,
             neg_done_ms: 0,
             neg_target_ms: NEG_TARGET_MS,
             progress: 0.0,
@@ -580,12 +587,17 @@ fn run_training(
     // as soon as `wake_train.active` is set).
     sleep_cancel(400, &cancel);
 
-    // 3) Record positive clips (24 × 2 s).
+    // 3) Record positive clips: 24 near the laptop, then 12 far/standing.
     update(&shared, |t| {
         t.stage = "recording_pos".into();
         t.pos_target = POS_TARGET;
+        t.pos_far_from = POS_NEAR + 1;
         t.pos_done = 0;
-        t.message = format!("Bersiap… siapkan mengucapkan \"{phrase}\"");
+        t.message = format!(
+            "Bersiap… {} klip dekat laptop, lalu {} klip jauh/berdiri — siapkan mengucapkan \"{phrase}\"",
+            POS_NEAR,
+            POS_TARGET - POS_NEAR
+        );
         t.progress = 0.03;
     });
     sleep_cancel(1200, &cancel);
@@ -597,7 +609,13 @@ fn run_training(
         }
         update(&shared, |t| {
             t.pos_done = i - 1;
-            t.message = format!("REKAM {i}/{POS_TARGET} — ucapkan \"{phrase}\" sekarang");
+            t.message = if i <= POS_NEAR {
+                format!("REKAM {i}/{POS_TARGET} — ucapkan \"{phrase}\" sekarang (dekat laptop)")
+            } else {
+                format!(
+                    "REKAM {i}/{POS_TARGET} — JAUH: berdiri di posisi biasa memanggil, ucapkan \"{phrase}\" sekarang"
+                )
+            };
             t.progress = 0.03 + 0.47 * ((i - 1) as f32 / POS_TARGET as f32);
         });
         let samples = match crate::voice::record_training_clip(
@@ -639,17 +657,25 @@ fn run_training(
         return;
     }
 
-    // 4) Record 25 s of negatives (5 × 5 s chunks).
+    // 4) Record 25 s of negatives (5 × 5 s chunks): the first 2 chunks (10 s)
+    // are ambient-only (room/fan, stay silent) and are also saved under
+    // `noise/` so the trainer gets pure fan/room negatives + a clean noise
+    // source; the last 3 chunks (15 s) are normal speech in the user's voice.
     update(&shared, |t| {
         t.stage = "recording_neg".into();
         t.neg_target_ms = NEG_TARGET_MS;
         t.neg_done_ms = 0;
         t.message = format!(
-            "Rekam negatif 0/{NEG_TARGET_MS} dtk — bicara biasa dengan suaramu (mis. hitung 1–10 / baca kalimat) sambil suara ruangan/kipas tetap terdengar; jangan ucapkan frasa wake"
+            "Rekam negatif 0/{NEG_TARGET_MS} dtk — 10 dtk pertama: DIAM, biarkan suara ruangan/kipas terdengar (jangan ucapkan frasa wake)"
         );
         t.progress = 0.51;
     });
     sleep_cancel(500, &cancel);
+    let noise_dir = session.join("noise");
+    if let Err(e) = fs::create_dir_all(&noise_dir) {
+        fail_training(&shared, &format!("gagal membuat folder noise: {e}"));
+        return;
+    }
     let mut neg_rms: Vec<f32> = Vec::with_capacity(NEG_CHUNKS as usize);
     for j in 1..=NEG_CHUNKS {
         if cancel.load(Ordering::SeqCst) {
@@ -677,13 +703,28 @@ fn run_training(
             fail_training(&shared, &format!("gagal menyimpan rekaman negatif: {e}"));
             return;
         }
+        // Keep the ambient-only chunks as pure room/fan recordings for the
+        // trainer (`session/noise/*.wav`): pure-noise negatives + noise source.
+        if j <= 2 {
+            let noise_path = noise_dir.join(format!("room_{j:02}.wav"));
+            if let Err(e) = write_wav_16k(&noise_path, &samples) {
+                fail_training(&shared, &format!("gagal menyimpan rekaman ruangan: {e}"));
+                return;
+            }
+        }
         let done = j * NEG_CHUNK_MS as u32;
         update(&shared, |t| {
             t.neg_done_ms = done;
             t.progress = 0.51 + 0.1 * (j as f32 / NEG_CHUNKS as f32);
-            t.message = format!(
-                "Rekam negatif {done}/{NEG_TARGET_MS} dtk — bicara biasa dengan suaramu (hitung 1–10 / baca kalimat); kipas/ruangan boleh tetap menyala…"
-            );
+            t.message = if j <= 2 {
+                format!(
+                    "Rekam negatif {done}/{NEG_TARGET_MS} dtk — DIAM dulu, biarkan suara ruangan/kipas terdengar (10 dtk pertama)…"
+                )
+            } else {
+                format!(
+                    "Rekam negatif {done}/{NEG_TARGET_MS} dtk — sekarang BICARA biasa dengan suaramu (hitung 1–10 / baca kalimat); kipas/ruangan tetap menyala…"
+                )
+            };
         });
     }
     // Sanity-check the recordings before spending a minute training. A muted
