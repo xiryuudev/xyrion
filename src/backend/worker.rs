@@ -24,6 +24,20 @@ use std::time::{Duration, Instant};
 /// up to 6 per call; extra calls in the same round are capped here).
 const MAX_VISION_IMAGES_PER_ROUND: usize = 8;
 
+/// Outcome of checking a wake-origin transcript after STT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeTranscriptOutcome {
+    /// The transcript contains the wake phrase (fuzzy match).
+    AcceptPhrase,
+    /// The wake phrase was spoken before recording started; the recording
+    /// contains a real spoken command (enough speech-like energy), so accept
+    /// the transcript even though the phrase is absent.
+    AcceptCommand,
+    /// No clear speech in the recording (fan/room/silence false trigger) and
+    /// the transcript is unrelated; drop it and feed the breaker.
+    DropFalseWake,
+}
+
 impl Worker {
     pub(crate) fn new(shared: Shared, paths: AppPaths, rx: Receiver<BackendMsg>) -> Option<Self> {
         let db = match Database::open(&paths.db_file()) {
@@ -1163,11 +1177,34 @@ impl Worker {
         (custom_active && count >= 2, count >= 3)
     }
 
-    /// A wake-detected listening turn produced a transcript that does not
-    /// contain the wake phrase (fan/room noise, a hallucinated STT phrase, or
-    /// somebody talking nearby). Never send it to the LLM/TTS: drop it, show
-    /// why, and suspend the custom model / wake after repeated false triggers.
-    fn handle_false_wake(&mut self, transcript: &str, phrase: &str, stt_engine: &str) {
+    /// Classify a wake-origin transcript. The wake phrase is usually spoken
+    /// *before* the helper fires and recording starts, so a normal follow-up
+    /// command ("Tampilkan jadwal besok.") often does NOT contain the phrase.
+    /// Such a command is accepted when the recorded utterance has real
+    /// speech-like energy; only low-energy fan/room/silence recordings with an
+    /// unrelated transcript are dropped as false triggers.
+    fn classify_wake_transcript(phrase_match: bool, speech_ms: u32) -> WakeTranscriptOutcome {
+        if phrase_match {
+            WakeTranscriptOutcome::AcceptPhrase
+        } else if speech_ms >= crate::voice::WAKE_MIN_SPEECH_MS {
+            WakeTranscriptOutcome::AcceptCommand
+        } else {
+            WakeTranscriptOutcome::DropFalseWake
+        }
+    }
+
+    /// A wake-detected listening turn produced an unrelated transcript from a
+    /// recording with no clear speech (fan/room noise or silence, where STT
+    /// hallucinates phrases like "Terima kasih telah menonton!"). Never send it
+    /// to the LLM/TTS: drop it, show why, and suspend the custom model / wake
+    /// after repeated false triggers.
+    fn handle_false_wake(
+        &mut self,
+        transcript: &str,
+        phrase: &str,
+        stt_engine: &str,
+        speech_ms: u32,
+    ) {
         let now = Instant::now();
         self.wake_false_triggers
             .retain(|t| now.duration_since(*t) < Duration::from_secs(90));
@@ -1181,9 +1218,10 @@ impl Worker {
         let heard = crate::backend::truncate_exact(transcript.trim(), 90);
         crate::state::with_shared(&self.shared, |s| {
             s.set_state(AssistantState::Idle, "Siap");
-            s.status = "Bukan frasa wake — diabaikan".into();
+            s.status = "Tanpa suara bicara — wake diabaikan".into();
             let mut detail = format!(
-                "frasa wake: \"{phrase}\"\nSTT: {stt_engine}\ndurasi: false trigger ke-{count} dalam 90 dtk"
+                "frasa wake: \"{phrase}\"\nSTT: {stt_engine}\nenergi bicara: {speech_ms} ms (minimum {} ms)\nfalse trigger ke-{count} dalam 90 dtk",
+                crate::voice::WAKE_MIN_SPEECH_MS
             );
             if suppress_custom {
                 detail.push_str("\nmodel pribadi dijeda 120 dtk (fallback KWS/Whisper)");
@@ -1193,13 +1231,13 @@ impl Worker {
             }
             s.add_activity(
                 ActivityKind::Wake,
-                "Wake diabaikan (bukan frasa wake)",
+                "Wake diabaikan (tanpa suara bicara)",
                 format!("Terdengar: \"{heard}\""),
                 Some(detail),
                 false,
             );
             let mut msg = format!(
-                "Wake diabaikan: terdengar \"{}\" (bukan frasa wake).",
+                "Wake diabaikan: tidak ada suara bicara yang jelas (hanya latar/kipas; terdengar \"{}\").",
                 crate::backend::truncate_exact(transcript.trim(), 60)
             );
             if suppress_custom {
@@ -1435,6 +1473,15 @@ impl Worker {
             return;
         }
         // 2) transcribe
+        // Measure speech-like energy in the recorded utterance before `samples`
+        // is moved into the STT thread: a wake-origin command may legitimately
+        // not contain the wake phrase (the phrase was spoken before recording
+        // started), while fan/silence false triggers have no speech energy.
+        let wake_speech_ms = if from_wake {
+            crate::voice::speech_ms_above(&samples, crate::voice::WAKE_SPEECH_FRAME_RMS)
+        } else {
+            0
+        };
         self.set_state(AssistantState::Thinking, "Mentranskripsi...");
         let stt_t0 = std::time::Instant::now();
         let voice = cfg.voice.clone();
@@ -1521,9 +1568,27 @@ impl Worker {
             } else {
                 0.5
             };
-            if !crate::voice::matches_wake_phrase(&text, &phrase, threshold) {
-                self.handle_false_wake(&text, &phrase, &stt_engine);
-                return;
+            let phrase_match = crate::voice::matches_wake_phrase(&text, &phrase, threshold);
+            match Self::classify_wake_transcript(phrase_match, wake_speech_ms) {
+                WakeTranscriptOutcome::AcceptPhrase => {}
+                WakeTranscriptOutcome::AcceptCommand => {
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.add_activity(
+                            ActivityKind::Wake,
+                            "Perintah setelah wake",
+                            format!("Terdengar: \"{}\"", truncate_exact(&text, 100)),
+                            Some(format!(
+                                "frasa wake tidak ada di transkrip (frasa diucapkan sebelum perekaman mulai); energi bicara {wake_speech_ms} ms ≥ {} ms → diterima sebagai perintah",
+                                crate::voice::WAKE_MIN_SPEECH_MS
+                            )),
+                            true,
+                        );
+                    });
+                }
+                WakeTranscriptOutcome::DropFalseWake => {
+                    self.handle_false_wake(&text, &phrase, &stt_engine, wake_speech_ms);
+                    return;
+                }
             }
             self.wake_false_triggers.clear();
         }
@@ -2672,5 +2737,24 @@ mod false_trigger_tests {
         assert_eq!(Worker::false_trigger_actions(3, true), (true, true));
         assert_eq!(Worker::false_trigger_actions(3, false), (false, true));
         assert_eq!(Worker::false_trigger_actions(5, true), (true, true));
+    }
+
+    #[test]
+    fn wake_transcript_accepts_commands_without_phrase_but_drops_low_energy_false_triggers() {
+        use super::WakeTranscriptOutcome::{AcceptCommand, AcceptPhrase, DropFalseWake};
+        // Phrase present (even when recorded softly): always accepted.
+        assert_eq!(Worker::classify_wake_transcript(true, 0), AcceptPhrase);
+        assert_eq!(Worker::classify_wake_transcript(true, 900), AcceptPhrase);
+        // Command without the phrase in the transcript: accepted when the
+        // recording contains enough speech-like energy (user said "Hei Xyrion",
+        // paused, then "Tampilkan jadwal besok." — the phrase was before the
+        // recording started).
+        assert_eq!(Worker::classify_wake_transcript(false, 300), AcceptCommand);
+        assert_eq!(Worker::classify_wake_transcript(false, 800), AcceptCommand);
+        // Fan/silence false trigger: recording has no clear speech (fan
+        // captures produce 0-200 ms above the 0.06 RMS frame threshold).
+        assert_eq!(Worker::classify_wake_transcript(false, 0), DropFalseWake);
+        assert_eq!(Worker::classify_wake_transcript(false, 200), DropFalseWake);
+        assert_eq!(Worker::classify_wake_transcript(false, 299), DropFalseWake);
     }
 }

@@ -5507,6 +5507,39 @@ fn word_similarity(a: &str, b: &str) -> f32 {
 /// compares candidate word windows against the configured phrase. Every phrase
 /// word must be reasonably similar (so "hey jarvis" does not match "hey xiryuu"
 /// at loose thresholds), and the combined similarity must reach `threshold`.
+/// Speech-energy check for wake-origin turns whose transcript does not contain
+/// the wake phrase (the user said "Hei Xyrion", then paused, then gave a
+/// command — the wake phrase is normally spoken before recording starts).
+///
+/// Real fan/room noise stays below ~0.065 RMS per 100 ms frame (fan25 max
+/// 0.063, fan60 max 0.064, all 5 s fan chunks <0.062); the user's quiet
+/// "Hei Xyrion" clips peak around 0.06-0.09, and normal spoken commands are
+/// louder/longer. Measuring the *recorded utterance* therefore separates a
+/// spoken command from fan/silence hallucination without requiring the wake
+/// phrase to appear in the transcript.
+pub(crate) const WAKE_SPEECH_FRAME_RMS: f32 = 0.06;
+/// Minimum amount of speech-like audio (100 ms frames at/above
+/// `WAKE_SPEECH_FRAME_RMS`) required to accept a command that does not contain
+/// the wake phrase. Fan captures produce at most 100-200 ms above 0.06.
+pub(crate) const WAKE_MIN_SPEECH_MS: u32 = 300;
+
+/// Count milliseconds of 100 ms frames whose RMS is at least `threshold`.
+pub(crate) fn speech_ms_above(samples: &[f32], threshold: f32) -> u32 {
+    if samples.is_empty() || !threshold.is_finite() || threshold <= 0.0 {
+        return 0;
+    }
+    const FRAME: usize = 1600; // 100 ms at 16 kHz
+    let mut ms = 0u32;
+    for chunk in samples.chunks_exact(FRAME) {
+        let sum: f32 = chunk.iter().map(|s| s * s).sum();
+        let rms = (sum / FRAME as f32).sqrt();
+        if rms >= threshold {
+            ms += 100;
+        }
+    }
+    ms
+}
+
 pub fn matches_wake_phrase(transcript: &str, phrase: &str, threshold: f32) -> bool {
     let p = wake_words(phrase);
     let t = wake_words(transcript);
@@ -6657,6 +6690,28 @@ mod v02_tests {
         // Garbage inputs fall back to the default minimum.
         assert!((vad_threshold_for(f32::NAN, None) - 0.02).abs() < 1e-6);
         assert!((vad_threshold_for(0.02, Some(f32::NAN)) - 0.02).abs() < 1e-6);
+    }
+
+    #[test]
+    fn speech_ms_above_separates_fan_silence_from_spoken_commands() {
+        // Digital silence / fan-level noise -> 0 ms.
+        assert_eq!(speech_ms_above(&[], 0.06), 0);
+        assert_eq!(speech_ms_above(&vec![0.0f32; 16_000], 0.06), 0);
+        let fan: Vec<f32> = (0..16_000)
+            .map(|i| 0.035 * ((i as f32) * 0.05).sin())
+            .collect();
+        assert_eq!(speech_ms_above(&fan, 0.06), 0);
+        // A 1 s tone at 0.1 RMS -> 1000 ms; a 200 ms burst is below the 300 ms gate.
+        let tone = vec![0.1f32; 16_000];
+        assert_eq!(speech_ms_above(&tone, 0.06), 1000);
+        let mut short = vec![0.0f32; 16_000];
+        short[3200..4800].fill(0.1); // 100 ms
+        assert_eq!(speech_ms_above(&short, 0.06), 100);
+        let mut command = vec![0.0f32; 32_000];
+        command[1600..8000].fill(0.09); // 400 ms of speech
+        assert!(speech_ms_above(&command, 0.06) >= 400);
+        // Custom-threshold behaviour: the same fan signal can pass a low bar.
+        assert_eq!(speech_ms_above(&fan, 0.02), 1000);
     }
 
     #[test]

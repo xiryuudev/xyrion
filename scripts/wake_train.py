@@ -248,7 +248,10 @@ NEGATIVE_TRAILING_SILENCE = 1.5
 # "-80 ms" side (phrase earlier in the context) is covered by choosing context
 # window starts j > 0 in positive_window_starts(); "+80 ms" additionally
 # prepends 80 ms of silence so phrases slightly later in the context are seen.
-AUGMENT_GAINS = (0.7, 1.3)
+# Level augmentation for user positives spans quiet -> loud (0.6x .. 2.2x) so
+# the model cannot learn "quiet = wake phrase" (real user positives are quiet,
+# ~0.015-0.04 RMS, while their talking negatives are louder, ~0.045-0.06 RMS).
+POSITIVE_GAINS = (0.6, 0.8, 1.3, 1.7, 2.2)
 AUGMENT_NOISE_SIGMA = 0.010  # additive white Gaussian noise (~-40 dBFS)
 AUGMENT_SHIFT_SECONDS = 0.08
 POS_MAX_WINDOWS_PER_VARIANT = 3  # speech-aware context starts kept per variant
@@ -260,21 +263,43 @@ POS_MAX_WINDOWS_PER_VARIANT = 3  # speech-aware context starts kept per variant
 # duplicate interior sliding-window offsets and only add boundary windows).
 # Short sessions gain robustness; long ones (5 x 5 s) make the real-room domain
 # dominate the negative class.
-NEGATIVE_GAINS = (0.5, 0.7, 1.3, 1.5)
+# Negative level augmentation spans quieter-than-fan up to loud talking
+# (0.4x .. 1.3x) so quiet/fan-level audio is represented as negative too.
+NEGATIVE_GAINS = (0.6, 0.8, 1.3)
 NEGATIVE_EXTRA_VARIANTS = (
-    "gain0.5",
-    "gain0.7",
+    "gain0.6",
+    "gain0.8",
     "gain1.3",
-    "gain1.5",
     "noise",
     "shift+80ms",
     "fanmix",
 )
 NEGATIVE_NOISE_SIGMA = AUGMENT_NOISE_SIGMA
-# Room/fan noise mixed into synthetic clips and into a "fanmix" user-negative
-# variant (SNR = speech RMS / noise RMS; lower dB = louder noise).
-SYNTH_NOISE_SNRS = (15.0, 20.0, 25.0)
-NEGATIVE_FANMIX_SNR_DB = 12.0
+# Clean room/fan noise is extracted ONLY from low-energy user frames (never
+# full talking clips): 80 ms chunks with RMS <= NOISE_FRAME_RMS_MAX, joined to
+# up to 15 s (fallback: quietest frames if the room is too loud for the fixed
+# threshold).  It is used for (a) mixing into synthetic clips, (b) the user-neg
+# `fanmix` variant, and (c) explicit pure-noise negatives.
+NOISE_FRAME_RMS_MAX = 0.015
+NOISE_SOURCE_MAX_SECONDS = 15.0
+NOISE_SOURCE_MIN_SECONDS = 4.0
+NOISE_FALLBACK_MAX_SECONDS = 8.0
+# Room/fan noise mixed into synthetic clips and the `fanmix` variant at
+# SNR = clip RMS / noise RMS (lower dB = louder noise).  With the user's fan
+# floor (~0.011 RMS) and level-matched synthetic clips (0.02-0.04 RMS),
+# 6-12 dB reproduces the real room's fan-to-speech ratio.
+SYNTH_NOISE_SNRS = (10.0, 14.0, 18.0)
+NEGATIVE_FANMIX_SNR_DB = 8.0
+# Explicit pure-noise negatives built from the clean noise source at several
+# gains; 0.6x..3.5x spans quiet room tone up to loud fan captures.
+NOISE_NEG_GAINS = (0.6, 1.0, 1.7, 2.5, 3.5)
+# External fan/room recordings (--noise-wav / session/noise/*.wav) may be added
+# to the clean noise source: the user's in-session quiet frames are often just
+# room tone / noise-suppressed mic (not the audible fan), so a short fan-only
+# capture is the most reliable hard-negative source.  Up to this many seconds
+# of external noise is blended with the quiet-frame noise.
+NOISE_EXTERNAL_MAX_SECONDS = 20.0
+NOISE_SOURCE_MAX_SECONDS = 20.0
 # Negative windows are never capped: every full-context window (stride 1, all
 # offsets) is used.  Capping was tried and rejected because gaps between sampled
 # offsets let untrained runtime offsets score 0.5-0.8 on known negatives.
@@ -289,8 +314,14 @@ POS_USER_CLIP_WEIGHT = 1.0
 POS_SYNTH_CLIP_WEIGHT = 1.0
 NEG_TO_POS_WEIGHT_RATIO = 2.0
 NEG_USER_TO_SYNTH_WEIGHT = 4.0
+NEG_NOISE_TO_SYNTH_WEIGHT = 6.0
 # Threshold safety margin above the highest *augmented* user-negative score.
 NEG_MARGIN_TARGET = 0.12
+# Synthetic clips are level-matched to the user's real clips: target RMS drawn
+# from the user-positive / user-negative RMS distribution times a jitter factor
+# (so synthetic positives are not always louder than real positives).
+SYNTH_POS_LEVEL_JITTER = (0.8, 1.0, 1.3)
+SYNTH_NEG_LEVEL_JITTER = (0.7, 1.0, 1.3)
 
 LOGREG_C = 0.1  # L2 strength (sklearn convention: 0.5||w||^2 + C*sum sw*loss)
 LOGREG_MAX_ITER = 60
@@ -468,6 +499,15 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="BIN",
         help="piper binary. When given explicitly it is authoritative; when "
         "omitted, the trainer looks on PATH and in ~/.local/bin.",
+    )
+    parser.add_argument(
+        "--noise-wav",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="optional fan/room-noise recording(s) to add to the clean noise "
+        "source (repeatable; session/noise/*.wav are picked up automatically); "
+        "used for synthetic noise mixing and pure-noise negatives",
     )
     parser.add_argument(
         "--piper-model",
@@ -1140,7 +1180,7 @@ def positive_variants(
     ]
     if not augment:
         return variants
-    for gain in AUGMENT_GAINS:
+    for gain in POSITIVE_GAINS:
         variants.append(
             (
                 f"gain{gain:g}",
@@ -1244,6 +1284,139 @@ def build_positive_examples(
     else:
         train_wins = np.zeros((0, dim), dtype=np.float32)
     return train_wins, eval_windows
+
+
+def _clip_rms(pcm: np.ndarray) -> float:
+    x = wc.int16_to_float(pcm)
+    return float(np.sqrt(np.mean(x * x))) if x.size else 0.0
+
+
+def scale_clip_to_rms(pcm: np.ndarray, target_rms: float) -> np.ndarray:
+    """Scale a clip to `target_rms` (full-scale units); clipped to int16."""
+    clip = np.asarray(pcm, dtype=np.int16).reshape(-1)
+    cur = _clip_rms(clip)
+    if clip.size == 0 or cur <= 1e-9 or target_rms <= 0.0:
+        return clip
+    return wc.float_to_int16(wc.int16_to_float(clip) * np.float32(target_rms / cur))
+
+
+def load_noise_wavs(
+    values: Sequence[str], session_dir: Path, debug: bool = False
+) -> List[Tuple[str, np.ndarray]]:
+    """Load external fan/room-noise WAVs (--noise-wav + session/noise/*.wav)."""
+    paths: List[Path] = []
+    for raw in values or []:
+        text = os.path.expanduser(str(raw).strip())
+        if not text:
+            continue
+        p = Path(text)
+        if p.is_dir():
+            paths.extend(sorted(p.glob("*.wav")))
+        elif any(ch in text for ch in "*?["):
+            paths.extend(Path(m) for m in sorted(glob.glob(text)))
+        else:
+            paths.append(p)
+    noise_dir = session_dir / "noise"
+    if noise_dir.is_dir():
+        paths.extend(sorted(noise_dir.glob("*.wav")))
+    out: List[Tuple[str, np.ndarray]] = []
+    seen = set()
+    for p in paths:
+        rp = str(p.resolve()) if p.exists() else str(p)
+        if rp in seen:
+            continue
+        seen.add(rp)
+        try:
+            pcm = wc.read_wav_16k_int16(p)
+        except Exception as exc:
+            _warn(f"melewati noise WAV {p}: {exc}")
+            continue
+        if pcm.size:
+            out.append((p.name, pcm))
+            _dbg(debug, f"external noise {p.name}: {pcm.size / SAMPLE_RATE:.2f}s rms={_clip_rms(pcm):.4f}")
+    return out
+
+
+def extract_noise_source(
+    clips: Sequence[Tuple[str, np.ndarray]],
+    extra_noise: Optional[Sequence[Tuple[str, np.ndarray]]] = None,
+    debug: bool = False,
+) -> np.ndarray:
+    """Build a clean fan/room noise buffer from low-energy frames of user clips.
+
+    Only 80 ms chunks whose RMS is <= NOISE_FRAME_RMS_MAX (0.015) are eligible,
+    so talking frames never leak into the noise source.  If that yields less
+    than NOISE_SOURCE_MIN_SECONDS (e.g. a loud room), fall back to the quietest
+    frames (up to NOISE_FALLBACK_MAX_SECONDS) whose RMS <= max(threshold, p20).
+    The selected chunks are deterministically shuffled across all clips and
+    capped at NOISE_SOURCE_MAX_SECONDS.
+    """
+    chunks: List[Tuple[float, np.ndarray]] = []
+    for _name, pcm in clips:
+        x = wc.int16_to_float(pcm)
+        n = wc.CHUNK_SAMPLES
+        for i in range(0, x.size - n + 1, n):
+            seg = pcm[i : i + n]
+            rms = float(np.sqrt(np.mean(x[i : i + n] ** 2)))
+            chunks.append((rms, np.ascontiguousarray(seg, dtype=np.int16)))
+    selected = [c for c in chunks if c[0] <= NOISE_FRAME_RMS_MAX]
+    source = "quiet-frames<=%.3f" % NOISE_FRAME_RMS_MAX
+    if chunks and len(selected) * wc.CHUNK_SECONDS < NOISE_SOURCE_MIN_SECONDS:
+        all_rms = np.array([c[0] for c in chunks], dtype=np.float64)
+        limit = max(NOISE_FRAME_RMS_MAX, float(np.percentile(all_rms, 20)))
+        cand = sorted(
+            [c for c in chunks if c[0] <= limit], key=lambda t: t[0]
+        )
+        need = int(round(NOISE_FALLBACK_MAX_SECONDS / wc.CHUNK_SECONDS))
+        selected = cand[:need]
+        source = "fallback-quietest<=%.3f" % limit
+    # External fan/room captures are pure noise: use all their low-energy frames
+    # (up to NOISE_EXTERNAL_MAX_SECONDS) so they dominate the fan part of the
+    # noise source while quiet user frames contribute the room tone.
+    ext_chunks: List[np.ndarray] = []
+    if extra_noise:
+        ext_all: List[np.ndarray] = []
+        for _name, pcm in extra_noise:
+            x = wc.int16_to_float(pcm)
+            n = wc.CHUNK_SAMPLES
+            for i in range(0, x.size - n + 1, n):
+                ext_all.append(np.ascontiguousarray(pcm[i : i + n], dtype=np.int16))
+        rng_e = np.random.default_rng(TRAIN_SEED ^ 0x46414E21)  # "FAN!"
+        order_e = rng_e.permutation(len(ext_all))
+        take_e = min(len(ext_all), int(round(NOISE_EXTERNAL_MAX_SECONDS / wc.CHUNK_SECONDS)))
+        ext_chunks = [ext_all[int(i)] for i in order_e[:take_e]]
+        source += f" + external-fan({take_e * wc.CHUNK_SECONDS:.1f}s)"
+
+    if selected and ext_chunks:
+        # Balance: ~40% quiet-frame room tone + ~60% external fan chunks.
+        rng = np.random.default_rng(TRAIN_SEED ^ 0x4E4F4953)  # "NOIS"
+        n_total = int(round(NOISE_SOURCE_MAX_SECONDS / wc.CHUNK_SECONDS))
+        n_ext = min(len(ext_chunks), int(round(0.6 * n_total)))
+        n_user = min(len(selected), n_total - n_ext)
+        order_u = rng.permutation(len(selected))[:n_user]
+        order_e2 = rng.permutation(len(ext_chunks))[:n_ext]
+        chosen = [selected[int(i)] for i in order_u] + [ext_chunks[int(i)] for i in order_e2]
+        rng.shuffle(chosen)
+        out = np.concatenate(chosen).astype(np.int16)
+    elif ext_chunks:
+        rng = np.random.default_rng(TRAIN_SEED ^ 0x4E4F4953)
+        order_e2 = rng.permutation(len(ext_chunks))[: int(round(NOISE_SOURCE_MAX_SECONDS / wc.CHUNK_SECONDS))]
+        out = np.concatenate([ext_chunks[int(i)] for i in order_e2]).astype(np.int16)
+    elif selected:
+        rng = np.random.default_rng(TRAIN_SEED ^ 0x4E4F4953)
+        order = rng.permutation(len(selected))
+        take = min(len(selected), int(round(NOISE_SOURCE_MAX_SECONDS / wc.CHUNK_SECONDS)))
+        chosen = [selected[int(i)] for i in order[:take]]
+        out = np.concatenate([c[1] for c in chosen]).astype(np.int16)
+    else:
+        return np.zeros(0, dtype=np.int16)
+    _dbg(
+        debug,
+        f"noise source: {len(chunks)} user frames inspected, {len(selected)} eligible "
+        f"({source}), {len(ext_chunks)} external chunks -> {out.size / SAMPLE_RATE:.2f}s, "
+        f"rms={_clip_rms(out):.4f}",
+    )
+    return out
 
 
 def mix_noise_into_clip(
@@ -1382,6 +1555,7 @@ def select_threshold(
     target_recall: float = THRESHOLD_TARGET_RECALL,
     min_margin: float = NEG_MARGIN_TARGET,
     aug_neg_scores: Optional[Sequence[float]] = None,
+    noise_neg_scores: Optional[Sequence[float]] = None,
 ) -> Tuple[float, str, List[Dict[str, Any]], Dict[str, Any]]:
     """Pick the detection threshold from candidates using held-out/all-user scores.
 
@@ -1400,6 +1574,7 @@ def select_threshold(
     neg = [float(s) for s in all_user_neg_scores]
     hneg = [float(s) for s in heldout_neg_scores] if heldout_neg_scores is not None else []
     aug = [float(s) for s in aug_neg_scores] if aug_neg_scores is not None else []
+    noise = [float(s) for s in noise_neg_scores] if noise_neg_scores is not None else []
     cand = [float(t) for t in candidates]
     if not cand:
         raise wc.WakeError("no threshold candidates")
@@ -1410,7 +1585,8 @@ def select_threshold(
     neg_med = float(np.median(neg)) if neg else 0.0
     hneg_max = max(hneg) if hneg else 0.0
     aug_max = max(aug) if aug else neg_max
-    strong_max = max(neg_max, aug_max)
+    noise_max = max(noise) if noise else aug_max
+    strong_max = max(neg_max, aug_max, noise_max)
     ideal = (pos_min + strong_max) / 2.0
     ideal = min(max(ideal, cand[0]), cand[-1])
 
@@ -1420,6 +1596,7 @@ def select_threshold(
         fp_all = sum(1 for s in neg if s >= t)
         fp_hold = sum(1 for s in hneg if s >= t)
         fp_aug = sum(1 for s in aug if s >= t)
+        fp_noise = sum(1 for s in noise if s >= t)
         recall = (hits / float(len(pos))) if pos else 0.0
         scan.append(
             {
@@ -1433,15 +1610,22 @@ def select_threshold(
                 "all_neg_total": int(len(neg)),
                 "aug_neg_false_positives": int(fp_aug),
                 "aug_neg_total": int(len(aug)),
+                "noise_neg_false_positives": int(fp_noise),
+                "noise_neg_total": int(len(noise)),
                 "margin_above_neg_max": round(float(t) - neg_max, 6),
                 "margin_above_aug_neg_max": round(float(t) - aug_max, 6),
+                "margin_above_noise_neg_max": round(float(t) - noise_max, 6),
                 "margin_above_strong_neg_max": round(float(t) - strong_max, 6),
                 "margin_below_pos_min": round(pos_min - float(t), 6),
             }
         )
 
     def _clean(row: Dict[str, Any]) -> bool:
-        return row["all_neg_false_positives"] == 0 and row["aug_neg_false_positives"] == 0
+        return (
+            row["all_neg_false_positives"] == 0
+            and row["aug_neg_false_positives"] == 0
+            and row["noise_neg_false_positives"] == 0
+        )
 
     feasible = [
         row
@@ -1478,20 +1662,20 @@ def select_threshold(
             )
             mode = "neg_fp=0 (recall<0.8)"
         else:
-            min_fp = min(
-                row["all_neg_false_positives"] + row["aug_neg_false_positives"]
-                for row in scan
-            )
-            cand_rows = [
-                row
-                for row in scan
-                if row["all_neg_false_positives"] + row["aug_neg_false_positives"] == min_fp
-            ]
+            def _fp_total(row: Dict[str, Any]) -> int:
+                return (
+                    row["all_neg_false_positives"]
+                    + row["aug_neg_false_positives"]
+                    + row["noise_neg_false_positives"]
+                )
+
+            min_fp = min(_fp_total(row) for row in scan)
+            cand_rows = [row for row in scan if _fp_total(row) == min_fp]
             best = max(
                 cand_rows,
                 key=lambda r: (
                     r["recall"],
-                    -(r["all_neg_false_positives"] + r["aug_neg_false_positives"]),
+                    -_fp_total(r),
                     r["margin_above_strong_neg_max"],
                     -abs(r["threshold"] - ideal),
                 ),
@@ -1500,6 +1684,7 @@ def select_threshold(
 
     margin_above = float(best["threshold"]) - neg_max
     margin_above_aug = float(best["threshold"]) - aug_max
+    margin_above_noise = float(best["threshold"]) - noise_max
     margin_above_strong = float(best["threshold"]) - strong_max
     margin_below = pos_min - float(best["threshold"])
     diag = {
@@ -1511,10 +1696,13 @@ def select_threshold(
         "score_neg_median": round(neg_med, 6),
         "score_holdout_neg_max": round(hneg_max, 6),
         "score_aug_neg_max": round(aug_max, 6),
+        "score_noise_neg_max": round(noise_max, 6),
         "score_strong_neg_max": round(strong_max, 6),
         "aug_neg_total": int(len(aug)),
+        "noise_neg_total": int(len(noise)),
         "margin_above_neg_max": round(margin_above, 6),
         "margin_above_aug_neg_max": round(margin_above_aug, 6),
+        "margin_above_noise_neg_max": round(margin_above_noise, 6),
         "margin_above_strong_neg_max": round(margin_above_strong, 6),
         "margin_below_pos_min": round(margin_below, 6),
         "margin_target": float(min_margin),
@@ -1645,32 +1833,70 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
         except wc.WakeError as exc:
             _warn(f"melewati klip sintetis negatif {path}: {exc}")
 
-    # Room/fan noise source for domain mixing: the user's real negative audio
-    # (fan recording / room tone / background).  Synthetic positives and
-    # negatives are mixed with it at 15/20/25 dB SNR so the model sees the wake
-    # phrase and background speech under the user's actual fan/mic noise.
-    if train_neg_clips:
-        noise_source = np.concatenate(
-            [_pad_to_seconds(pcm, NEGATIVE_MIN_SECONDS) for _n, pcm in train_neg_clips]
+    # Clean room/fan noise source: only low-energy frames of the user's clips
+    # (never full talking clips).  Used for synthetic mixing, the user-neg
+    # `fanmix` variant, and explicit pure-noise negatives.
+    external_noise = load_noise_wavs(
+        list(getattr(args, "noise_wav", []) or []), session_dir, debug=debug
+    )
+    noise_source = extract_noise_source(
+        list(user_pos) + list(user_neg), extra_noise=external_noise, debug=debug
+    )
+    noise_rms = _clip_rms(noise_source) if noise_source.size else 0.0
+    _dbg(
+        debug,
+        f"noise source: {noise_source.size / SAMPLE_RATE:.2f}s clean low-energy frames, "
+        f"rms={noise_rms:.4f} (user clip rms: pos="
+        + ", ".join(f"{_clip_rms(p):.3f}" for _n, p in train_pos_clips[:4])
+        + " ... neg="
+        + ", ".join(f"{_clip_rms(p):.3f}" for _n, p in train_neg_clips)
+        + ")",
+    )
+
+    # Level-match synthetic clips to the user's real levels (RMS drawn from the
+    # train user-positive / user-negative RMS distributions times a jitter
+    # factor), then mix the clean room/fan noise at 6/9/12 dB SNR.  This stops
+    # synthetic positives from always being louder than real (quiet) positives
+    # and stops synthetic negatives from all sitting at one level.
+    pos_rms = [_clip_rms(pcm) for _n, pcm in train_pos_clips] or [0.05]
+    neg_rms = [_clip_rms(pcm) for _n, pcm in train_neg_clips] or [0.05]
+    pos_rms = [r for r in pos_rms if r > 1e-4] or [0.05]
+    neg_rms = [r for r in neg_rms if r > 1e-4] or [0.05]
+
+    def _level_and_mix(
+        clips: List[Tuple[str, np.ndarray]],
+        targets: Sequence[float],
+        jitter: Sequence[float],
+        tag: str,
+    ) -> List[Tuple[str, np.ndarray]]:
+        out: List[Tuple[str, np.ndarray]] = []
+        for i, (nm, pcm) in enumerate(clips):
+            rng = np.random.default_rng(
+                (TRAIN_SEED + zlib.crc32(f"{tag}:{nm}".encode("utf-8"))) & 0xFFFFFFFF
+            )
+            target = float(rng.choice(np.asarray(targets, dtype=np.float64))) * float(
+                rng.choice(np.asarray(jitter, dtype=np.float64))
+            )
+            scaled = scale_clip_to_rms(pcm, target)
+            snr = SYNTH_NOISE_SNRS[i % len(SYNTH_NOISE_SNRS)]
+            seed = (TRAIN_SEED + zlib.crc32(f"mix:{tag}:{nm}".encode("utf-8"))) & 0xFFFFFFFF
+            out.append((nm, mix_noise_into_clip(scaled, noise_source, snr, seed)))
+        return out
+
+    if synth_pos_clips:
+        synth_pos_clips = _level_and_mix(
+            synth_pos_clips, pos_rms, SYNTH_POS_LEVEL_JITTER, "mixpos"
         )
-    else:
-        noise_source = np.zeros(0, dtype=np.int16)
-    if noise_source.size:
-        def _mix_list(clips, tag):
-            out = []
-            for i, (nm, pcm) in enumerate(clips):
-                snr = SYNTH_NOISE_SNRS[i % len(SYNTH_NOISE_SNRS)]
-                seed = (TRAIN_SEED + zlib.crc32(f"{tag}:{nm}".encode("utf-8"))) & 0xFFFFFFFF
-                out.append((nm, mix_noise_into_clip(pcm, noise_source, snr, seed)))
-            return out
-        synth_pos_clips = _mix_list(synth_pos_clips, "mixpos")
-        synth_neg_clips = _mix_list(synth_neg_clips, "mixneg")
+        synth_neg_clips = _level_and_mix(
+            synth_neg_clips, neg_rms, SYNTH_NEG_LEVEL_JITTER, "mixneg"
+        )
         _dbg(
             debug,
-            f"noise mix: source={noise_source.size / SAMPLE_RATE:.2f}s from user train "
-            f"negatives; {len(synth_pos_clips)} synth pos + {len(synth_neg_clips)} synth neg "
-            f"mixed at SNRs {SYNTH_NOISE_SNRS} dB; user-neg fanmix variant at "
-            f"{NEGATIVE_FANMIX_SNR_DB:g} dB",
+            f"synth level+mix: pos targets from user pos RMS "
+            f"[{min(pos_rms):.3f},{max(pos_rms):.3f}] x {SYNTH_POS_LEVEL_JITTER}; "
+            f"neg targets from user neg RMS [{min(neg_rms):.3f},{max(neg_rms):.3f}] x "
+            f"{SYNTH_NEG_LEVEL_JITTER}; fan noise mixed at SNRs {SYNTH_NOISE_SNRS} dB "
+            f"(user-neg fanmix at {NEGATIVE_FANMIX_SNR_DB:g} dB)",
         )
 
     # ── 3. Feature extraction (runtime-aligned windows) ──────────────────────
@@ -1723,7 +1949,7 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
     progress(
         70,
         f"Mengekstrak fitur negatif ({len(train_neg_clips)} klip user + "
-        f"{len(synth_neg_clips)} sintetis)…",
+        f"{len(synth_neg_clips)} sintetis + noise)…",
     )
     # Every real user negative gets all augmentation variants (gain
     # 0.5/0.7/1.3/1.5, noise, +80 ms shift, room/fan-noise mix); windows are
@@ -1731,9 +1957,11 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
     # original+augmented windows for threshold safety-margin evaluation.
     user_neg_tags: Tuple[str, ...] = ("orig",) + tuple(NEGATIVE_EXTRA_VARIANTS)
     user_neg_blocks: List[np.ndarray] = []
+    noise_neg_blocks: List[np.ndarray] = []
     synth_neg_blocks: List[np.ndarray] = []
     eval_neg_windows: Dict[str, np.ndarray] = {}
     train_aug_windows: Dict[str, np.ndarray] = {}
+    noise_neg_windows: Dict[str, np.ndarray] = {}
     for name, pcm in train_neg_clips:
         wins, orig_wins = build_negative_examples(
             models, pcm, name, user_neg_tags, noise_source=noise_source, debug=debug
@@ -1749,17 +1977,36 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
         )
         if orig_wins.shape[0]:
             eval_neg_windows[name] = orig_wins
+    # Explicit pure-noise negatives: the clean noise source at several gains
+    # (0.7x..3.5x), full-context stride-1 windows; high weight in the negative
+    # class and included in threshold selection.
+    if noise_source.size:
+        for gain in NOISE_NEG_GAINS:
+            gain = float(gain)
+            wave = wc.float_to_int16(wc.int16_to_float(noise_source) * np.float32(gain))
+            ctx = _context_audio(wave, NEGATIVE_TRAILING_SILENCE)
+            wins = models.streaming_windows(ctx)
+            nm = f"noise_gain{gain:g}"
+            if wins.shape[0]:
+                noise_neg_blocks.append(wins.astype(np.float64))
+                noise_neg_windows[nm] = wins
+                _dbg(
+                    debug,
+                    f"neg {nm}: {wave.size / SAMPLE_RATE:.2f}s noise (rms="
+                    f"{_clip_rms(wave):.4f}) -> {wins.shape[0]} window(s)",
+                )
     for name, pcm in synth_neg_clips:
         wins, _orig_wins = build_negative_examples(
             models, pcm, name, ("orig",), debug=debug
         )
         if wins.shape[0]:
             synth_neg_blocks.append(wins.astype(np.float64))
-    if not user_neg_blocks and not synth_neg_blocks:
+    if not user_neg_blocks and not synth_neg_blocks and not noise_neg_blocks:
         raise wc.WakeError("tidak ada window negatif yang bisa dibentuk dari klip yang ada")
     n_user_neg = int(sum(b.shape[0] for b in user_neg_blocks))
+    n_noise_neg = int(sum(b.shape[0] for b in noise_neg_blocks))
     n_synth_neg = int(sum(b.shape[0] for b in synth_neg_blocks))
-    neg_all_blocks = user_neg_blocks + synth_neg_blocks
+    neg_all_blocks = user_neg_blocks + noise_neg_blocks + synth_neg_blocks
     X_neg = np.vstack(neg_all_blocks)
     feature_seconds = time.monotonic() - t_feat
     progress(
@@ -1769,36 +2016,51 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
     )
 
     # Class weights: positive clips carry POS_*_CLIP_WEIGHT each; total negative
-    # weight = NEG_TO_POS_WEIGHT_RATIO x total positive weight.  Real user
-    # negative windows get NEG_USER_TO_SYNTH_WEIGHT x the per-window weight of
-    # synthetic negatives (so the user's room/mic/voice domain dominates); with
-    # --synthetic off all negative weight goes to user windows.
+    # weight = NEG_TO_POS_WEIGHT_RATIO x total positive weight.  Inside the
+    # negative class: pure-noise windows get NEG_NOISE_TO_SYNTH_WEIGHT (6x),
+    # real user-negative speech windows NEG_USER_TO_SYNTH_WEIGHT (4x), synthetic
+    # negatives 1x.  With --synthetic off all negative weight is split between
+    # the user-neg and pure-noise groups.
     pos_total_weight = float(W_pos.sum())
     total_neg_weight = NEG_TO_POS_WEIGHT_RATIO * pos_total_weight
     if n_synth_neg == 0:
-        user_neg_window_weight = total_neg_weight / float(max(1, n_user_neg))
-        synth_neg_window_weight = 0.0
-    elif n_user_neg == 0:
-        user_neg_window_weight = 0.0
-        synth_neg_window_weight = total_neg_weight / float(n_synth_neg)
+        if n_noise_neg == 0:
+            user_neg_window_weight = total_neg_weight / float(max(1, n_user_neg))
+            noise_neg_window_weight = 0.0
+        elif n_user_neg == 0:
+            user_neg_window_weight = 0.0
+            noise_neg_window_weight = total_neg_weight / float(n_noise_neg)
+        else:
+            denom = NEG_USER_TO_SYNTH_WEIGHT * float(n_user_neg) + NEG_NOISE_TO_SYNTH_WEIGHT * float(n_noise_neg)
+            noise_neg_window_weight = total_neg_weight / denom
+            user_neg_window_weight = NEG_USER_TO_SYNTH_WEIGHT * noise_neg_window_weight
     else:
-        denom = NEG_USER_TO_SYNTH_WEIGHT * float(n_user_neg) + float(n_synth_neg)
+        denom = (
+            NEG_USER_TO_SYNTH_WEIGHT * float(n_user_neg)
+            + NEG_NOISE_TO_SYNTH_WEIGHT * float(n_noise_neg)
+            + float(n_synth_neg)
+        )
         synth_neg_window_weight = total_neg_weight / denom
         user_neg_window_weight = NEG_USER_TO_SYNTH_WEIGHT * synth_neg_window_weight
+        noise_neg_window_weight = NEG_NOISE_TO_SYNTH_WEIGHT * synth_neg_window_weight
     W_neg = np.concatenate(
         [
             np.full(n_user_neg, user_neg_window_weight, dtype=np.float64),
+            np.full(n_noise_neg, noise_neg_window_weight, dtype=np.float64),
             np.full(n_synth_neg, synth_neg_window_weight, dtype=np.float64),
         ]
     )
     user_neg_weight = float(W_neg[:n_user_neg].sum())
-    synth_neg_weight = float(W_neg[n_user_neg:].sum())
+    noise_neg_weight = float(W_neg[n_user_neg : n_user_neg + n_noise_neg].sum())
+    synth_neg_weight = float(W_neg[n_user_neg + n_noise_neg :].sum())
     _dbg(
         debug,
         f"training data: pos windows={X_pos.shape[0]} weight={pos_total_weight:.2f}; "
         f"neg windows={X_neg.shape[0]} weight={W_neg.sum():.2f} "
-        f"[user {n_user_neg} win / {user_neg_weight:.2f} wt; synth {n_synth_neg} win / "
-        f"{synth_neg_weight:.2f} wt; user:synth per-window={NEG_USER_TO_SYNTH_WEIGHT:.1f}x]; "
+        f"[user {n_user_neg} win / {user_neg_weight:.2f} wt; noise {n_noise_neg} win / "
+        f"{noise_neg_weight:.2f} wt; synth {n_synth_neg} win / {synth_neg_weight:.2f} wt; "
+        f"per-window user:noise:synth="
+        f"{NEG_USER_TO_SYNTH_WEIGHT:g}:{NEG_NOISE_TO_SYNTH_WEIGHT:g}:1]; "
         f"ratio neg:pos={W_neg.sum() / pos_total_weight:.2f}; "
         f"feature extraction {feature_seconds:.2f}s",
     )
@@ -1874,6 +2136,9 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
     aug_neg_scores: Dict[str, float] = {}
     for name, windows in train_aug_windows.items():
         aug_neg_scores[name] = _max_score_windows(scorer, windows)
+    noise_neg_scores: Dict[str, float] = {}
+    for name, windows in noise_neg_windows.items():
+        noise_neg_scores[name] = _max_score_windows(scorer, windows)
 
     heldout_pos_names = [name for name, _ in eval_pos_clips]
     heldout_neg_names = [name for name, _ in eval_neg_clips]
@@ -1906,15 +2171,21 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
         "augmented user neg scores: "
         + ", ".join(f"{k}={v:.4f}" for k, v in aug_neg_scores.items()),
     )
+    _dbg(
+        debug,
+        "pure-noise neg scores: "
+        + ", ".join(f"{k}={v:.4f}" for k, v in noise_neg_scores.items()),
+    )
     progress(
         90,
-        "Memilih threshold dari kandidat 0.30–0.90 (semua neg user + neg teraugmentasi + margin)…",
+        "Memilih threshold dari kandidat 0.30–0.90 (semua neg user + teraugmentasi + noise + margin)…",
     )
     threshold, threshold_mode, threshold_scan, threshold_diag = select_threshold(
         selection_pos,
         selection_neg,
         list(heldout_neg_scores.values()),
         aug_neg_scores=list(aug_neg_scores.values()),
+        noise_neg_scores=list(noise_neg_scores.values()),
     )
     pos_scores = list(heldout_pos_scores.values())
     neg_scores = list(heldout_neg_scores.values())
@@ -2024,11 +2295,21 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
             "score_neg_median": threshold_diag["score_neg_median"],
             "score_holdout_neg_max": threshold_diag["score_holdout_neg_max"],
             "score_aug_neg_max": threshold_diag["score_aug_neg_max"],
+            "score_noise_neg_max": threshold_diag["score_noise_neg_max"],
             "score_strong_neg_max": threshold_diag["score_strong_neg_max"],
             "aug_neg_total": threshold_diag["aug_neg_total"],
+            "noise_neg_total": threshold_diag["noise_neg_total"],
             "aug_neg_scores": {k: round(float(v), 6) for k, v in aug_neg_scores.items()},
+            "noise_neg_scores": {k: round(float(v), 6) for k, v in noise_neg_scores.items()},
+            "noise_neg_windows": int(n_noise_neg),
+            "noise_neg_weight": round(float(noise_neg_weight), 4),
+            "neg_noise_to_synth_weight": float(NEG_NOISE_TO_SYNTH_WEIGHT),
+            "noise_neg_gains": list(NOISE_NEG_GAINS),
+            "noise_frame_rms_max": float(NOISE_FRAME_RMS_MAX),
+            "noise_source_rms": round(float(noise_rms), 6),
             "margin_above_neg_max": threshold_diag["margin_above_neg_max"],
             "margin_above_aug_neg_max": threshold_diag["margin_above_aug_neg_max"],
+            "margin_above_noise_neg_max": threshold_diag["margin_above_noise_neg_max"],
             "margin_above_strong_neg_max": threshold_diag["margin_above_strong_neg_max"],
             "margin_below_pos_min": threshold_diag["margin_below_pos_min"],
             "margin_target": threshold_diag["margin_target"],
@@ -2038,6 +2319,9 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
             "synth_noise_snrs_db": list(SYNTH_NOISE_SNRS),
             "negative_fanmix_snr_db": float(NEGATIVE_FANMIX_SNR_DB),
             "negative_gains": list(NEGATIVE_GAINS),
+            "positive_gains": list(POSITIVE_GAINS),
+            "synth_pos_level_jitter": list(SYNTH_POS_LEVEL_JITTER),
+            "synth_neg_level_jitter": list(SYNTH_NEG_LEVEL_JITTER),
             "threshold_scan": threshold_scan,
             "holdout_pos_scores": {k: round(float(v), 6) for k, v in heldout_pos_scores.items()},
             "holdout_neg_scores": {k: round(float(v), 6) for k, v in heldout_neg_scores.items()},
