@@ -286,7 +286,7 @@ impl Default for AudioConfig {
             max_record_ms: 15_000,
             follow_up_ms: 6_000,
             wake_enabled: true,
-            wake_phrase: "hey xiryuu".into(),
+            wake_phrase: "Hei Xyrion".into(),
             wake_engine: "auto".into(),
             wake_model: String::new(),
             wake_threshold: 0.5,

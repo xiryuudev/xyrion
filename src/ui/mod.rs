@@ -25,6 +25,7 @@ pub mod settings;
 pub mod skills;
 pub mod theme;
 pub mod tray;
+pub mod wake_train;
 pub mod widgets;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +44,7 @@ use crate::state::{
     ActivityItem, Artifact, AssistantState, BackendMsg, BackendTx, ChatMessage, ConfirmRequest,
     DiffEntry, InboxItem, InputRequest, JobInfo, JobRunInfo, JobSaveResult, MemoryFact, ModelEntry,
     NoteInfo, Shared, SkillInfo, ThinkingState, Toast, UpdateState, UsageStats, VoiceOption,
+    WakeTrainState,
 };
 
 use self::orb::{Orb, OrbFrame};
@@ -312,6 +314,10 @@ pub struct Snapshot {
     pub job_runs: Vec<JobRunInfo>,
     /// Result of the most recent Jobs UI save; matched by nonce in the Jobs tab.
     pub job_save_result: Option<JobSaveResult>,
+    /// Live wake-word training progress + current personal-model info (always
+    /// cloned, like `job_runs`, so Settings → Voice & wake is current even
+    /// when the tab is opened after a run started).
+    pub wake_train: WakeTrainState,
     pub confirm: Option<ConfirmRequest>,
     pub input_request: Option<InputRequest>,
     pub toasts: Vec<Toast>,
@@ -353,6 +359,7 @@ impl Snapshot {
             jobs: s.jobs.clone(),
             job_runs: s.job_runs.clone(),
             job_save_result: s.job_save_result.clone(),
+            wake_train: s.wake_train.clone(),
             confirm: s.confirm.clone(),
             input_request: s.input_request.clone(),
             toasts: s.toasts.clone(),

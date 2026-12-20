@@ -13,7 +13,7 @@ use eframe::egui::{
 use crate::config::{Config, LlmProfile, McpServerConfig, PermissionMode};
 use crate::state::{with_shared, BackendMsg, VoiceOption};
 
-use super::{theme, widgets, Ctx};
+use super::{theme, wake_train, widgets, Ctx};
 
 pub struct SettingsUi {
     pub draft: Config,
@@ -33,6 +33,22 @@ pub struct SettingsUi {
     /// Per-key "show" toggles for cloud STT keys.
     pub show_gemini_key: bool,
     pub show_groq_key: bool,
+    /// Wake-word training: phrase input (seeded once from the saved model
+    /// phrase or "Hei Xyrion"; never reset while the user is typing).
+    pub wake_train_phrase: String,
+    /// Wake-word training: include synthetic TTS samples (default on).
+    pub wake_train_synthetic: bool,
+    /// Wake-word training: inline "delete model?" confirmation is armed.
+    pub wake_train_confirm_delete: bool,
+    /// Wake-word training: inline "phrase can't be empty" validation error.
+    pub wake_train_phrase_error: bool,
+    /// Wake-word training: phrase has been seeded on the first render.
+    pub wake_train_phrase_init: bool,
+    /// Wake-word training: the user edited the phrase field (stop auto-follow).
+    pub wake_train_phrase_user_edited: bool,
+    /// `trained_at` of the last training result already mirrored into the
+    /// draft's wake phrase (avoids clobbering a later manual edit every frame).
+    pub wake_train_phrase_synced: String,
     pub error: Option<String>,
     /// Latest transient notice: (text, is_error, timestamp).
     pub notice: Option<(String, bool, Instant)>,
@@ -52,6 +68,13 @@ impl SettingsUi {
             stt_vocab_text: String::new(),
             show_gemini_key: false,
             show_groq_key: false,
+            wake_train_phrase: String::new(),
+            wake_train_synthetic: true,
+            wake_train_confirm_delete: false,
+            wake_train_phrase_error: false,
+            wake_train_phrase_init: false,
+            wake_train_phrase_user_edited: false,
+            wake_train_phrase_synced: String::new(),
             error: None,
             notice: None,
             confirm_reset: false,
@@ -86,6 +109,11 @@ impl SettingsUi {
             .map(|(lang, voice)| (lang.clone(), voice.clone()))
             .collect();
         self.show_key = vec![false; self.draft.llm.profiles.len()];
+        // Transient wake-training prompts do not survive a reload/reset; the
+        // phrase text and synthetic checkbox intentionally stay as the user
+        // left them.
+        self.wake_train_confirm_delete = false;
+        self.wake_train_phrase_error = false;
     }
 
     fn ensure_aux(&mut self) {
@@ -237,11 +265,7 @@ impl SettingsUi {
             }
         }
         d.voice.stt_vocabulary = seen_vocab;
-        d.audio.wake_engine = match d.audio.wake_engine.trim().to_ascii_lowercase().as_str() {
-            "kws" => "kws".into(),
-            "whisper" => "whisper".into(),
-            _ => "auto".into(),
-        };
+        d.audio.wake_engine = wake_train::normalize_wake_engine(&d.audio.wake_engine).to_string();
         d.audio.wake_kws_threshold = if d.audio.wake_kws_threshold.is_finite() {
             d.audio.wake_kws_threshold.clamp(0.05, 0.8)
         } else {
@@ -479,6 +503,21 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
 
     // Keep derived state in sync and recompute dirtiness against the saved config.
     state.write_back();
+    // A completed training run updates the *saved* wake phrase in the backend
+    // (the model phrase becomes the configured phrase for KWS/Whisper fallback).
+    // Mirror that change into the draft once so the Settings form matches the
+    // active model and clicking Save does not revert the phrase to the old one.
+    if let Some(res) = &ctx.snap.wake_train.result {
+        if !res.trained_at.is_empty() && state.wake_train_phrase_synced != res.trained_at {
+            state.wake_train_phrase_synced = res.trained_at.clone();
+            if !res.phrase.trim().is_empty() {
+                state.draft.audio.wake_phrase = res.phrase.clone();
+                state.wake_train_phrase = res.phrase.clone();
+                state.wake_train_phrase_user_edited = true;
+                state.wake_train_phrase_error = false;
+            }
+        }
+    }
     let saved_toml = toml::to_string_pretty(&ctx.snap.config).unwrap_or_default();
     let draft_toml = toml::to_string_pretty(&state.draft).unwrap_or_default();
     state.dirty = draft_toml != saved_toml;
@@ -2194,6 +2233,7 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 let wake_engine = state.draft.audio.wake_engine.trim().to_ascii_lowercase();
                 let wake_engine_label = match wake_engine.as_str() {
                     "kws" => ctx.t("set_wake_engine_kws"),
+                    "custom" => ctx.t("set_wake_engine_custom"),
                     "whisper" => ctx.t("set_wake_engine_whisper"),
                     _ => ctx.t("set_wake_engine_auto"),
                 };
@@ -2207,6 +2247,7 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                         for (value, key) in [
                             ("auto", "set_wake_engine_auto"),
                             ("kws", "set_wake_engine_kws"),
+                            ("custom", "set_wake_engine_custom"),
                             ("whisper", "set_wake_engine_whisper"),
                         ] {
                             ui.selectable_value(
@@ -2281,6 +2322,11 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 ui.end_row();
             });
             hint_text(ui, theme, ctx.t("set_wake_note"));
+
+            // Personal wake-word training lives right after the Audio & wake
+            // controls (still inside the Voice & wake card).
+            ui.add_space(10.0);
+            wake_train::section(ui, ctx, state);
         },
     );
 }
@@ -3220,6 +3266,66 @@ mod tests {
         assert_eq!(
             s.draft.jobs.ask_timeout(),
             Some(std::time::Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn normalize_accepts_custom_wake_engine_and_falls_back_to_auto() {
+        let mut s = SettingsUi::new(&Config::default());
+        s.draft.audio.wake_engine = " Custom ".into();
+        s.normalize();
+        assert_eq!(s.draft.audio.wake_engine, "custom");
+
+        s.draft.audio.wake_engine = "CUSTOM".into();
+        s.normalize();
+        assert_eq!(s.draft.audio.wake_engine, "custom");
+
+        s.draft.audio.wake_engine = "kws".into();
+        s.normalize();
+        assert_eq!(s.draft.audio.wake_engine, "kws");
+
+        s.draft.audio.wake_engine = "whisper".into();
+        s.normalize();
+        assert_eq!(s.draft.audio.wake_engine, "whisper");
+
+        s.draft.audio.wake_engine = "nope".into();
+        s.normalize();
+        assert_eq!(s.draft.audio.wake_engine, "auto");
+    }
+
+    #[test]
+    fn wake_train_state_defaults() {
+        let s = SettingsUi::new(&Config::default());
+        assert!(s.wake_train_phrase.is_empty());
+        assert!(s.wake_train_synthetic, "synthetic samples default on");
+        assert!(!s.wake_train_confirm_delete);
+        assert!(!s.wake_train_phrase_error);
+        assert!(!s.wake_train_phrase_init);
+        assert!(!s.wake_train_phrase_user_edited);
+    }
+
+    #[test]
+    fn wake_engine_combo_keys_exist_in_en_and_id() {
+        for key in [
+            "set_wake_engine_auto",
+            "set_wake_engine_kws",
+            "set_wake_engine_custom",
+            "set_wake_engine_whisper",
+            "set_wake_engine_hint",
+        ] {
+            assert!(
+                !crate::i18n::t(crate::i18n::Lang::En, key).is_empty(),
+                "missing EN translation for {key}"
+            );
+            assert!(
+                !crate::i18n::t(crate::i18n::Lang::Id, key).is_empty(),
+                "missing ID translation for {key}"
+            );
+        }
+        // The custom option is labelled "Custom (model pribadi)" in Indonesian.
+        assert_eq!(
+            crate::i18n::t(crate::i18n::Lang::Id, "set_wake_engine_custom"),
+            "Custom (model pribadi)"
         );
     }
 }

@@ -438,6 +438,66 @@ pub struct JobSaveResult {
     pub job_id: Option<i64>,
 }
 
+/// Metrics returned by the in-app wake-word trainer (`scripts/wake_train.py`)
+/// for the newly trained personal model.
+#[derive(Clone, Debug, Default)]
+pub struct WakeTrainMetrics {
+    pub phrase: String,
+    pub trained_at: String,
+    /// Recall on the held-out user positive clips (0..1).
+    pub recall: f32,
+    pub pos_hits: u32,
+    pub pos_total: u32,
+    /// False triggers on the held-out negative clips.
+    pub false_positives: u32,
+    pub neg_total: u32,
+    pub threshold: f32,
+    pub synthetic_pos: u32,
+    pub synthetic_neg: u32,
+    pub train_seconds: f32,
+    pub model_path: String,
+}
+
+/// Info about the currently saved custom wake-word model on disk.
+#[derive(Clone, Debug, Default)]
+pub struct WakeModelInfo {
+    pub exists: bool,
+    pub phrase: String,
+    pub trained_at: String,
+    pub recall: Option<f32>,
+    pub pos_hits: Option<u32>,
+    pub pos_total: Option<u32>,
+    pub false_positives: Option<u32>,
+    pub neg_total: Option<u32>,
+    pub threshold: f32,
+    pub model_path: String,
+}
+
+/// Live state of the in-app wake-word training wizard (shown in Settings →
+/// Voice & wake). Updated by the background trainer thread; the UI only sends
+/// `BackendMsg::WakeTrainStart` / `WakeTrainCancel` / `DeleteWakeModel`.
+#[derive(Clone, Debug, Default)]
+pub struct WakeTrainState {
+    pub active: bool,
+    /// `idle` | `preparing` | `recording_pos` | `recording_neg` | `synthetic`
+    /// | `training` | `evaluating` | `done` | `failed` | `cancelled`
+    pub stage: String,
+    /// Human-readable progress line (Indonesian, e.g. "Rekam 3/24 — ucapkan …").
+    pub message: String,
+    pub phrase: String,
+    pub pos_done: u32,
+    pub pos_target: u32,
+    pub neg_done_ms: u32,
+    pub neg_target_ms: u32,
+    /// Overall progress estimate 0..1.
+    pub progress: f32,
+    pub error: Option<String>,
+    /// Set when a training run finishes successfully; also copied to `model`.
+    pub result: Option<WakeTrainMetrics>,
+    /// Currently saved model metadata (loaded at startup and after training).
+    pub model: Option<WakeModelInfo>,
+}
+
 #[derive(Clone, Debug)]
 pub struct MemoryFact {
     pub id: i64,
@@ -576,6 +636,15 @@ pub enum BackendMsg {
     RollbackDiff(u64),
     NewSession,
     RunJob(i64),
+    /// Start the in-app wake-word trainer: record ~24 positive clips + ~25 s
+    /// negatives, optionally synthesize extra clips, train a personal model
+    /// and activate it. `phrase` is the wake phrase shown to the user.
+    WakeTrainStart {
+        phrase: String,
+        synthetic: bool,
+    },
+    WakeTrainCancel,
+    DeleteWakeModel,
     FetchModels {
         profile_name: String,
         base_url: String,
@@ -623,6 +692,8 @@ pub struct SharedState {
     pub job_runs: Vec<JobRunInfo>,
     /// Result of the most recent Jobs UI save request (matched by nonce).
     pub job_save_result: Option<JobSaveResult>,
+    /// In-app wake-word training progress + current custom-model info.
+    pub wake_train: WakeTrainState,
     pub confirm: Option<ConfirmRequest>,
     pub confirm_waiters: HashMap<u64, Sender<bool>>,
     pub input_request: Option<InputRequest>,
@@ -668,6 +739,7 @@ impl SharedState {
             jobs: Vec::new(),
             job_runs: Vec::new(),
             job_save_result: None,
+            wake_train: WakeTrainState::default(),
             confirm: None,
             confirm_waiters: HashMap::new(),
             input_request: None,

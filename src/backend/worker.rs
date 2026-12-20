@@ -83,6 +83,7 @@ impl Worker {
             last_update_check: None,
             last_update_channel: String::new(),
             finish_listening: None,
+            wake_train_cancel: Arc::new(AtomicBool::new(false)),
             pending_images: Vec::new(),
             scheduled_ask: false,
             scheduled_ask_speak: false,
@@ -151,6 +152,7 @@ impl Worker {
                         flag.store(true, Ordering::SeqCst);
                     }
                 }
+                BackendMsg::WakeTrainCancel => self.handle_wake_train_cancel(),
                 BackendMsg::StartListening | BackendMsg::UserText { .. } if barge_in => {
                     // Barge-in: cut the current TTS and handle the new input next.
                     self.cancel.store(true, Ordering::SeqCst);
@@ -462,6 +464,7 @@ impl Worker {
             }
         }
         self.refresh_all();
+        crate::wake_train::refresh_model_info(&self.shared, &self.paths);
         crate::state::with_shared(&self.shared, |s| {
             s.set_state(AssistantState::Idle, "Siap");
             let summary = format!(
@@ -609,6 +612,11 @@ impl Worker {
             BackendMsg::CheckUpdate => self.start_update_check(true),
             BackendMsg::InstallUpdate => self.handle_install_update(),
             BackendMsg::WakeDetected => self.handle_wake_detected(),
+            BackendMsg::WakeTrainStart { phrase, synthetic } => {
+                self.handle_wake_train_start(phrase, synthetic)
+            }
+            BackendMsg::WakeTrainCancel => self.handle_wake_train_cancel(),
+            BackendMsg::DeleteWakeModel => self.handle_delete_wake_model(),
             BackendMsg::OpenMedia { title, sources } => self.handle_open_media(title, sources),
             BackendMsg::Shutdown => {
                 self.cancel.store(true, Ordering::SeqCst);
@@ -625,6 +633,7 @@ impl Worker {
         // Drop MCP clients so they reconnect lazily with the new server config.
         self.mcp.reset();
         self.refresh_all();
+        crate::wake_train::refresh_model_info(&self.shared, &self.paths);
 
         self.refresh_voice_catalog();
         // A changed update channel invalidates the previous auto-check schedule.
@@ -1025,6 +1034,96 @@ impl Worker {
         }
     }
 
+    // ── in-app wake-word training ───────────────────────────────────────────
+
+    fn handle_wake_train_start(&mut self, phrase: String, synthetic: bool) {
+        let (active, idle) = crate::state::with_shared(&self.shared, |s| {
+            (s.wake_train.active, s.state == AssistantState::Idle)
+        });
+        if active {
+            crate::state::with_shared(&self.shared, |s| {
+                s.toast(
+                    "Pelatihan wake masih berjalan — tunggu selesai atau batalkan.",
+                    true,
+                )
+            });
+            return;
+        }
+        if !idle {
+            crate::state::with_shared(&self.shared, |s| {
+                s.toast(
+                    "Tunggu Xyrion selesai bicara/mikir dulu sebelum mulai latih wake.",
+                    true,
+                )
+            });
+            return;
+        }
+        if let Err(e) = crate::wake_train::start_training(
+            self.shared.clone(),
+            self.paths.clone(),
+            phrase,
+            synthetic,
+            self.wake_train_cancel.clone(),
+        ) {
+            crate::state::with_shared(&self.shared, |s| {
+                s.toast(format!("Tidak bisa mulai latih wake: {e}"), true)
+            });
+        }
+    }
+
+    fn handle_wake_train_cancel(&mut self) {
+        let active = crate::state::with_shared(&self.shared, |s| s.wake_train.active);
+        if !active {
+            return;
+        }
+        crate::wake_train::request_cancel(&self.wake_train_cancel);
+        crate::state::with_shared(&self.shared, |s| {
+            s.wake_train.message = "Membatalkan pelatihan…".into();
+        });
+    }
+
+    fn handle_delete_wake_model(&mut self) {
+        let active = crate::state::with_shared(&self.shared, |s| s.wake_train.active);
+        if active {
+            crate::state::with_shared(&self.shared, |s| {
+                s.toast("Batalkan pelatihan dulu sebelum menghapus model.", true)
+            });
+            return;
+        }
+        match crate::wake_train::delete_model(&self.paths) {
+            Ok(()) => {
+                crate::state::with_shared(&self.shared, |s| {
+                    s.wake_train.model = None;
+                    s.wake_train.result = None;
+                    s.wake_train.error = None;
+                    s.wake_train.stage = "idle".into();
+                    s.wake_train.message = String::new();
+                    s.wake_train.progress = 0.0;
+                });
+                crate::wake_train::refresh_model_info(&self.shared, &self.paths);
+                crate::state::with_shared(&self.shared, |s| {
+                    s.toast("Model wake pribadi & rekaman latih dihapus.", false);
+                    s.add_activity(
+                        ActivityKind::Wake,
+                        "Model wake pribadi dihapus",
+                        "Engine auto kembali ke KWS/Whisper".to_string(),
+                        Some(format!(
+                            "model: {}\nrekaman: {}",
+                            crate::wake_train::model_dir(&self.paths).display(),
+                            crate::wake_train::training_root(&self.paths).display()
+                        )),
+                        true,
+                    );
+                });
+            }
+            Err(e) => {
+                crate::state::with_shared(&self.shared, |s| {
+                    s.toast(format!("Gagal menghapus model wake: {e}"), true)
+                });
+            }
+        }
+    }
+
     fn handle_wake_detected(&mut self) {
         let idle = crate::state::with_shared(&self.shared, |s| s.state == AssistantState::Idle);
         if !idle {
@@ -1150,6 +1249,16 @@ impl Worker {
     }
 
     fn handle_start_listening(&mut self) {
+        let training = crate::state::with_shared(&self.shared, |s| s.wake_train.active);
+        if training {
+            crate::state::with_shared(&self.shared, |s| {
+                s.toast(
+                    "Pelatihan wake sedang berjalan — tunggu selesai atau batalkan dulu.",
+                    true,
+                )
+            });
+            return;
+        }
         self.background = false;
         self.cancel.store(false, Ordering::SeqCst);
         // Surface/focus the main window when a listening turn starts (wake/hotkey/PTT).
@@ -1398,6 +1507,16 @@ impl Worker {
     // ── text turn ───────────────────────────────────────────────────────────
 
     fn handle_user_text(&mut self, raw: &str, speak: bool) {
+        let training = crate::state::with_shared(&self.shared, |s| s.wake_train.active);
+        if training {
+            crate::state::with_shared(&self.shared, |s| {
+                s.toast(
+                    "Pelatihan wake sedang berjalan — tunggu selesai atau batalkan dulu.",
+                    true,
+                )
+            });
+            return;
+        }
         let text = raw.trim().to_string();
         if text.is_empty() {
             return;

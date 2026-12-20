@@ -11,6 +11,7 @@ pub mod state;
 pub mod stt;
 pub mod ui;
 pub mod voice;
+pub mod wake_train;
 
 /// App version string. CI sets `XYRION_BUILD_VERSION` so nightly builds can
 /// advertise e.g. `0.2.0-nightly.123`; local builds fall back to Cargo.toml.

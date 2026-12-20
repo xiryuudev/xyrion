@@ -5894,6 +5894,74 @@ fn kws_model_dir_for(paths: &AppPaths, audio: &AudioConfig) -> Option<PathBuf> {
 
 /// Materialise the embedded helper under `<data>/tools/` (or use an explicit
 /// `XYRION_WAKE_KWS_SCRIPT` override) and return its path.
+/// Record a fixed-length mono 16 kHz clip for in-app wake-word training.
+///
+/// Unlike `capture_wake_segment` this does not VAD-gate or trim: it captures for
+/// `duration` (stopping early only when `cancel` is set), downmixes to mono,
+/// resamples to 16 kHz and pads/truncates to the exact requested length. The
+/// returned f32 samples are normalised to -1..1. The caller (the wake-training
+/// thread) has already set `wake_train.active`, so `wake_loop` / a running KWS
+/// session releases the microphone before this opens it.
+pub fn record_training_clip(
+    audio: &AudioConfig,
+    duration: Duration,
+    cancel: &AtomicBool,
+) -> Result<Vec<f32>, String> {
+    let host = cpal::default_host();
+    let device = select_input_device(&host, &audio.input_device)?;
+    let supported = device
+        .default_input_config()
+        .map_err(|e| format!("training: could not read input config: {e}"))?;
+    let sample_format = supported.sample_format();
+    let channels = supported.channels() as usize;
+    let input_rate = supported.sample_rate();
+    let stream_config = supported.config();
+    if channels == 0 || input_rate == 0 {
+        return Err("training: input device reported zero channels/sample rate".into());
+    }
+    let interleaved: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    let stream_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let stream = build_input_stream_for_format(
+        &device,
+        &stream_config,
+        sample_format,
+        interleaved.clone(),
+        stream_error.clone(),
+    )?;
+    stream
+        .play()
+        .map_err(|e| format!("training: could not start capture: {e}"))?;
+    let started = Instant::now();
+    while started.elapsed() < duration {
+        if cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(RECORD_POLL_MS));
+        if let Some(err) = stream_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            drop(stream);
+            return Err(format!("training capture error: {err}"));
+        }
+    }
+    drop(stream);
+    let data = {
+        let mut guard = interleaved.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    let mono = downmix_interleaved(&data, channels);
+    let mut mono_16k = resample_audio(&mono, input_rate, TARGET_SAMPLE_RATE);
+    let target = (duration.as_secs_f32() * TARGET_SAMPLE_RATE as f32).round() as usize;
+    if mono_16k.len() > target {
+        mono_16k.truncate(target);
+    } else {
+        mono_16k.resize(target, 0.0);
+    }
+    Ok(mono_16k)
+}
+
 fn write_kws_helper_script(paths: &AppPaths) -> Result<PathBuf, String> {
     if let Some(raw) = env_first(&["XYRION_WAKE_KWS_SCRIPT"]) {
         let p = crate::config::expand_tilde(&raw);
@@ -6023,6 +6091,95 @@ impl KwsEngine {
         })
     }
 
+    /// Spawn the custom-model helper (`wake_custom.py`) and wait for READY.
+    fn start_custom(paths: &AppPaths) -> Result<Self, String> {
+        let python = kws_python_for(paths).ok_or_else(|| {
+            format!(
+                "venv Python wake belum ada (jalankan scripts/setup-wake-kws.sh; dicari di {})",
+                paths.wake_venv_python().display()
+            )
+        })?;
+        let scripts = crate::wake_train::materialize_scripts(paths)?;
+        let script = scripts.join("wake_custom.py");
+        let model_dir = crate::wake_train::model_dir(paths);
+        let feature_dir = crate::wake_train::feature_dir(paths);
+        if !crate::wake_train::model_file(paths).is_file() {
+            return Err("model wake custom belum ada".into());
+        }
+        let stderr = if wake_debug() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        };
+        let mut child = Command::new(&python)
+            .arg(&script)
+            .arg("--model-dir")
+            .arg(&model_dir)
+            .arg("--feature-dir")
+            .arg(&feature_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .env("PYTHONUNBUFFERED", "1")
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "gagal menjalankan helper wake custom ({}): {e}",
+                    python.display()
+                )
+            })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "helper wake custom tidak punya stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "helper wake custom tidak punya stdout".to_string())?;
+        let (tx_lines, lines) = mpsc::channel::<String>();
+        let _ = std::thread::Builder::new()
+            .name("xyrion-wake-custom-out".into())
+            .spawn(move || {
+                let reader = std::io::BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    if tx_lines.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            match lines.recv_timeout(Duration::from_millis(100)) {
+                Ok(line) => {
+                    if line.trim() == "READY" {
+                        ready = true;
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if !ready {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(
+                "helper wake custom tidak mengirim READY (pastikan onnxruntime+numpy terpasang di venv dan model fitur wake ada; jalankan scripts/setup-wake-kws.sh)"
+                    .into(),
+            );
+        }
+        Ok(Self {
+            child,
+            stdin,
+            lines,
+        })
+    }
+
     fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
@@ -6032,7 +6189,7 @@ impl KwsEngine {
         self.stdin
             .write_all(&len.to_le_bytes())
             .and_then(|_| self.stdin.write_all(payload))
-            .map_err(|e| format!("helper KWS berhenti: {e}"))
+            .map_err(|e| format!("helper wake berhenti: {e}"))
     }
 
     /// Send a length-0 frame so the helper discards buffered audio.
@@ -6118,11 +6275,15 @@ fn run_kws_session(
     let mut last_log = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(RECORD_POLL_MS));
-        let (idle, enabled) = {
+        let (idle, enabled, training) = {
             let s = shared.lock().unwrap_or_else(|p| p.into_inner());
-            (s.state == AssistantState::Idle, s.config.audio.wake_enabled)
+            (
+                s.state == AssistantState::Idle,
+                s.config.audio.wake_enabled,
+                s.wake_train.active,
+            )
         };
-        if !idle || !enabled {
+        if !idle || !enabled || training {
             drop(stream);
             return Ok(false);
         }
@@ -6174,7 +6335,56 @@ fn run_kws_session(
         }
         if !engine.alive() {
             drop(stream);
-            return Err("helper KWS berhenti".into());
+            return Err("helper wake berhenti".into());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WakeEngineChoice {
+    Custom,
+    Kws,
+    Whisper,
+}
+
+/// Decide which wake engine to run for the current `audio.wake_engine` value
+/// and which backends are actually available.
+///
+/// * `auto`   — custom model (in-app trained) > KWS (when the phrase is mapped) > Whisper.
+/// * `custom` — custom model, falling back to KWS/Whisper if it is missing/unusable.
+/// * `kws`    — KWS only (Whisper fallback when unsupported).
+/// * `whisper`— legacy VAD-gated Whisper tiny only.
+fn choose_wake_engine(
+    engine: &str,
+    custom_available: bool,
+    kws_supported: bool,
+) -> WakeEngineChoice {
+    match engine.trim().to_ascii_lowercase().as_str() {
+        "whisper" => WakeEngineChoice::Whisper,
+        "kws" => {
+            if kws_supported {
+                WakeEngineChoice::Kws
+            } else {
+                WakeEngineChoice::Whisper
+            }
+        }
+        "custom" => {
+            if custom_available {
+                WakeEngineChoice::Custom
+            } else if kws_supported {
+                WakeEngineChoice::Kws
+            } else {
+                WakeEngineChoice::Whisper
+            }
+        }
+        _ => {
+            if custom_available {
+                WakeEngineChoice::Custom
+            } else if kws_supported {
+                WakeEngineChoice::Kws
+            } else {
+                WakeEngineChoice::Whisper
+            }
         }
     }
 }
@@ -6182,35 +6392,88 @@ fn run_kws_session(
 fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
     let mut warned = false;
     let mut kws: Option<KwsEngine> = None;
+    let mut kws_mode: Option<WakeEngineChoice> = None;
     let mut kws_warned = false;
+    let mut custom_warned = false;
+    let mut custom_failed_sig: Option<Option<std::time::SystemTime>> = None;
+    let mut custom_start_failed = false;
     loop {
-        let (enabled, idle, audio, voice) = {
+        let (enabled, idle, training, audio, voice) = {
             let s = shared.lock().unwrap_or_else(|p| p.into_inner());
             (
                 s.config.audio.wake_enabled,
                 s.state == AssistantState::Idle,
+                s.wake_train.active,
                 s.config.audio.clone(),
                 s.config.voice.clone(),
             )
         };
-        if !enabled || !idle {
-            // Release the helper while a turn is active so it cannot latch
-            // stale audio; it is respawned lazily on the next idle session.
+        if !enabled || !idle || training {
+            // Release the helper while a turn/training is active so it cannot
+            // latch stale audio or hold the microphone; it is respawned lazily
+            // on the next idle session.
             if kws.is_some() {
                 kws = None;
+                kws_mode = None;
             }
             std::thread::sleep(Duration::from_millis(120));
             continue;
         }
-        let want_kws = audio.wake_engine.trim().to_ascii_lowercase() != "whisper";
-        if want_kws && kws_keywords_for_phrase(&audio.wake_phrase).is_some() {
+        let model_sig = std::fs::metadata(crate::wake_train::model_file(&paths))
+            .and_then(|m| m.modified())
+            .ok();
+        if custom_failed_sig != Some(model_sig) {
+            custom_start_failed = false;
+            custom_failed_sig = None;
+        }
+        let custom_available = crate::wake_train::custom_model_available(&paths);
+        let kws_supported = kws_keywords_for_phrase(&audio.wake_phrase).is_some();
+        let mut want = choose_wake_engine(&audio.wake_engine, custom_available, kws_supported);
+        if want == WakeEngineChoice::Custom && custom_start_failed {
+            want = if kws_supported {
+                WakeEngineChoice::Kws
+            } else {
+                WakeEngineChoice::Whisper
+            };
+        }
+        if let Some(mode) = kws_mode {
+            if mode != want {
+                kws = None;
+                kws_mode = None;
+            }
+        }
+        if matches!(want, WakeEngineChoice::Custom | WakeEngineChoice::Kws) {
             if kws.is_none() {
-                match KwsEngine::start(&paths, &audio) {
+                let started = if want == WakeEngineChoice::Custom {
+                    KwsEngine::start_custom(&paths)
+                } else {
+                    KwsEngine::start(&paths, &audio)
+                };
+                match started {
                     Ok(engine) => {
                         kws = Some(engine);
-                        kws_warned = false;
+                        kws_mode = Some(want);
+                        if want == WakeEngineChoice::Custom {
+                            custom_warned = false;
+                            custom_start_failed = false;
+                            custom_failed_sig = None;
+                        } else {
+                            kws_warned = false;
+                        }
                     }
                     Err(e) => {
+                        if want == WakeEngineChoice::Custom {
+                            custom_start_failed = true;
+                            custom_failed_sig = Some(model_sig);
+                            if !custom_warned {
+                                eprintln!(
+                                    "xyrion wake: model custom tidak bisa dimuat ({e}); fallback ke KWS/Whisper."
+                                );
+                                custom_warned = true;
+                            }
+                            std::thread::sleep(Duration::from_millis(80));
+                            continue;
+                        }
                         if !kws_warned {
                             eprintln!(
                                 "xyrion wake: KWS tidak tersedia ({e}); fallback ke Whisper tiny."
@@ -6221,8 +6484,10 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
                 }
             }
             if let Some(engine) = kws.as_mut() {
+                let mode = kws_mode.unwrap_or(want);
                 if !engine.alive() {
                     kws = None;
+                    kws_mode = None;
                 } else {
                     match run_kws_session(&shared, engine, &audio) {
                         Ok(true) => {
@@ -6232,9 +6497,19 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
                         }
                         Ok(false) => continue,
                         Err(e) => {
-                            eprintln!("xyrion wake: KWS error: {e}; fallback ke Whisper tiny.");
+                            if mode == WakeEngineChoice::Custom {
+                                eprintln!(
+                                    "xyrion wake: error model custom: {e}; fallback ke KWS/Whisper."
+                                );
+                                custom_start_failed = true;
+                                custom_failed_sig = Some(model_sig);
+                                custom_warned = false;
+                            } else {
+                                eprintln!("xyrion wake: KWS error: {e}; fallback ke Whisper tiny.");
+                                kws_warned = true;
+                            }
                             kws = None;
-                            kws_warned = true;
+                            kws_mode = None;
                         }
                     }
                 }
@@ -6370,6 +6645,12 @@ mod v02_tests {
             "hey xiryuu",
             0.5
         ));
+        // Default phrase is now "Hei Xyrion" (personal custom-model phrase);
+        // the fuzzy fallback must accept it and still reject near-misses.
+        assert!(matches_wake_phrase("Hei Xyrion", "Hei Xyrion", 0.5));
+        assert!(matches_wake_phrase("Hai Xyrion!", "Hei Xyrion", 0.5));
+        assert!(!matches_wake_phrase("hey jarvis", "Hei Xyrion", 0.5));
+        assert!(!matches_wake_phrase("halo semuanya", "Hei Xyrion", 0.5));
     }
 
     #[test]
@@ -6408,6 +6689,11 @@ mod cloud_stt_and_kws_tests {
         assert!(kws_keywords_for_phrase("hey xiryu").is_some());
         let xirion = kws_keywords_for_phrase("Hey Xyrion").expect("xyrion mapping");
         assert!(xirion.iter().all(|l| l.ends_with("@HEY_XIRION")));
+        // The new default phrase and its variants map to the same KWS words.
+        for phrase in ["Hei Xyrion", "hei xyrion", "Hey Xirion", "hei xirion"] {
+            let lines = kws_keywords_for_phrase(phrase).expect("xyrion variant mapping");
+            assert!(lines.iter().all(|l| l.ends_with("@HEY_XIRION")));
+        }
         // Unsupported phrases must fall back to Whisper rather than mis-trigger.
         assert!(kws_keywords_for_phrase("hey jarvis").is_none());
         assert!(kws_keywords_for_phrase("computer").is_none());
@@ -6456,5 +6742,21 @@ mod cloud_stt_and_kws_tests {
             cloud_stt_config_for(&voice).gemini_model,
             "gemini-transcribe-1"
         );
+    }
+
+    #[test]
+    fn wake_engine_choice_prefers_custom_then_kws_then_whisper() {
+        use WakeEngineChoice::*;
+        assert_eq!(choose_wake_engine("auto", true, true), Custom);
+        assert_eq!(choose_wake_engine("auto", false, true), Kws);
+        assert_eq!(choose_wake_engine("auto", false, false), Whisper);
+        assert_eq!(choose_wake_engine("custom", true, false), Custom);
+        assert_eq!(choose_wake_engine("custom", false, true), Kws);
+        assert_eq!(choose_wake_engine("custom", false, false), Whisper);
+        assert_eq!(choose_wake_engine("kws", true, true), Kws);
+        assert_eq!(choose_wake_engine("kws", true, false), Whisper);
+        assert_eq!(choose_wake_engine("whisper", true, true), Whisper);
+        assert_eq!(choose_wake_engine(" AUTO ", true, false), Custom);
+        assert_eq!(choose_wake_engine("", false, false), Whisper);
     }
 }

@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 #
-# Xyrion wake-word setup — downloads the sherpa-onnx KWS model and creates a
-# dedicated Python virtualenv for scripts/wake_kws.py.
+# Xyrion wake-word setup — installs everything the wake-word stack needs:
+#   * sherpa-onnx KWS model + keywords.txt (scripts/wake_kws.py)
+#   * openWakeWord mel/embedding feature models (scripts/wake_custom.py /
+#     scripts/wake_train.py; Apache-2.0, from dscripka/openWakeWord v0.5.1)
+#   * a dedicated Python virtualenv with sherpa-onnx + numpy + onnxruntime
+#   * the custom-model and training data directories
 #
 # Usage:
 #   ./scripts/setup-wake-kws.sh [OPTIONS]
@@ -11,11 +15,14 @@
 #                     (default: ${XDG_DATA_HOME:-$HOME/.local/share}/xyrion)
 #   --model-dir DIR   Directory for the KWS model files and keywords.txt
 #                     (default: <dest>/models/kws)
-#   --venv DIR        Python virtualenv for sherpa-onnx + numpy
+#   --feature-dir DIR Directory for the openWakeWord feature models
+#                     (default: <dest>/models/wake-oww)
+#   --venv DIR        Python virtualenv for sherpa-onnx + numpy + onnxruntime
 #                     (default: <dest>/wake-venv)
-#   --no-venv         Install only the model files; skip the Python venv and
-#                     helper verification
-#   --force           Re-download the model even if all four files exist
+#   --no-venv         Install only the model/feature files and directories;
+#                     skip the Python venv and helper verification
+#   --force           Re-download the KWS model and feature models even if
+#                     the files already exist
 #   --force-keywords  Overwrite keywords.txt even if one already exists
 #   -h, --help        Show help and exit
 #
@@ -31,15 +38,25 @@
 #      exists yet.  Xyrion rewrites keywords.txt for the configured wake
 #      phrase, so an existing file is never clobbered unless --force-keywords
 #      is passed.
-#   3. Creates a dedicated virtualenv with sherpa-onnx + numpy.  Uses `uv`
-#      when available (fast, works on Python 3.14), else python3 -m venv + pip.
-#      An existing venv that already imports both packages is reused.
-#   4. Verifies the helper next to this script: `--help`, then a silent-WAV
-#      `--test-wav` run that loads the model end to end.
+#   3. Downloads the openWakeWord v0.5.1 feature models (melspectrogram.onnx
+#      ~1.1 MB + embedding_model.onnx ~1.3 MB; Apache-2.0) into the feature
+#      dir, and creates <dest>/models/wake-custom/ (trained custom model.json)
+#      and <dest>/wake-training/ (training sessions).  Existing non-empty
+#      files and directories are reused; --force re-downloads the files.
+#   4. Creates a dedicated virtualenv with sherpa-onnx + numpy + onnxruntime.
+#      Uses `uv` when available (fast, works on Python 3.14), else
+#      python3 -m venv + pip.  An existing venv that already imports all three
+#      packages is reused; an existing venv missing only onnxruntime gets
+#      onnxruntime added without recreating it.
+#   5. Verifies the helpers next to this script:
+#        - wake_kws.py --help plus a silent-WAV --test-wav run
+#        - wake_custom.py --help (when present)
+#        - wake_common.FeatureModels loads the downloaded feature models and
+#          extracts embeddings (needs onnxruntime)
 #
 # The script is safe and idempotent: it never uses sudo, never deletes user
-# data, reuses existing model files and venvs, and always removes its temp dir
-# (also on failure or Ctrl-C).
+# data, reuses existing model/feature files and venvs, and always removes its
+# temp dir (also on failure or Ctrl-C).
 #
 set -euo pipefail
 
@@ -54,6 +71,8 @@ JOINER_FILE="joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx"
 TOKENS_FILE="tokens.txt"
 MODEL_FILES=("$ENCODER_FILE" "$DECODER_FILE" "$JOINER_FILE" "$TOKENS_FILE")
 KEYWORDS_FILE="keywords.txt"
+FEATURE_BASE_URL="https://github.com/dscripka/openWakeWord/releases/download/v0.5.1"
+FEATURE_FILES=("melspectrogram.onnx" "embedding_model.onnx")
 # Verified keyword lines for "Hey Xiryuu" (sherpa format: tokens @LABEL).
 # All four map to the same label, so the helper reports DETECTED HEY_XIRYUU.
 KEYWORDS_CONTENT=$'HH EY1 S IH1 R IY0 Y UW1 @HEY_XIRYUU\nHH EY1 S IH1 R IY0 @HEY_XIRYUU\nHH EY1 Z IH1 R IY0 Y UW1 @HEY_XIRYUU\nHH EY1 Z IH1 R IY0 @HEY_XIRYUU'
@@ -80,7 +99,7 @@ die()  { printf '\n%serror:%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
 
 usage() {
     cat <<EOF
-Xyrion wake-word (sherpa-onnx KWS) setup
+Xyrion wake-word setup (sherpa-onnx KWS + openWakeWord custom-model stack)
 
 USAGE:
   ./scripts/setup-wake-kws.sh [OPTIONS]
@@ -90,39 +109,55 @@ OPTIONS:
                     (default: \${XDG_DATA_HOME:-\$HOME/.local/share}/xyrion)
   --model-dir DIR   Directory for the KWS model files and keywords.txt
                     (default: <dest>/models/kws)
-  --venv DIR        Python virtualenv for sherpa-onnx + numpy
+  --feature-dir DIR Directory for the openWakeWord feature models
+                    (default: <dest>/models/wake-oww)
+  --venv DIR        Python virtualenv for sherpa-onnx + numpy + onnxruntime
                     (default: <dest>/wake-venv)
-  --no-venv         Install only the model files; skip the Python venv and
-                    helper verification
-  --force           Re-download the model even if all four files are present
+  --no-venv         Install only the model/feature files and directories; skip
+                    the Python venv and helper verification
+  --force           Re-download the KWS model and feature models even if the
+                    files already exist
   --force-keywords  Overwrite the default keywords.txt even if one exists
   -h, --help        Show this help and exit
 
 WHAT IT DOES:
-  1. Downloads the release archive (~33 MB):
+  1. Downloads the KWS release archive (~33 MB):
        ${MODEL_NAME}.tar.bz2
-     from the k2-fsa/sherpa-onnx GitHub release into a temporary directory.
-     The download is skipped when all four model files already exist and are
-     non-empty (unless --force).
-  2. Copies only what wake_kws.py needs into the model directory (~5.3 MB):
+     from the k2-fsa/sherpa-onnx GitHub release into a temporary directory and
+     copies only what wake_kws.py needs into the model directory (~5.3 MB):
        ${ENCODER_FILE}
        ${DECODER_FILE}
        ${JOINER_FILE}
        ${TOKENS_FILE}
-     and writes a default keywords.txt (4 "Hey Xiryuu" variants) if missing.
-  3. Creates a dedicated virtualenv with sherpa-onnx + numpy using uv when
-     available, otherwise python3 -m venv + pip.  An existing venv that
-     already imports both packages is reused.
-  4. Verifies the helper next to this script: --help plus a silent-WAV
-     --test-wav run that loads the model end to end.
+     Skipped when all four files already exist and are non-empty (unless --force).
+  2. Writes a default keywords.txt (4 "Hey Xiryuu" variants) if missing; an
+     existing file is only replaced with --force-keywords.
+  3. Downloads the openWakeWord v0.5.1 feature models (Apache-2.0) into the
+     feature directory:
+       ${FEATURE_FILES[0]}   (~1.1 MB)
+       ${FEATURE_FILES[1]}   (~1.3 MB)
+     from ${FEATURE_BASE_URL}/
+     Skipped when both files already exist and are non-empty (unless --force).
+  4. Creates <dest>/models/wake-custom/ (trained custom model.json; written by
+     scripts/wake_train.py) and <dest>/wake-training/ (training sessions).
+  5. Creates a dedicated virtualenv with sherpa-onnx + numpy + onnxruntime using
+     uv when available, otherwise python3 -m venv + pip.  An existing venv that
+     already imports all three packages is reused; one that is missing only
+     onnxruntime gets onnxruntime added without being recreated.
+  6. Verifies the helpers next to this script: wake_kws.py --help and a
+     silent-WAV --test-wav run, wake_custom.py --help (when present), and that
+     wake_common.FeatureModels loads the feature models and extracts embeddings.
 
 The default keywords.txt is only a starting point: Xyrion rewrites keywords
 for the configured wake phrase when wake detection starts.  The script never
 uses sudo and is safe to re-run; pass --no-venv to skip the Python step.
 
-After setup, run the helper as:
+After setup, run the helpers as:
   "\${VENV:-<dest>/wake-venv}/bin/python" "<repo>/scripts/wake_kws.py" \\
       --model-dir "<dest>/models/kws" --keywords "<dest>/models/kws/keywords.txt"
+  "\${VENV:-<dest>/wake-venv}/bin/python" "<repo>/scripts/wake_custom.py" \\
+      --model-dir "<dest>/models/wake-custom" \\
+      --feature-dir "<dest>/models/wake-oww"
 EOF
 }
 
@@ -131,6 +166,7 @@ EOF
 # ---------------------------------------------------------------------------
 DEST=""
 MODEL_DIR=""
+FEATURE_DIR=""
 VENV_DIR=""
 INSTALL_VENV=1
 FORCE=0
@@ -155,6 +191,13 @@ while [ "$#" -gt 0 ]; do
             ;;
         --model-dir=*)
             MODEL_DIR="${1#*=}"; [ -n "$MODEL_DIR" ] || die "--model-dir must not be empty"; shift
+            ;;
+        --feature-dir)
+            need_value "$1" "$#"
+            FEATURE_DIR="$2"; [ -n "$FEATURE_DIR" ] || die "--feature-dir must not be empty"; shift 2
+            ;;
+        --feature-dir=*)
+            FEATURE_DIR="${1#*=}"; [ -n "$FEATURE_DIR" ] || die "--feature-dir must not be empty"; shift
             ;;
         --venv)
             need_value "$1" "$#"
@@ -190,14 +233,19 @@ done
 
 DEST="${DEST:-${XDG_DATA_HOME:-$HOME/.local/share}/xyrion}"
 MODEL_DIR="${MODEL_DIR:-$DEST/models/kws}"
+FEATURE_DIR="${FEATURE_DIR:-$DEST/models/wake-oww}"
+CUSTOM_DIR="$DEST/models/wake-custom"
+TRAIN_DIR="$DEST/wake-training"
 VENV_DIR="${VENV_DIR:-$DEST/wake-venv}"
 
 [ -n "$DEST" ] || die "--dest must not be empty"
 [ -n "$MODEL_DIR" ] || die "--model-dir must not be empty"
+[ -n "$FEATURE_DIR" ] || die "--feature-dir must not be empty"
 [ -n "$VENV_DIR" ] || die "--venv must not be empty"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 HELPER="$SCRIPT_DIR/wake_kws.py"
+CUSTOM_HELPER="$SCRIPT_DIR/wake_custom.py"
 
 PY=""              # resolved venv interpreter, set by setup_venv
 TMP_DIR=""         # lazily-created temp dir, always removed by cleanup()
@@ -243,6 +291,50 @@ download_file() {
     else
         die "neither curl nor wget is available; install one, or download $url and extract the four model files into $MODEL_DIR by hand"
     fi
+}
+
+feature_model_ready() {
+    local f
+    for f in "${FEATURE_FILES[@]}"; do
+        [ -s "$FEATURE_DIR/$f" ] || return 1
+    done
+    return 0
+}
+
+install_feature_models() {
+    if [ "$FORCE" -eq 0 ] && feature_model_ready; then
+        ok "Feature models already present in $FEATURE_DIR (use --force to re-download)"
+        return 0
+    fi
+    if [ "$FORCE" -eq 1 ] && feature_model_ready; then
+        info "--force: re-downloading the openWakeWord feature models"
+    fi
+    if ! mkdir -p -- "$FEATURE_DIR"; then
+        die "cannot create feature directory $FEATURE_DIR"
+    fi
+    make_tmp_dir
+    log "Downloading openWakeWord feature models (~2.4 MB) ..."
+    info "url: $FEATURE_BASE_URL/"
+    local f url tmp
+    for f in "${FEATURE_FILES[@]}"; do
+        url="$FEATURE_BASE_URL/$f"
+        tmp="$FEATURE_DIR/.$f.tmp.$$"
+        if ! download_file "$url" "$tmp"; then
+            rm -f -- "$tmp"
+            die "failed to download $url (check your network connection and try again)"
+        fi
+        if [ ! -s "$tmp" ]; then
+            rm -f -- "$tmp"
+            die "downloaded feature model is empty: $url"
+        fi
+        chmod 0644 -- "$tmp" 2>/dev/null || true
+        if ! mv -f -- "$tmp" "$FEATURE_DIR/$f"; then
+            rm -f -- "$tmp"
+            die "failed to install $FEATURE_DIR/$f"
+        fi
+        info "installed $f ($(wc -c < "$FEATURE_DIR/$f" | tr -d ' ') bytes)"
+    done
+    ok "Installed openWakeWord feature models into $FEATURE_DIR"
 }
 
 install_model() {
@@ -329,9 +421,46 @@ install_keywords() {
 # ---------------------------------------------------------------------------
 # Python virtualenv
 # ---------------------------------------------------------------------------
-venv_works() {
+venv_base_works() {
     [ -x "$VENV_DIR/bin/python" ] \
         && "$VENV_DIR/bin/python" -c 'import sherpa_onnx, numpy' >/dev/null 2>&1
+}
+
+venv_works() {
+    [ -x "$VENV_DIR/bin/python" ] \
+        && "$VENV_DIR/bin/python" -c 'import sherpa_onnx, numpy, onnxruntime' >/dev/null 2>&1
+}
+
+# Install one or more pip packages into an existing venv (uv preferred, pip
+# fallback).  Used both for fresh venvs and for adding onnxruntime to a venv
+# created by an older run of this script.
+venv_pip_install() {
+    local py="$VENV_DIR/bin/python"
+    [ -x "$py" ] || { warn "virtualenv interpreter not found at $py"; return 1; }
+    if command -v uv >/dev/null 2>&1; then
+        info "Installing $* with uv ..."
+        if uv pip install --python "$py" "$@"; then
+            return 0
+        fi
+        warn "uv pip install failed; trying python3 -m pip ..."
+    fi
+    if ! "$py" -m pip --version >/dev/null 2>&1; then
+        warn "pip is not available inside $VENV_DIR"
+        return 1
+    fi
+    info "Installing $* with pip ..."
+    "$py" -m pip install "$@"
+}
+
+ensure_onnxruntime() {
+    "$VENV_DIR/bin/python" -c 'import onnxruntime' >/dev/null 2>&1 && return 0
+    log "Adding onnxruntime to existing virtualenv $VENV_DIR ..."
+    if ! venv_pip_install onnxruntime; then
+        die "could not install onnxruntime into $VENV_DIR. Check network access to PyPI and re-run, or delete the venv and run again."
+    fi
+    "$VENV_DIR/bin/python" -c 'import onnxruntime' >/dev/null 2>&1 \
+        || die "onnxruntime is still not importable in $VENV_DIR after installation"
+    ok "Installed onnxruntime in $VENV_DIR"
 }
 
 install_venv_with_uv() {
@@ -359,8 +488,8 @@ install_venv_with_uv() {
             return 1
         fi
     fi
-    info "Installing sherpa-onnx and numpy with uv ..."
-    if ! uv pip install --python "$VENV_DIR/bin/python" sherpa-onnx numpy; then
+    info "Installing sherpa-onnx, numpy and onnxruntime with uv ..."
+    if ! uv pip install --python "$VENV_DIR/bin/python" sherpa-onnx numpy onnxruntime; then
         warn "uv pip install failed"
         return 1
     fi
@@ -387,9 +516,9 @@ install_venv_with_pip() {
         return 1
     fi
     "$py" -m pip install --quiet --upgrade pip >/dev/null 2>&1 || true
-    info "Installing sherpa-onnx and numpy with pip ..."
-    if ! "$py" -m pip install sherpa-onnx numpy; then
-        warn "pip install sherpa-onnx numpy failed"
+    info "Installing sherpa-onnx, numpy and onnxruntime with pip ..."
+    if ! "$py" -m pip install sherpa-onnx numpy onnxruntime; then
+        warn "pip install sherpa-onnx numpy onnxruntime failed"
         return 1
     fi
     return 0
@@ -403,26 +532,30 @@ setup_venv() {
     fi
 
     if venv_works; then
-        ok "Reusing existing virtualenv at $VENV_DIR (sherpa-onnx + numpy already importable)"
+        ok "Reusing existing virtualenv at $VENV_DIR (sherpa-onnx + numpy + onnxruntime already importable)"
+    elif venv_base_works; then
+        # Older venv from before the custom wake-word trainer: keep it and
+        # only add onnxruntime.
+        ensure_onnxruntime
     else
-        log "Creating Python virtualenv for the wake-word helper ..."
+        log "Creating Python virtualenv for the wake-word helpers ..."
         if command -v uv >/dev/null 2>&1; then
             if ! install_venv_with_uv; then
                 warn "uv-based install failed; falling back to python3 -m venv + pip"
-                install_venv_with_pip || die "could not install sherpa-onnx + numpy into $VENV_DIR (tried uv, then python3 -m venv + pip). Check network access to PyPI, or install 'uv' / Python 3.11+ with venv support and re-run. Use --no-venv to skip the Python step."
+                install_venv_with_pip || die "could not install sherpa-onnx + numpy + onnxruntime into $VENV_DIR (tried uv, then python3 -m venv + pip). Check network access to PyPI, or install 'uv' / Python 3.11+ with venv support and re-run. Use --no-venv to skip the Python step."
             fi
         else
-            install_venv_with_pip || die "could not install sherpa-onnx + numpy into $VENV_DIR (python3 -m venv + pip failed). Install Python 3.11+ with venv and pip support (on Debian/Ubuntu: python3-venv python3-pip), or install 'uv' and re-run. Use --no-venv to skip the Python step."
+            install_venv_with_pip || die "could not install sherpa-onnx + numpy + onnxruntime into $VENV_DIR (python3 -m venv + pip failed). Install Python 3.11+ with venv and pip support (on Debian/Ubuntu: python3-venv python3-pip), or install 'uv' and re-run. Use --no-venv to skip the Python step."
         fi
         venv_works \
-            || die "virtualenv at $VENV_DIR was created but 'import sherpa_onnx, numpy' still fails; check the install output above. Use --no-venv to skip the Python step."
-        ok "Installed sherpa-onnx + numpy in $VENV_DIR"
+            || die "virtualenv at $VENV_DIR was created but 'import sherpa_onnx, numpy, onnxruntime' still fails; check the install output above. Use --no-venv to skip the Python step."
+        ok "Installed sherpa-onnx + numpy + onnxruntime in $VENV_DIR"
     fi
 
     PY="$VENV_DIR/bin/python"
     [ -x "$PY" ] || die "virtualenv interpreter not found at $PY"
     local versions
-    versions="$("$PY" -c 'import numpy, sherpa_onnx; print("sherpa-onnx %s, numpy %s" % (getattr(sherpa_onnx, "__version__", "?"), numpy.__version__))' 2>/dev/null || true)"
+    versions="$("$PY" -c 'import numpy, onnxruntime, sherpa_onnx; print("sherpa-onnx %s, numpy %s, onnxruntime %s" % (getattr(sherpa_onnx, "__version__", "?"), numpy.__version__, onnxruntime.__version__))' 2>/dev/null || true)"
     [ -n "$versions" ] && ok "Python packages: $versions"
     return 0
 }
@@ -482,6 +615,37 @@ PYEOF
             die "wake-word helper self-check produced unexpected output (expected 'WAV $silence 0 ')"
             ;;
     esac
+
+    # --- openWakeWord feature models + custom wake helper ---
+    log "Verifying openWakeWord feature models and custom wake helper ..."
+    local feat_out
+    if ! feat_out="$("$py" - "$SCRIPT_DIR" "$FEATURE_DIR" <<'PYCHK'
+import sys
+
+import numpy as np
+
+script_dir, feature_dir = sys.argv[1], sys.argv[2]
+sys.path.insert(0, script_dir)
+import wake_common as wc
+
+models = wc.FeatureModels(feature_dir, ncpu=1)
+emb = models.extract_embeddings(np.zeros(16000, dtype=np.int16))  # 1.0 s silence
+assert emb.shape == (3, 96), f"unexpected embedding shape {emb.shape}"
+print(f"feature models ok: {emb.shape[0]}x{emb.shape[1]} embeddings from 1.0 s silence")
+PYCHK
+)"; then
+        die "feature-model self-check failed (feature dir: $FEATURE_DIR); verify that $FEATURE_DIR contains melspectrogram.onnx and embedding_model.onnx and that onnxruntime is importable in $py"
+    fi
+    ok "$feat_out"
+
+    if [ -f "$CUSTOM_HELPER" ]; then
+        if ! "$py" "$CUSTOM_HELPER" --help >/dev/null 2>&1; then
+            die "wake_custom.py --help failed; run: $py $CUSTOM_HELPER --help"
+        fi
+        ok "wake_custom.py --help works"
+    else
+        warn "wake_custom.py not found next to setup-wake-kws.sh; skipping its --help check"
+    fi
     return 0
 }
 
@@ -489,20 +653,26 @@ PYEOF
 # Main
 # ---------------------------------------------------------------------------
 main() {
-    log "Xyrion wake-word (sherpa-onnx KWS) setup"
-    info "data dir:  $DEST"
-    info "model dir: $MODEL_DIR"
+    log "Xyrion wake-word setup (sherpa-onnx KWS + custom model stack)"
+    info "data dir:    $DEST"
+    info "model dir:   $MODEL_DIR"
+    info "feature dir: $FEATURE_DIR"
     if [ "$INSTALL_VENV" -eq 1 ]; then
-        info "venv:      $VENV_DIR"
+        info "venv:        $VENV_DIR"
     else
-        info "venv:      skipped (--no-venv)"
+        info "venv:        skipped (--no-venv)"
     fi
 
-    if ! mkdir -p -- "$MODEL_DIR"; then
-        die "cannot create model directory $MODEL_DIR"
-    fi
+    local d
+    for d in "$MODEL_DIR" "$FEATURE_DIR" "$CUSTOM_DIR" "$TRAIN_DIR"; do
+        if ! mkdir -p -- "$d"; then
+            die "cannot create directory $d"
+        fi
+    done
+    ok "Data directories ready: $CUSTOM_DIR, $TRAIN_DIR"
 
     install_model
+    install_feature_models
     install_keywords
 
     if [ "$INSTALL_VENV" -eq 1 ]; then
@@ -514,23 +684,34 @@ main() {
 
     echo
     log "Wake-word setup complete"
-    ok "Model dir:  $MODEL_DIR"
-    ok "Keywords:   $MODEL_DIR/$KEYWORDS_FILE"
+    ok "KWS model dir:      $MODEL_DIR"
+    ok "Keywords:           $MODEL_DIR/$KEYWORDS_FILE"
+    ok "Feature models:     $FEATURE_DIR"
+    ok "Custom model dir:   $CUSTOM_DIR (train with scripts/wake_train.py)"
+    ok "Training sessions:  $TRAIN_DIR"
     if [ "$INSTALL_VENV" -eq 1 ]; then
-        ok "Python:     $PY"
-        ok "Helper:     $HELPER"
+        ok "Python:             $PY"
+        ok "KWS helper:         $HELPER"
+        [ -f "$CUSTOM_HELPER" ] && ok "Custom helper:      $CUSTOM_HELPER"
         echo
-        info "Run the helper:"
+        info "Run the KWS helper:"
         printf '  "%s" "%s" --model-dir "%s" --keywords "%s"\n' \
             "$PY" "$HELPER" "$MODEL_DIR" "$MODEL_DIR/$KEYWORDS_FILE"
-        info "Try WAV files:"
-        printf '  "%s" "%s" --test-wav <file.wav> [...] --model-dir "%s" --keywords "%s"\n' \
-            "$PY" "$HELPER" "$MODEL_DIR" "$MODEL_DIR/$KEYWORDS_FILE"
+        info "Run the custom wake-word helper:"
+        printf '  "%s" "%s" --model-dir "%s" --feature-dir "%s"\n' \
+            "$PY" "$CUSTOM_HELPER" "$CUSTOM_DIR" "$FEATURE_DIR"
+        info "Train a custom model (writes <dest>/models/wake-custom):"
+        printf '  "%s" "%s/wake_train.py" --session-dir "%s/<session>" --out-dir "%s" --feature-dir "%s" --phrase "Hei Xyrion"\n' \
+            "$PY" "$SCRIPT_DIR" "$TRAIN_DIR" "$CUSTOM_DIR" "$FEATURE_DIR"
+        info "Try WAV files with the custom helper:"
+        printf '  "%s" "%s" --test-wav <file.wav> [...] --model-dir "%s" --feature-dir "%s"\n' \
+            "$PY" "$CUSTOM_HELPER" "$CUSTOM_DIR" "$FEATURE_DIR"
     else
-        info "Python:     skipped (--no-venv)"
-        ok "Helper:     $HELPER"
+        info "Python:             skipped (--no-venv)"
+        ok "KWS helper:         $HELPER"
+        [ -f "$CUSTOM_HELPER" ] && ok "Custom helper:      $CUSTOM_HELPER"
         echo
-        info "Re-run without --no-venv to create the virtualenv and verify the helper."
+        info "Re-run without --no-venv to create the virtualenv and verify the helpers."
     fi
 }
 

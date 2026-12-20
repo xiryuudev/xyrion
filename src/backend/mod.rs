@@ -172,6 +172,9 @@ pub(crate) struct Worker {
     /// Set while a `record_utterance` helper thread is active; `FinishListening`
     /// flips this flag so recording stops early and keeps the captured audio.
     pub(crate) finish_listening: Option<Arc<AtomicBool>>,
+    /// Cancel flag for the in-app wake-word trainer thread (recording loop +
+    /// trainer subprocess); `WakeTrainCancel` sets it.
+    pub(crate) wake_train_cancel: Arc<AtomicBool>,
     /// Vision images queued by the currently executing tool (e.g. `baca_file`
     /// on an image or scanned PDF). Drained after each tool call and attached
     /// to the next model request, never shared across turns.
