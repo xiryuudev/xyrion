@@ -1,6 +1,6 @@
 # Xyrion — Plan.md v2 (Personal Edition)
 
-> **Disusun:** 2026-12-21 20:35 WIB · **Versi:** 2.1 · **Status:** **DISETUJUI 21 Des 20:53** — semua rekomendasi diterima ("sesuai rekomendasi mu saja"); **belum ada kode yang diubah** (menunggu perintah mulai).
+> **Disusun:** 2026-12-21 20:35 WIB · **Versi:** 2.2 · **Status:** **DISETUJUI 21 Des 21:20** — round 1–3 disetujui ("setuju semua"); **belum ada kode yang diubah** (menunggu perintah mulai).
 > **Pengganti:** `~/Downloads/plan.md` (v1, 19:34 WIB — dipertahankan sebagai referensi; **tidak** ditimpa).
 > **Sumber kebenaran:** `xyrion/plan.md` di repo (`git` commit `e00772a`, v0.9.3). Salinan audit: `~/Downloads/plan-personal.md`.
 > **Dasar:** audit v1 terhadap repo, DB, metrik wake, dan kondisi laptop ini; 4 keputusan yang sudah di-grill ke user (20:30 WIB):
@@ -9,7 +9,9 @@
 > 3. **Lingkup gelombang 1:** dua pilar **Wake + Overlay** dulu (opsi 1)
 > 4. **Repo personal-only:** pragmatis — CI/auto-update/installer/tes tetap, target publik dilepas (opsi 1)
 >
-> **Round 2 (21 Des 20:53):** semua rekomendasi §10.3 disetujui; satu item baru **Q7 — Akses diri (Inbox native + CLI)** ditambahkan setelah temuan 21 Des 19:19 (§2.4); audit item baru = **☑ Ya** semua; total item baru 27 (W10 + O10 + Q7).
+> **Round 2 (21 Des 20:53):** semua rekomendasi §10.3 disetujui; satu item baru **Q7 — Akses diri (Inbox native + CLI)** ditambahkan setelah temuan 21 Des 19:19 (§2.4); audit item baru = **☑ Ya** semua; total item baru 27 (W10 + O10 + Q7) — lalu menjadi **30** setelah Round 3.
+>
+> **Round 3 (21 Des 21:20):** orb overlay + kursor AI + animasi disetujui (§10.3b): **orb overlay menggantikan compact sebagai mode default**, **O11–O13** ditambahkan; audit item baru = **☑ Ya** semua; total item baru **30** (W10 + O13 + Q7); estimasi gelombang 1 **± 9–12 hari**; compact & full tetap fallback; belum ada kode yang diubah.
 
 ---
 
@@ -41,10 +43,10 @@ Repo berubah dari **"produk Linux untuk umum"** menjadi **"asisten pribadi di la
 | Pilar | Isi | Kenapa sekarang | Estimasi |
 |---|---|---|---|
 | **W — Wake Word 2.0** | Rekam data nyata 3 jarak + negatif nyata (obrolan, YouTube/lofi, kipas) + bank hard-negative + synthetic **negatif saja** + verifikasi 2 tahap via STT ring-buffer + gate/score policy + UI "Salah deteksi"/"Tadi aku panggil" + diagnostik + protokol uji lapangan | Bukti nyata: pesan **281 "Terima kasih telah menonton!"** (20:00:53) lolos jadi perintah; model 05:44 cuma punya 3 klip bicara negatif (15 dtk), synthetic off total, gate ON (`fan_raw_max_aug=0.501`), holdout neg `0.496`; panggilan jauh/pelan ter-gate | **2–3 hari** + ~25 menit rekam data |
-| **O — Overlay 2.0** | Proses Quickshell/QML layer-shell **interaktif penuh**: gambar tanpa title bar, galeri/slide, pointer/highlight, coret-coret & tulis di layar, teks/HUD, tombol aksi; tool `overlay` + CLI + permission + prompt; `tampilkan` diarahkan ulang (gambar/galeri → overlay; dokumen → jendela) | Quickshell/Noctalia & `gtk4-layer-shell` sudah terpasang; overlay adalah "mata & tangan" agar AI bisa menunjukkan sesuatu **di layar** tanpa jendela baru; menggantikan sebagian peran `tampilkan` | **3–4 hari** |
+| **O — Overlay 2.0** | Proses Quickshell/QML layer-shell **interaktif penuh** + **orb overlay (menggantikan compact default)**: orb melayang saat dipanggil, kursor AI (aktor independen + tether/absptr), gambar tanpa title bar, galeri/slide, pointer/highlight, coret-coret & tulis di layar, teks/HUD, tombol aksi, **animasi card-pull/draw-on/state orb**; tool `overlay` + CLI + permission + prompt; `tampilkan` diarahkan ulang (gambar/galeri→overlay; dokumen→jendela); `layar` native | 2 pilar yang diminta; orb + animasi membuat interaksi terasa hidup tanpa jendela compact yang menetap; overlay card bisa ditarik orb sepenuhnya, jendela nyata pakai animasi niri + gestur orb | **5–7 hari** |
 | **Q — Quick wins pendukung** | Native `layar` (screenshot+OCR+window bounds, koordinat logis; dipakai overlay), `xyrion doctor`, redaksi rahasia di log, backup harian + restore, disk guard, hotkey/tray/panic, **akses diri: Inbox native + CLI (Q7)** | Diperlukan overlay (anchor OCR), menutup risiko nyata (rahasia bocor di log, disk 92%), murah; Q7 menutup celah AI mengubah DB langsung → UI basi & lambat | **0,5–1 hari** (Q7 +0,5–1) |
 
-**Total gelombang 1: ± 7–9 hari kerja fokus** (di luar waktu kamu merekam data & uji lapangan; Q7 menambah 0,5–1 hari). Urutan detail di §8.
+**Total gelombang 1: ± 9–12 hari kerja fokus** (di luar waktu kamu merekam data & uji lapangan; Q7 menambah 0,5–1 hari; orb + animasi O11–O13 menambah 2–3 hari). Urutan detail di §8.
 
 ### 1.3 Backlog fase 2 (ringkas — detail di §7)
 Barge-in + VAD + audio ducking · watcher eLearning/RAISING berbasis diff + event trigger · MPRIS/`playerctl` + volume per-app · mode belajar (Pomodoro+lofi) · memory semantic search (model di `/mnt`) · indikator status Noctalia · systemd autostart · native niri IPC penuh · caption TTS · dll.
@@ -107,6 +109,15 @@ v1 ditulis oleh Xyrion di chat (pesan 277–280) dan **tidak akurat** di beberap
 - **Status 21 Des 20:58:** `reasoning_effort` kuset kembali ke `"none"` (backup: `~/.local/share/xyrion/backups/config-20261221-2055.toml`); app sedang tidak berjalan, jadi berlaku saat start berikutnya. (Kalau kamu sengaja mau Auto, tinggal bilang.)
 - **Koreksi audit:** `audio.barge_in` (default `true`) **sudah ada** — `xyrion trigger`/`ask` saat TTS memotong ucapan (`pump_control` + `handle_speak`); yang belum: barge-in **otomatis** via VAD saat Xyrion ngomong + echo → A2 jadi **🔁 ADAPTASI** (bukan NANTI kosong).
 - **Implikasi plan:** tambah **Q7 — Akses diri: tool Inbox native + CLI/IPC + prompt + refresh UI** (§6). Prinsip baru: **AI tidak boleh mengubah state app lewat SQLite/`bash`**; semua state app lewat tool native / `xyrion` CLI / IPC. `inbox_block` menyertakan `#id`; `refresh_inbox()` dipanggil tool; opsional polling ringan (mis. 5 dtk saat idle) sebagai jaring pengaman; **self-MCP server** (`xyrion mcp-serve`: inbox/jobs/overlay/wake untuk agent eksternal seperti DSH/opencode) masuk backlog §7.1.
+
+
+### 2.5 Fakta orb, compact, animasi & kursor (21 Des 21:16)
+- **Compact sekarang:** jendela egui fixed **420×420** (`window_mode="compact"`, `start_hidden=true`, `always_on_top` config) — orb besar + status + tombol Mic/Stop/Dashboard; ia **jendela nyata niri**, bukan layer-shell, jadi menempati ruang/floating dan terlihat saat aktif. Dashboard (`window_mode="full"`) jendela terpisah.
+- **Orb visual:** `src/ui/orb.wgsl` **663 baris** (WGSL via `egui_wgpu`, fallback egui paint); preset `reactor` (default), `particles`, `default`; parameter accent/intensity/state. Untuk overlay perlu **port ke QML `ShaderEffect` (GLSL)** atau versi ringan — diuji di O0.
+- **Kemampuan QML/Quickshell:** `QtQuick`, `Controls`, `Effects`, `Particles`, `Shapes`, `ShaderEffect` + `Quickshell.Wayland`/`Io`/`Niri` tersedia; `SocketServer`/`Socket` untuk IPC; `WlrLayershell` layer=Overlay; `mask` untuk input region.
+- **niri:** animasi `window-open` 200 ms ease-out-quad, `window-close` 200 ms, `window-movement` spring (damping 1.0, stiffness 800), `window-resize` spring; action `move-floating-window` (x/y) tersedia. Apakah `move-floating-window` dianimasikan spring perlu diuji di O0 — jangan andalkan untuk "drag" jendela nyata.
+- **Kursor nyata:** daemon `xyrion-absptr` melacak posisi kursor logis (`status` → `cursor`) dan bisa `move`/`click`/`drag`/`scroll`; `computer_use` memakainya. **Kursor OS (panah) tidak bisa disembunyikan/diganti global** di niri/Wayland: orb overlay ada di layer di atas, tetapi panah digambar compositor di atas segalanya; area orb yang interaktif bisa memakai kursor blank hanya saat pointer di atas orb, tapi klik di situ tidak tembus ke aplikasi bawah. Desain: orb = **aktor AI independen**; panah tetap ada.
+- **Overlay card vs real window:** kartu overlay digambar QML → bisa dianimasikan penuh (scale/translate/opacity/tether); jendela nyata egui (`tampilkan` markdown/PDF/video) dikelola niri (open 200 ms + `move-floating-window`), tidak bisa di-scale/transparan dari orb.
 
 ---
 
@@ -298,6 +309,7 @@ mic 16 kHz ──► ring buffer 15 dtk (Rust, wake loop)
 5. **Aman & bisa dihentikan:** `Esc` (interactive), klik luar, tombol ×, `xyrion stop`, hotkey panic niri, menu tray "Tutup overlay", atau watchdog (default 10 menit) selalu menutup overlay; overlay tidak pernah aktif tanpa scene; tidak ada overlay "hantu".
 6. **Lokal & privat:** hanya core lokal yang bisa mengirim perintah (socket 0600); gambar URL diunduh/di-cache oleh core atau ditolak (default: hanya path lokal + URL yang diizinkan); tidak ada remote control; tidak meniru dialog sistem/keamanan.
 7. **Ekstensibel:** layer types = registry komponen QML; skill/CLI bisa memanggil `xyrion overlay …`; ke depan: caption TTS, timer/progress, whiteboard, papan skor, dsb.
+8. **Orb sebagai aktor & kursor AI (O11–O13):** orb adalah lapisan persisten di atas scene overlay; ia yang "memimpin" animasi (terbang, menunjuk, menarik kartu, melingkari). Orb **tidak** menggantikan panah OS; ia aktor visual + status; pointer nyata digerakkan `xyrion-absptr` saat AI perlu menunjuk/mengklik. Compact window tetap fallback bila overlay gagal.
 
 ### 4.2 Arsitektur & komponen
 
@@ -338,6 +350,10 @@ mic 16 kHz ──► ring buffer 15 dtk (Rust, wake loop)
 | `overlay/components/DrawLayer.qml` | stroke bebas (points, smoothing, round cap, glow), shapes (line/arrow/rect/ellipse/underline), teks callout; draw-on animation; `ttl_ms`/fade; passive |
 | `overlay/components/TextLayer.qml` | teks/HUD pill (posisi top/center/bottom/at), judul+body, progress bar, status; passive |
 | `overlay/components/Controls.qml` | tombol tutup (×), hint bar (`Esc tutup · scroll zoom · drag geser`), tombol aksi (primary/secondary), counter; hanya interactive |
+| `overlay/OrbLayer.qml` + `OrbBubble.qml` + `OrbMenu.qml` | **O11–O13:** orb persisten (state machine hidden/arriving/idle/listening/thinking/speaking/acting/awaiting/error), hit area orb saja, drag + simpan posisi, bubble input mini, context menu klik kanan, tooltip, mask dinamis (orb ± bubble); z di atas scene |
+| `overlay/components/OrbVisual.qml` | port preset `reactor` ke `ShaderEffect` (uniform time/resolution/accent/intensity/state/preset) + fallback `Canvas`/ring sederhana; 30–60 fps; berhenti saat hidden |
+| `overlay/components/PointerTether.qml` + `Motion.qml` | tether/arc orb→target, trail, ring/ripple; token durasi/easing/spring & `reduced_motion`; koreografi card-pull, draw-on, state orb |
+| `src/cursor.rs` (atau di `overlay.rs`) | bridge `xyrion-absptr` (socket `$XDG_RUNTIME_DIR/xyrion-absptr.sock`): baca posisi kursor (`status`), `move/click` untuk `move_cursor` & `xyrion orb act`; tidak dipakai saat user menggerakkan mouse sendiri |
 | `overlay/theme/Theme.qml` | token warna/radius/shadow/font/durasi (lihat §5.2); mengikuti accent Xyrion; palet Noctalia sebagai aksen perhatian |
 | `src/overlay.rs` | `OverlayClient`: materialize QML (embed via `include_str!` / daftar file), spawn `qs -p <dir> --allow-duplicate`, cek socket, `show/update/clear/ping/shutdown`, timeout, event callback → `SharedState` (Activity/overlay status), auto-restart (maks 3× backoff), fallback |
 | `src/backend/tools/overlay.rs` | tool LLM `overlay` + validasi + anchor resolution (`layar`) + Activity + error messages; permission `overlay` |
@@ -347,6 +363,8 @@ mic 16 kHz ──► ring buffer 15 dtk (Rust, wake loop)
 | `src/config.rs` | `[overlay] enabled=true`, `default_mode="interactive"`, `max_session_s=600`, `idle_shutdown_s=300`, `qml_dir=""`, `image_cache_dir=""`, `allow_remote_images=false`, `dim=45`; `[audio]` wake settings |
 | `src/state.rs` | `overlay: {active, scene_id, mode, title, since}`, event ring untuk Activity; dipakai tray/CLI |
 | `assets/` atau `overlay/` | file QML dibundel/di-embed; `materialize_overlay` menulis ke `<data>/tools/overlay/` bila berubah (pola sama dengan `wake_*.py`) |
+
+**Orb layer (O11–O13):** orb **bukan** salah satu scene layer biasa; ia layer persisten di `OverlayHost` (satu orb per output fokus) di atas scene; state & posisi disimpan core (`overlay.rs`), overlay menggambar & menganimasikan; perintah `orb show|hide|state|pos|pin|bubble|menu` dan event `orb_click|orb_bubble_send|orb_bubble_mic|orb_menu|orb_moved|orb_double_click`; kartu interaktif = scene seperti biasa.
 
 **Protokol IPC (JSON-lines, v1) — draft:**
 ```json
@@ -387,6 +405,7 @@ mic 16 kHz ──► ring buffer 15 dtk (Rust, wake loop)
 | `hud` | `text`, `progress` 0–1, `icon?`, `ttl_ms` | Status/progress kecil (mis. "Mencari… 60%") | passive |
 | `toast` | `text`, `action?` | Notifikasi singkat pojok (mis. "Salah deteksi? Simpan") — untuk gelombang 2; v1 pakai tray/Inbox | passive/interactive |
 | `actions` | `[{id,label,role?}]` | Tombol di Controls (bawah/tengah); klik → event `action` | interactive |
+| `orb` (persisten, bukan scene) | state, posisi, pinned, autohide, bubble/menu; lihat §4.6 | Orb AI/kursor: terbang, menunjuk, tether, menarik kartu; tidak merebut klik di luar area orb; di atas scene | interactive hanya area orb/bubble |
 
 **Tabel routing `tampilkan` → overlay/jendela (default `target="auto"`):**
 
@@ -454,6 +473,7 @@ overlay(
 3. Gambar tunggal → overlay; laporan/tabel/kode/PDF/video → `tampilkan` jendela; jangan buka window untuk gambar biasa.
 4. Bersihkan overlay bila sudah selesai/diganti (`overlay clear`) atau biarkan auto-hide; jangan menumpuk scene lama.
 5. Jangan menampilkan konten sensitif (password/token) di overlay; jangan meniru dialog sistem.
+6. **Orb bukan tool LLM:** AI memicu animasi orb lewat `overlay image/gallery/pointer/draw` dan `tampilkan` (card pull); `xyrion orb act x y` hanya untuk skill `computer_use`/CLI; jangan meminta AI mengatur posisi orb kecuali lewat tool overlay terkait.
 
 ### 4.5 Implementasi & QA overlay
 **Tahapan (rinci di §8):**
@@ -483,8 +503,19 @@ overlay(
 | Layar terkunci / idle lama | Overlay tidak nyangkut di lockscreen; watchdog menutup |
 | Noctalia/Quickshell bersamaan | Tidak saling mengganggu (instance config terpisah; `--allow-duplicate`) |
 | Multi-monitor (bila tersedia) | Default output fokus; `screen` eksplisit; tidak muncul di output salah |
+| **Orb summon** (wake/hotkey/tray) | Orb terbang masuk 240–300 ms dari tepi/posisi terakhir; label status tampil; tidak ada jendela compact yang muncul |
+| **Orb state** | Listening rings / Thinking swirl / Speaking pulse / Executing acting / Error pink — sesuai `AssistantState`; tidak ada flicker saat transisi |
+| **Klik orb → bubble** | Bubble kecil muncul di dekat orb (clamp layar); input fokus; Enter kirim, Esc/klik luar tutup; klik di luar orb+bubble tembus ke aplikasi |
+| **Drag orb** | Orb mengikuti pointer; lepas → posisi disimpan; tidak memblokir klik aplikasi lain di luar area orb; posisi di-clamp safe area |
+| **Klik kanan / double-click orb** | Menu konteks (Salah deteksi, Tadi aku panggil, Pin, Tutup overlay, Buka dashboard, Keluar); double-click → dashboard |
+| **Orb = kursor AI** | `overlay pointer`/`overlay image`: orb meluncur + tether; pointer nyata bergerak via absptr hanya bila `move_cursor`/`orb act`; user menggerakkan mouse → orb berhenti mengejar |
+| **Card pull** | Orb terbang ke anchor → tether → kartu scale/translate/opacity spring 260–320 ms; kartu bisa di-zoom/pan/close; close → orb kembali/dock |
+| **Real window** | Orb gestur ke titik spawn + niri `window-open` 200 ms; tidak ada klaim "ditarik pixel-perfect"; `move-floating-window` diuji |
+| **Reduced motion** | Fade 80–120 ms; tanpa spring/trail/pulse/draw-on; orb tetap berfungsi |
+| **Orb fallback** | Overlay mati → compact window 420×420 muncul (fallback); setelah overlay hidup lagi, orb kembali (tidak ada dua-duanya) |
+| **Performa orb** | Hidden: CPU ~0; aktif idle ≤ 2–4% CPU; animasi 30–60 fps; memori overlay ≤ 150 MB; baterai tidak boros |
 
-**Test otomatis:** Rust unit — scene/protocol serde, validasi tool (action/arg), anchor resolution (mock OCR), routing `tampilkan` (image→overlay; markdown→window; target override; fallback), `layar` OCR bbox→logis, permission; integration lokal `scripts/overlay_smoke.sh` (spawn `qs`, kirim `show image`, cek socket & screenshot niri, kirim `clear`); QML diuji manual + screenshot evidence; `cargo test --all-targets` tetap hijau.
+**Test otomatis:** Rust unit — scene/protocol serde, validasi tool (action/arg), anchor resolution (mock OCR), routing `tampilkan` (image→overlay; markdown→window; target override; fallback), `layar` OCR bbox→logis, permission; orb state mapping (`AssistantState`→orb state, auto-hide, pin, posisi clamp, `window_mode` `"orb"` → tidak menampilkan compact), CLI/IPC `xyrion orb`; integration lokal `scripts/overlay_smoke.sh` (spawn `qs`, kirim `show image` + `orb show`, cek socket & screenshot niri, kirim `clear`/`orb hide`); QML diuji manual + screenshot evidence; `cargo test --all-targets` tetap hijau.
 
 **Estimasi & risiko O:**
 | Item | Estimasi | Risiko | Mitigasi |
@@ -495,9 +526,77 @@ overlay(
 | O3–O6 layers | 1,5–2 hari | Sedang (QML interaksi, animasi, koordinat) | mulai viewer → pointer → draw; komponen kecil; QA screenshot |
 | O7 tool+routing+prompt | 0,5–1 hari | Rendah–Sedang (prompt behavior) | skenario uji nyata dengan LLM; fallback; prompt eksplisit |
 | O8 QA+hardening | 0,5–1 hari | Sedang (focus/lock/fullscreen) | matriks; panic; TTL |
-| **Total** | **± 3–4 hari** | | |
+| **O11 orb overlay & state** | 0,5–1 hari | Sedang (layer persisten, input/mask, posisi, fallback compact) | spike O0; hit area kecil; simpan posisi; fallback compact; tes |
+| **O12 kursor AI + animasi** | 1 hari | Tinggi (port shader, springs, absptr, persepsi gerak) | port `reactor` dulu; fallback Canvas; QA screenshot; `reduced_motion`; batas FPS |
+| **O13 card pull & transisi** | 0,5–1 hari | Sedang (sinkronisasi orb↔scene, window nyata terbatas) | dua kelas (kartu vs jendela); storyboard; uji niri; fallback fade |
+| **Total** | **± 5–7 hari** (O0–O8 ±3–4 + O11–O13 ±2–3) | | |
 
-**Risiko produk overlay:** (1) overlay interaktif merebut fokus/klik → default hanya untuk gambar/galeri; hint jelas; Esc/klik luar; panic; QA fokus; (2) Quickshell conflict dengan Noctalia → config path terpisah, `--allow-duplicate`, uji; (3) API layer-shell/Quickshell berubah → pin versi; spike dulu; fallback window; (4) gambar besar/zoom bikin berat → batas ukuran, cache, zoom GPU; (5) overlay menutupi layar saat screenshot/OCR → suspend/hide; (6) screen lock → watchdog/hide; (7) prompt model salah koordinat → anchor OCR + `layar`; (8) privasi gambar → lokal, cache di `~/.cache/xyrion/overlay`, hapus otomatis.
+**Risiko produk overlay:** (1) overlay interaktif merebut fokus/klik → default hanya untuk gambar/galeri; orb/bubble hanya area kecil; hint jelas; Esc/klik luar; panic; QA fokus; (2) Quickshell conflict dengan Noctalia → config path terpisah, `--allow-duplicate`, uji; (3) API layer-shell/Quickshell berubah → pin versi; spike dulu; fallback window/compact; (4) gambar besar/zoom bikin berat → batas ukuran, cache, zoom GPU; (5) overlay menutupi layar saat screenshot/OCR → suspend/hide; (6) screen lock → watchdog/hide; (7) prompt model salah koordinat → anchor OCR + `layar`; (8) privasi gambar → lokal, cache di `~/.cache/xyrion/overlay`, hapus otomatis; (9) **harapan kursor/orb** → panah OS tetap ada; orb aktor independen; dokumentasikan & QA; (10) **port orb shader** → spike O0; fallback Canvas/versi ringan/compact; (11) **animasi berlebihan/motion sickness** → gaya calm, `reduced_motion`, durasi ≤350 ms, tanpa shake/confetti; (12) **jendela nyata tidak bisa ditarik penuh** → kartu overlay untuk visual; jendela nyata pakai niri + gestur; uji `move-floating-window`; (13) **baterai/CPU** → orb berhenti saat hidden, idle animation ringan, FPS dibatasi; (14) **startup overlay** → prewarm process saat mode orb; fallback compact bila belum siap.
+
+
+### 4.6 Orb overlay, kursor AI & animasi (O11–O13)
+
+#### 4.6.1 Mode `orb` & lifecycle (menggantikan compact sebagai default)
+- **Mode baru `[ui] window_mode = "orb"`** menjadi default untuk laptop ini; `compact` (jendela 420×420) dan `full` tetap ada sebagai opsi fallback. Dashboard/Settings tetap jendela terpisah (dibuka dari bubble orb, double-click, tray, atau `xyrion trigger`/`toggle`).
+- **Orb = layer persisten** di `OverlayHost` (bukan scene layer), satu per output fokus; posisi disimpan di `~/.local/share/xyrion/overlay/orb.json` (logis, di-clamp safe area 24 px); default pertama kali di dekat kanan-bawah layar; `xyrion orb reset` mengembalikan.
+- **State machine:**
+  | State | Kapan | Tampilan |
+  |---|---|---|
+  | `hidden` | idle setelah `orb_auto_hide_ms` (default 6000) / `xyrion orb hide` / `xyrion stop` | layer tidak di-map; mask kosong; proses overlay tetap hidup (prewarm) |
+  | `arriving` | summon: wake terdeteksi, `xyrion trigger`, tray "Salam", hotkey | terbang masuk dari tepi terdekat/posisi terakhir 240–300 ms, scale 0.6→1, fade; label status |
+  | `idle` | visible & pinned / di antara giliran | bob ±3 px 4 dtk, glow 3 dtk, ukuran 64 px |
+  | `listening` | `AssistantState::Listening` | 88 px, rings keluar 1,2 dtk, label "Mendengarkan…" |
+  | `thinking` | `Thinking`/`Executing` | 88 px, ring orbit/swirl pelan, label "Mikir…"/"Mengerjakan…" |
+  | `speaking` | `Speaking` | 88 px, pulse/wave ring mengikuti irama TTS (level opsional; minimal on/off), label "Ngobrol…" |
+  | `acting` | AI menunjuk/draw/card pull | orb condong, trail halus, tether ke target, ukuran 72–88 px; label opsional |
+  | `awaiting` | `AwaitingConfirm`/`AwaitingInput` | 88 px, ring amber double-pulse; label "Butuh jawabanmu" |
+  | `error` | `Error`/`Offline` | ring pink 2× + getar halus 1×, label error singkat |
+  | `hiding` | auto-hide/stop | scale 0.85 + fade 180 ms → hidden |
+- **Summon & auto-hide:** wake/hotkey/tray/hotkey `Mod+Shift+Space` → `arriving`; tetap tampil selama state aktif + 6 dtk setelah kembali idle; **pinned** (`xyrion orb pin`, tray, Settings) = tidak auto-hide; `xyrion stop` → hide & cancel; `xyrion orb show|hide|toggle|pin|reset`.
+- **Saat kartu interaktif terbuka:** orb tetap di atas scene (mengecil 48 px di posisi terakhir/pojok kartu) sebagai status; klik orb → bubble (di atas kartu); tombol ×/Esc/klik luar tetap menutup kartu; setelah kartu tutup orb kembali ke posisi normal / auto-hide.
+- **Fallback:** overlay gagal start/mati → `window_mode="orb"` jatuh ke **compact 420×420** (perilaku lama) + log/Activity; retry overlay di background (maks 3× backoff); tidak pernah dua-duanya tampil bersamaan.
+- **Config & UI:** `[ui] window_mode="orb"`, `orb_auto_hide_ms=6000`, `orb_size=64` (base), `orb_pin=false`; `[overlay] orb_enabled=true`, `orb_persist_position=true`, `reduced_motion=false`; Settings → Appearance: combo "Startup window mode" (`Orb overlay (melayang)` default / `Compact window` / `Full dashboard`), toggle "Orb selalu terlihat (pin)", slider auto-hide 2–30 dtk, "Kurangi animasi"; `[overlay]` section di config reference.
+- **Preheat:** pada mode orb, overlay process di-spawn saat startup (hidden, no layer mapped) supaya summon pertama < 120 ms; jika prewarm gagal → fallback compact saat summon.
+
+#### 4.6.2 Orb sebagai kursor AI (aktor independen)
+- **Panah asli tetap milik user**; orb adalah aktor AI yang bergerak, menunjuk, menarik kartu, melingkari. Tidak ada upaya menutupi/mengganti panah OS global (tidak mungkin di niri/Wayland; lihat §2.5).
+- **Koordinasi pointer nyata:** `src/cursor.rs` memakai daemon `xyrion-absptr` (`status` → posisi kursor; `move`/`click`). Saat AI perlu menunjuk/mengklik (`overlay pointer move_cursor=true`, `xyrion orb act x y`, atau skill `computer_use`), core menggerakkan pointer nyata ke target dan overlay menggerakkan orb (spring) ke target/tether; saat orb sampai → ring pulse/ripple. Saat **user** menggerakkan mouse > 6 px, orb berhenti mengejar (mode user) dan kembali ke posisi idle/pin; orb tidak pernah "berkelahi" dengan pointer.
+- **Mode ai-act vs user:** orb hanya berada di dekat pointer saat AI aktif (pointer/act/card); di luar itu orb di posisi tersimpan (atau mengambang dekat orb bubble). Tidak ada overlay yang menangkap klik di area luas; hit area orb = ukuran orb + 8 px (dengan mask dinamis).
+- **Hook computer_use (opsional dalam O12):** sebelum `move/click/drag` di skill `computer_use`, panggil `xyrion orb act x y` (CLI ringan; non-blocking) agar orb ikut meluncur; jika CLI gagal, skill tetap jalan seperti biasa. Tidak wajib untuk semua aksi (`ocr/info/windows` tidak).
+- **Jalur gerak:** posisi orb = spring (`stiffness ~460`, `damping ~0.86`) menuju target; path melengkung ringan (quadratic bezier) untuk jarak jauh; trail 6 titik memudar (opsional, nonaktif saat reduced motion); tether = kurva bezier 2 px gradient accent→transparent dari orb ke target, animasi draw-on 180 ms + pulse 2×; ripple 180 ms saat "klik"/arrive.
+- **Batasan jujur:** orb tidak bisa membuat aplikasi lain mengikuti kursor; ia hanya visual di atas layar + menggerakkan pointer nyata via uinput. Jika user butuh klik nyata, itu tetap `xyrion-absptr`/computer_use (yang sudah ada).
+
+#### 4.6.3 Animasi & koreografi
+**Token gerak:** micro 120 ms · short 180–240 ms · medium 280–320 ms · draw-on 300–700 ms; easing utama `OutCubic` (`cubic-bezier(0.22,1,0.36,1)`), spring untuk orb/kartu (`stiffness 380–520`, `damping 0.82–0.90`); stagger 40 ms; **reduced motion** → fade 80–120 ms, tanpa spring/trail/pulse/draw-on/shake.
+
+| Event | Animasi | Durasi | Catatan |
+|---|---|---|---|
+| Summon orb | fly-in dari tepi/posisi terakhir + scale 0.6→1 + fade + label status | 240–300 ms | wake/hotkey/tray; tidak ada jendela compact |
+| Transisi state orb | crossfade ring/morph; label slide 8 px | 180–240 ms | listening↔thinking↔speaking↔acting |
+| Orb menunjuk target | orb glide (spring) ke target (offset 24 px dari label), tether draw-on, ring pulse ×2, label pill | glide 240–320 ms + hold | target dari `overlay pointer`/anchor OCR/absptr |
+| **Card pull (kartu overlay)** | (1) orb terbang ke anchor 200 ms → (2) tether/arc menyala 180 ms → (3) kartu scale 0.86→1, translate 12→0 px, opacity 0→1 (spring 260–320 ms) → (4) orb settle di pojok kartu 48 px | total ~420–520 ms (konten terlihat ≤ 120 ms) | gambar/galeri/slide/ringkasan; tanpa jendela nyata |
+| **Real window** | orb terbang ke titik spawn/posisi target 200 ms → tether/pulse → niri `window-open` 200 ms → orb geser ke pojok jendela/status | ~400–500 ms | jendela nyata (markdown/PDF/video); `move-floating-window` diuji; tidak ada klaim drag pixel-perfect |
+| Circle/underline teks | stroke draw-on mengelilingi bbox (ellipse/rounded rect) + arrow/underline opsional; orb mengorbit ringan di sekeliling | 500–900 ms | dari `overlay highlight/draw`; glow tipis; fade 6 dtk |
+| Ink/freehand & shapes | stroke draw-on per panjang (300–700 ms), arrowhead pop 120 ms, write text fade/slide 160 ms | ≤ 700 ms | dari `overlay draw` |
+| Highlight | rect/ellipse stroke draw-on + fill 10% + label | 180–260 ms | auto-fade 6 dtk |
+| Gallery/slide | crossfade gambar 160 ms + slide horizontal 8 px + scale 0.98→1 | 220 ms | counter/dots ikut fade |
+| Bubble buka/tutup | scale 0.96→1 + fade + translate 8 px | 140–180 ms | anchor dekat orb; clamp layar |
+| Kartu tutup | fade/scale 140 ms; tether snap; orb kembali ke posisi/dock 220 ms | 140–220 ms | Esc/klik luar/×/action close |
+| HUD/teks | fade/slide 120–160 ms; progress interpolasi linear | — | auto-hide |
+| Error/deny | ring pink 2× + getar halus 180 ms (tanpa shake keras) | 180 ms | label error singkat |
+| Idle | bob ±3 px 4 dtk, glow 3 dtk | loop | nonaktif saat hidden/reduced motion |
+| Trail/ripple | 6 titik memudar 240 ms; ripple 180 ms | — | opsional; nonaktif reduced motion |
+
+**Aturan:** (1) **tanpa confetti/particle random/screen shake**; (2) animasi tidak boleh menunda konten interaktif > 350 ms — konten kartu sudah terlihat saat animasi mulai; (3) maksimal 2 objek bergerak besar sekaligus (orb + kartu); (4) jangan beranimasi saat user mengetik/membaca; (5) hormati `reduced_motion`; (6) berhenti total saat overlay hidden / app idle lama; (7) tidak beranimasi saat screenshot/OCR (`suspend`); (8) **animasi in-app egui** hanya polish ringan (fade/slide panel 120–180 ms, pesan baru fade, transisi tab); tidak ada rewrite animasi egui — fokus overlay/orb.
+
+**Choreography card pull (detail):** orb di posisi P0 → target anchor A = pusat kartu (atau tepi atas kartu) → orb fly P0→A (200 ms, scale 1→0.8), saat 60% tether mulai draw (180 ms) → kartu muncul dari A dengan scale 0.86, opacity 0, translate +12 px → spring ke 1/1/0 (280 ms) → orb pindah ke pojok kartu (48 px, 180 ms) + status label; saat ditutup: kartu fade/scale 140 ms, tether memudar, orb kembali ke P0 (spring 220 ms) lalu idle/auto-hide. Reduced motion: kartu & orb fade 100 ms, tanpa tether/scale/translate.
+
+#### 4.6.4 Implementasi & file (O11–O13)
+- **QML:** `OrbLayer.qml` (state machine, posisi, drag, hit area, mask dinamis, klik/hover/kanan/double-click, sinkron state), `OrbVisual.qml` (ShaderEffect reactor + fallback Canvas/ring), `OrbBubble.qml` (input mini: TextEdit auto-grow, Mic/Stop, Send, "Buka dashboard"; fokus keyboard hanya saat bubble terbuka), `OrbMenu.qml` (menu konteks), `PointerTether.qml`, `Motion.qml` (token + reduced motion + helper spring/bezier), transisi card pull di `OverlayHost`/`SceneStore`.
+- **Rust:** `src/overlay.rs` — state orb (`visible/pinned/state/x/y/bubble_open`), prewarm, `orb_show/hide/toggle/pin/state/pos`, event → `BackendMsg` (bubble send → `UserText`; mic → `StartListening/Stop`; dashboard → `OpenDashboard`/show window; menu → `wake wrong/miss`, `overlay clear`, `quit`); fallback compact; `src/cursor.rs` — absptr bridge (`status/move/click`) untuk `move_cursor` & `xyrion orb act`; `src/ui/mod.rs` — mode `orb`: jendela dashboard dibuat hidden/tidak ditampilkan sampai diminta; compact hanya fallback; `src/state.rs` — `orb` state + `WindowMode`; `src/config.rs` — field baru + defaults; `src/main.rs`/`src/ipc.rs` — `xyrion orb …`, `xyrion stop` hide orb + clear overlay, `trigger` summon; `src/ui/tray.rs` — item orb (Tampilkan/Sembunyikan, Pin/Unpin, Buka dashboard, Salah deteksi, Tadi aku panggil, Tutup overlay, Keluar) + tooltip state; `src/ui/settings.rs`/`i18n.rs` — combo mode, pin, auto-hide, reduced motion; `computer_use` skill — hook opsional `xyrion orb act`.
+- **Test:** Rust unit — orb state mapping (semua `AssistantState`), auto-hide timer/pin, posisi clamp & persist, mode orb tidak membuat compact window, CLI/IPC orb, fallback compact, `xyrion stop`; QML manual + screenshot evidence (summon, bubble, card pull, circle, reduced motion, fallback); QA matrix §4.5; `cargo test --all-targets` hijau.
+- **Estimasi:** O11 0,5–1 hari · O12 1 hari · O13 0,5–1 hari → **+2–3 hari**; total O **±5–7 hari**; total gelombang 1 **±9–12 hari**.
+- **Urutan:** O0 spike (termasuk uji port shader orb sekilas + `move-floating-window`) → O1 `layar` → O2 host/IPC → **O11 orb layer + state + fallback** → O12 kursor/animasi → O3–O6 viewer/pointer/draw (memakai orb/tether) → O13 card pull & transisi → O7–O8 tool/routing/QA. (Jika waktu mepet: O11+O3+O7 dulu; O12/O13 bisa disusulkan.)
 
 ---
 
@@ -528,8 +627,12 @@ overlay(
 | Radius | 10 (pill/kartu kecil), 14 (panel), 18 (gambar), 999 (pill) | |
 | Shadow | `0 18px 48px rgba(0,0,0,0.45)` | gambar/kartu overlay |
 | Font | sans sistem (Inter/Noto Sans/DejaVu Sans); mono (JetBrains/DejaVu Sans Mono) untuk label teknis | fallback aman di Qt |
-| Motion | masuk 180 ms `OutCubic`; keluar 140 ms; pulse 1,1 dtk ×2; draw-on 300–700 ms; stagger 40 ms | hormati reduced-motion (`overlay reduced_motion`) |
-| Safe area | 5% / min 24 px dari tepi; kontrol di pojok kanan atas (× 36 px) | hindari notch/panel Noctalia |
+| Motion | micro 120 ms · short 180–240 ms · medium 280–320 ms · draw-on 300–700 ms; `OutCubic`; spring orb/kartu; stagger 40 ms; tanpa shake/confetti | hormati `reduced_motion` (`[overlay] reduced_motion=true` → fade 80–120 ms) |
+| Safe area | 5% / min 24 px dari tepi; kontrol di pojok kanan atas (× 36 px); orb di-clamp 24 px | hindari notch/panel Noctalia |
+| `orb-glow` | `accent` 32–48 px blur, opacity 0.35–0.55; inner ring `#67e8f9` 1.5 px | orb, ring pulse, tether |
+| `tether` | gradient `accent` 0.9 → transparent; width 2 px; glow 1.5 | orb→target/card/pointer |
+| `orb-size` | idle 64 px · active 88 px · card-open 48 px · bubble 360–420 px | §4.6.1 |
+| `spring` | orb `stiffness 460 / damping 0.86`; kartu `480 / 0.84`; reduced → none | §4.6.3 |
 
 Palet Noctalia saat ini (`#070722`, `#fff59b`, `#a9aefe`, `#9bfece`, `#fd4663`) dipakai sebagai aksen perhatian & status; Xyrion tetap memakai `accent` di `config.toml` untuk identitas AI. (J8: bukan "amber #f6bb80" literal; sinkron penuh dengan tema Noctalia = opsional nanti.)
 
@@ -695,8 +798,85 @@ Palet Noctalia saat ini (`#070722`, `#fff59b`, `#a9aefe`, `#9bfece`, `#fd4663`) 
 ### 5.6 Aksesibilitas & motion
 - Kontras teks utama ≥ 7:1 di atas surface; teks sekunder ≥ 4.5:1; jangan hanya mengandalkan warna (ikon/label).
 - Target klik ≥ 36×36 px; navigasi keyboard penuh di overlay interactive & wizard; fokus terlihat.
-- `overlay reduced_motion`: matikan draw-on/pulse/scale (fade 80 ms); tidak wajib di v1 tapi murah (config).
-- Hindari autoplay suara; overlay tidak mengeluarkan bunyi.
+- `overlay reduced_motion`: matikan draw-on/pulse/scale/trail/shake (fade 80–120 ms); orb tetap muncul/hilang & berfungsi; dihormati di QML (`Motion.qml`) dan animasi egui ringan.
+- Hindari autoplay suara; overlay/orb tidak mengeluarkan bunyi (kecuali fitur suara lain yang memang diminta).
+- Orb & bubble: hit area orb ≥ 56×56 px (ukuran orb + 8 px), tombol bubble ≥ 36 px; fokus keyboard terlihat; Esc selalu menutup bubble/menu/kartu.
+- Teks status orb singkat (≤ 24 karakter) + ikon state; jangan mengandalkan warna orb saja untuk status.
+
+### 5.7 Orb overlay, kursor AI & animasi — spesifikasi UI/design
+
+#### 5.7.1 Orb & status
+```
+        ╭──────────────────╮
+        │ ● Mendengarkan…  │   label pill (surface 90%, border, 12px)
+        ╰──────────────────╯
+                 ◎              orb 88px (listening): ring keluar, glow accent
+        (idle: bob ±3px; thinking: ring orbit; speaking: pulse; acting: condong + trail)
+```
+- **Ukuran & posisi:** hidden → tidak ada; arriving/idle 64 px; listening/thinking/speaking/awaiting 88 px; acting 72–88 px; saat kartu terbuka 48 px di pojok kartu/posisi terakhir. Posisi di-clamp 24 px safe area; default kanan-bawah (x = W−24−64, y = H−24−64); drag bebas; posisi disimpan saat lepas; `xyrion orb reset`.
+- **Label status:** pill di dekat orb (atas-tengah/kanan, flip bila mepet tepi), teks: "Mendengarkan…", "Mikir…", "Mengerjakan…", "Ngobrol…", "Butuh jawabanmu", "Error"; auto-hide saat idle setelah 2 dtk; tidak menutupi input.
+- **Glow/ring:** mengikuti token `accent`/`accent-bright`; state error pakai `error`; awaiting pakai `attention`; satu orb saja (tidak ada orb ganda); z tertinggi di overlay.
+- **Preheat:** proses overlay sudah hidup saat app start (mode orb) → summon < 120 ms.
+
+#### 5.7.2 Bubble input mini (klik kiri orb)
+```
+            ╭──────────────────────────────────────────────╮
+            │  Tanya Xyrion…                     (auto-grow)│   ← TextEdit 1–4 baris
+            │  [🎙 Mic] [Kirim]            [Buka dashboard] │   ← tombol 36px
+            ╰──────────────────────────────────────────────╯
+                 (anchor dekat orb; clamp layar; flip atas/bawah)
+```
+- Lebar 360–420 px; padding 12; radius 14; `surface` 94% + border + shadow; muncul 140–180 ms scale 0.96→1 + fade; posisi di dekat orb (kanan/kiri/atas/bawah sesuai ruang), tidak keluar layar.
+- Input: Enter kirim, Shift+Enter baris baru, Esc tutup; placeholder "Tanya Xyrion…" / "Tanya atau perintah…"; tombol Mic = toggle listening (state teks berubah "Stop"/"Bicara"); Kirim disabled bila kosong; "Buka dashboard" = buka jendela dashboard (chat penuh).
+- Fokus keyboard: hanya saat bubble terbuka (`keyboardFocus = OnDemand/Exclusive` pada panel; mask = orb + bubble); klik luar/Esc menutup & mengembalikan fokus; setelah kirim bubble tetap terbuka? → **rekomendasi:** bubble menutup setelah kirim (turn berjalan; orb pindah ke state thinking/speaking) — pesan muncul di chat/dashboard; `xyrion ask` juga memicu orb.
+- Saat Mic ditekan dari bubble: bubble tetap terbuka menampilkan "Mendengarkan…" + Stop; hasil STT dikirim seperti biasa; Esc/Stop menutup.
+- Error kirim (app tidak merespons): teks kecil "Gagal mengirim — coba lagi" di bubble; tombol tetap aktif.
+- Saat overlay kartu interaktif terbuka, bubble muncul di atas kartu (z tertinggi) agar tetap bisa bertanya lanjutan.
+
+#### 5.7.3 Menu klik kanan & hover
+```
+┌──────────────────────────┐
+│ 🎯 Salah deteksi         │  → xyrion wake wrong (simpan klip)
+│ 🙋 Tadi aku panggil      │  → xyrion wake miss (simpan near-miss)
+│ ──────────────────────── │
+│ 📌 Pin orb               │  → toggle pin (auto-hide off)
+│ 🪟 Buka dashboard        │
+│ ✖ Tutup overlay          │  → clear scene + hide orb
+│ ⏻ Keluar                 │  → quit app (konfirmasi?)
+└──────────────────────────┘
+```
+- Menu: `surface` 94%, radius 12, border, shadow; item 32–36 px; ikon opsional; keyboard ↑/↓/Enter/Esc; klik luar tutup; posisi di dekat orb (flip).
+- Hover orb 400 ms → tooltip kecil: status + "Klik: tanya/bicara · Kanan: menu · Drag: pindah".
+- Double-click orb → buka dashboard (jendela `full`); single click menunggu ~220 ms untuk membedakan drag/double-click (atau drag threshold 6 px).
+- Drag: orb mengikuti pointer dengan spring ringan; kursor `grabbing`; lepas simpan posisi; jika di-drag saat bubble/menu terbuka → tutup dulu.
+
+#### 5.7.4 Kursor AI & animasi (ringkas; detail §4.6.3)
+```
+   orb  ──╮
+          ╰──────────────►  ◎  target (ring pulse)
+   (tether bezier 2px gradient, draw-on 180ms; trail 6 titik memudar)
+```
+```
+   Card pull:
+   P0 ● ──►  A ● ──►  ╭────────────────╮
+                      │  KARTU GAMBAR  │   orb di pojok kartu (48px)
+                      ╰────────────────╯
+```
+- **Style:** calm holographic — gerakan sedikit, jelas tujuannya; tidak ada confetti, particle random, shake keras; orbit/ring tipis; glow accent; amber untuk perhatian; pink untuk error.
+- **Durasi:** summon 240–300 ms; state 180–240 ms; orb glide 240–320 ms; card pull total ~420–520 ms (konten terlihat ≤ 120 ms); draw-on 300–700 ms; fade 120–180 ms; reduced motion 80–120 ms.
+- **Trail/tether:** trail hanya saat orb bergerak cepat/jauh (6 titik, 240 ms); tether draw-on 180 ms + 2 pulse; mati saat reduced motion.
+- **Tidak beranimasi saat:** overlay hidden; screenshot/OCR (`suspend`); user mengetik di bubble; `reduced_motion`; baterai sangat rendah (opsional: kurangi idle bob).
+- **Animasi egui (in-app):** hanya polish ringan — panel/tab fade+slide 120–180 ms, pesan baru fade 160 ms, toast slide 160 ms, modal backdrop fade 140 ms; tidak menambah dependency animasi besar; hormati reduced motion.
+- **Copy ID:** "Mendengarkan…", "Mikir…", "Mengerjakan…", "Ngobrol…", "Butuh jawabanmu", "Salah deteksi", "Tadi aku panggil", "Pin orb", "Buka dashboard", "Tutup overlay", "Kurangi animasi", "Orb selalu terlihat". Kunci i18n EN tetap ditambahkan.
+
+#### 5.7.5 Edge case & fallback UX
+- **Overlay gagal start / crash:** orb tidak muncul; fallback **compact 420×420** muncul otomatis (tidak ada pesan error keras; catat Activity "Overlay tidak tersedia — memakai compact"); setelah overlay pulih, orb kembali & compact disembunyikan.
+- **Wake saat bubble/kartu terbuka:** orb tetap; state berubah; bubble tetap (atau menutup bila turn baru dimulai — `clear_on_new_turn`); tidak ada dua orb.
+- **User menggerakkan mouse saat orb acting:** orb berhenti mengejar, tether memudar, orb kembali ke posisi idle/pin; pointer nyata tidak dilawan.
+- **Kartu interaktif + TTS:** TTS tetap jalan; orb pulse; status label tidak menutupi caption kartu.
+- **Lockscreen / idle lama:** orb & overlay disembunyikan/ditutup; watchdog; `xyrion stop`/hotkey panic selalu bekerja.
+- **Baterai/CPU:** hidden → animasi & timer orb berhenti; idle loop dibatasi 30 fps; saat speaking/acting 60 fps; overlay process shutdown setelah 5 mnt tanpa scene & orb hidden (kecuali mode orb prewarm; bisa dimatikan di config).
+- **Multi-monitor (nanti):** orb pindah output mengikuti layar fokus; posisi per-output disimpan.
 
 ---
 
@@ -705,11 +885,11 @@ Palet Noctalia saat ini (`#070722`, `#fff59b`, `#a9aefe`, `#9bfece`, `#fd4663`) 
 | ID | Item | Isi | Estimasi | Alasan |
 |---|---|---|---|---|
 | Q1 | **`layar` native** (sebagian E5/E6) | Tool native: `info`, `windows`, `screenshot`, `ocr`, `find`; koordinat logis; hide/restore overlay; cache screenshot; `ocr` tesseract `eng` (+ `ind` bila ada); tes | M (0,5 hari) | Prasyarat overlay pointer/highlight & prompt "tunjuk ini"; menggantikan ketergantungan skill `computer_use` untuk baca layar |
-| Q2 | **`xyrion doctor`** (H10/K2/K4) | Cek: config valid; socket app; mic (rekam 0,3 dtk, RMS); speaker/piper; whisper model; wake model/helper/gate; overlay QML/`qs`/socket; niri socket; ydotool/absptr; `playerctl` (opsional); disk (<15 GB warning); battery; versi; exit code; `--json`; saran perbaikan | M (0,5 hari) | Satu perintah untuk diagnosis cepat; melengkapi `selftest` |
+| Q2 | **`xyrion doctor`** (H10/K2/K4) | Cek: config valid; socket app; mic (rekam 0,3 dtk, RMS); speaker/piper; whisper model; wake model/helper/gate; overlay QML/`qs`/socket & mode orb (state/posisi/reduced motion); niri socket; ydotool/absptr; `playerctl` (opsional); disk (<15 GB warning); battery; versi; exit code; `--json`; saran perbaikan | M (0,5 hari) | Satu perintah untuk diagnosis cepat; melengkapi `selftest` |
 | Q3 | **Redaksi rahasia** (H3/D8) | Filter sebelum tulis `logs/tool-errors.log` & Activity: `token|key|password|secret|Bearer|api[_-]?key` + pola `sk-…`, `ghp_…`, `xoxb-…`, `AKIA…`; redaksi argumen bash/file/URL; tes dengan token palsu; **tidak** mengubah data DB | S–M (0,5 hari) | `tool-errors.log` pernah mencatat command lengkap berisi kunci; risiko nyata |
 | Q4 | **Backup harian + restore** (H4/H5/D11) | Backup ke `/mnt/xiryuudrive/xyrion-backup/YYYYMMDD-HHMMSS/`: DB (sqlite `.backup` online), config, skills, wake model+metrics, facts/notes (dalam DB), manifest + sha256; rotasi 14 hari; **tanpa** rekaman wake default (`--with-recordings` opsional); `xyrion backup now/list`, `xyrion restore <tanggal>` (konfirmasi, backup pre-restore, app harus berhenti/restart); systemd timer harian atau cek saat app start (>24 jam); tes restore ke temp dir | M (0,5–1 hari) | Root 92%; backup di `/mnt` 529 GB; rollback model/config |
 | Q5 | **Disk guard** (K3) | `xyrion doctor --disk`: laporan pemakaian (`/`, `~/.cache/xyrion`, `~/.local/share/xyrion/{screenshots,backups,wake-training}`, `target/` repo, `/tmp/xyrion-*`); `--clean` hanya cache aman (tts/web/overlay >7 hari, screenshot xyrion >30 hari, temp), dry-run default; **tidak** menyentuh `~/Pictures`, DB, model, wake-training, skills; peringatan < 15 GB; sarankan `cargo clean`/pindah `target` ke `/mnt` | M (0,5 hari) | Root 19 GB tersisa; cegah disk penuh |
-| Q6 | **Hotkey/tray/panic** (C13/H6/J1/B6) | `xyrion stop` juga clear overlay + cancel + stop TTS; tray menu baru (Salam, Salah deteksi, Tadi aku panggil, Lanjutkan wake, Tutup overlay, Jeda wake 1 jam, Keluar); tooltip status; hotkey niri di atas; `xyrion wake pause/resume`; Activity log | S–M (0,5 hari) | Kontrol cepat saat overlay/wake bermasalah; panic selalu tersedia |
+| Q6 | **Hotkey/tray/panic** (C13/H6/J1/B6) | `xyrion stop` juga clear overlay + cancel + stop TTS; tray menu baru (Salam, Salah deteksi, Tadi aku panggil, Lanjutkan wake, Tampilkan/Sembunyikan orb, Pin orb, Tutup overlay, Jeda wake 1 jam, Keluar); tooltip status; hotkey niri di atas + `Mod+Shift+Space` (trigger/orb); `xyrion wake pause/resume`; `xyrion orb show/hide/pin`; Activity log | S–M (0,5 hari) | Kontrol cepat saat overlay/wake bermasalah; panic selalu tersedia |
 | Q7 | **Akses diri: Inbox native + CLI** (baru, temuan §2.4) | Tool `inbox(action=list|mark_read|mark_all_read|clear, id?)` di worker → `db.*` + `refresh_inbox()` (UI langsung update tanpa restart); `inbox_block` menyertakan `#id`; `xyrion inbox list|read <id>|read-all|clear` via IPC; prompt rule: dilarang `sqlite3`/`bash` untuk state app; tes unread 0 tanpa restart; opsional refresh periodik saat idle; self-MCP `xyrion mcp-serve` → backlog | S–M (0,5–1 hari) | Menutup celah nyata: "mark inbox as read" jadi 1 tool call cepat, UI sinkron, tanpa thinking/approval DB; pola yang sama untuk state lain (jobs/memory/overlay sudah punya tool) |
 
 **Catatan:** Q1 (`layar`) juga dihitung sebagai bagian dari dependensi O (O1); Q4 backup menyertakan model wake agar rollback mudah; Q3 redaksi wajib sebelum fitur baru menambah log.
@@ -725,9 +905,9 @@ Palet Noctalia saat ini (`#070722`, `#fff59b`, `#a9aefe`, `#9bfece`, `#fd4663`) 
 4. **Mode belajar** (M1): Pomodoro 25/5 + lofi 70% + DND + catat sesi; bisa memakai skill yang ada + job.
 5. **Memory semantic search** (D1/I8/D7): embedding model kecil di `/mnt/xiryuudrive/models` (bukan `/`), cosine top-k, hybrid FTS; D2/D4/D5.
 6. **Briefing pagi/malam & matriks deadline** (C7/C8/C9), **absensi guard** (M5), **asisten tugas** (M3).
-7. **Noctalia indicator + sinkron tema** (J1/J8): status wake/overlay di bar; palet Noctalia → overlay (opsional).
-8. **Systemd autostart** (E13/N2) + `xyrion doctor` health job (K2); native niri IPC penuh (E1); chat search/pin/export (J3); caption TTS/timer via overlay (J5/J2); PTT hotkey (A12); partial transcript (A11); multi-frasa wake (A1, evaluasi data); speaker ID opsional (A5) **hanya jika** YouTube/other voice masih lolos setelah hard-neg; audit log (H2); budget alert (H8); RAG materi (F5); `xyrion transcribe` (I7).
-9. **Multi-output overlay** & overlay slide/whiteboard lebih kaya; `tampilkan` overlay untuk markdown/tabel ringkas (opsional; lihat open question).
+7. **Indikator Noctalia + sinkron tema** (J1/J8): orb overlay sudah jadi indikator status utama (O11); indikator di bar Noctalia & sinkron palet penuh nanti.
+8. **Systemd autostart** (E13/N2) + `xyrion doctor` health job (K2); native niri IPC penuh (E1); chat search/pin/export (J3); caption TTS/transkrip live di orb (J5); launcher overlay besar (J2); PTT hotkey (A12); partial transcript (A11); multi-frasa wake (A1, evaluasi data); speaker ID opsional (A5) **hanya jika** YouTube/other voice masih lolos setelah hard-neg; audit log (H2); budget alert (H8); RAG materi (F5); `xyrion transcribe` (I7).
+9. **Orb & overlay lanjutan:** multi-output orb/overlay; orb mengikuti semua aksi `computer_use` (bukan hanya overlay/`orb act`); whiteboard interaktif (user menggambar di overlay); skin/preset orb tambahan; caption TTS & transkrip live; `tampilkan` markdown/tabel ringkas sebagai kartu overlay (butuh renderer; opsional).
 
 ### 7.2 Tidak dikerjakan (sengaja dilepas)
 - **Target publik:** Windows/macOS, packaging `.deb`/AppImage/PKGBUILD/`.desktop` (rilis tetap via CI/nightly untuk laptop ini; `install.sh` dipertahankan), onboarding umum, ekspansi dwibahasa (EN yang ada dibiarkan; tidak ada fitur baru khusus EN), skill import/export/share, sinkron antar perangkat.
@@ -740,39 +920,41 @@ Palet Noctalia saat ini (`#070722`, `#fff59b`, `#a9aefe`, `#9bfece`, `#fd4663`) 
 
 ## 8. Roadmap gelombang 1, milestone & acceptance
 
-### 8.1 Urutan eksekusi (estimasi 7–9 hari kerja fokus + waktu user)
+### 8.1 Urutan eksekusi (estimasi 9–12 hari kerja fokus + waktu user)
 | Hari | Fokus | Deliverable |
 |---|---|---|
-| **H1** | **Fase 0** — baseline & de-risk | O0 spike overlay di niri (passive/interactive, screenshot bukti); Q1 `layar` native; baseline wake 05:44: 10 mnt YouTube + 10 mnt obrolan + 20 dekat + 20 jauh (catat skor/gate/miss via debug log); backup & evidence dir |
+| **H1** | **Fase 0** — baseline & de-risk | O0 spike overlay di niri (passive/interactive, **uji sekilas port shader orb + `move-floating-window`**, screenshot bukti); Q1 `layar` native; baseline wake 05:44: 10 mnt YouTube + 10 mnt obrolan + 20 dekat + 20 jauh (catat skor/gate/miss via debug log); backup & evidence dir |
 | **H2–H3** | **W1–W4** | Ring buffer + protokol helper + auto-save hard-neg; trainer v2 (kelas, synthetic neg, hard-neg, gate policy, eval); `wake_eval.py`; verifikasi 2 tahap (strict/lenient); CLI `xyrion wake wrong/miss/log/test`; tes Rust/Python |
 | **H4** | **W7–W8** (UI) | Wizard 6 fase + health card + bank manager + diagnostik + i18n + tes |
-| **H4–H6** (paralel/bergantian) | **O2–O7** | Host overlay + IPC + lifecycle; image viewer; gallery/actions; pointer/highlight/anchor; draw/text/hud; tool `overlay` + routing `tampilkan` + prompt + permission + Activity |
-| **H6–H7** | **Q2–Q7** | Doctor, redaksi, backup/restore, disk guard, tray/hotkey/panic, **tool Inbox + CLI + prompt rule**; update README/architecture/selftest; `cargo test --all-targets`; CI |
-| **H7–H8** | **Uji lapangan & rilis** | User: sesi rekam lengkap (1–2×) + uji lapangan 2 sesi (target §3.9) + uji overlay nyata dengan LLM; perbaiki temuan; rilis **v0.10.0** (nightly.35+); evidence & plan update |
+| **H4–H7** (paralel/bergantian) | **O2–O8, O11–O13** | Host overlay + IPC + lifecycle; **orb overlay + state + fallback (O11)**; **kursor AI/tether/animasi (O12)**; image viewer; gallery/actions; pointer/highlight/anchor; draw/text/hud; **card pull & transisi (O13)**; tool `overlay` + routing `tampilkan` + prompt + permission + Activity |
+| **H7–H8** | **Q2–Q7** | Doctor, redaksi, backup/restore, disk guard, tray/hotkey/panic + orb menu, **tool Inbox + CLI + prompt rule**; update README/architecture/selftest; `cargo test --all-targets`; CI |
+| **H8–H9** | **Uji lapangan & rilis** | User: sesi rekam lengkap (1–2×) + uji lapangan 2 sesi (target §3.9) + uji overlay/orb/animasi nyata dengan LLM; perbaiki temuan; rilis **v0.10.0** (nightly.35+); evidence & plan update |
 
-> Jika waktu mepet: urutan prioritas = **W1–W4 + O1–O3 + O7** dulu (wake bisa dipakai & overlay gambar/pointer jalan), lalu O4–O6 & Q. Tidak ada gunanya menambah fitur sebelum W lulus uji lapangan.
+> Jika waktu mepet: urutan prioritas = **W1–W4 + O0–O3 + O11 + O7** dulu (wake bisa dipakai, orb overlay + gambar/pointer jalan), lalu O12–O13, O4–O6 & Q. Tidak ada gunanya menambah fitur sebelum W lulus uji lapangan.
 
 ### 8.2 Milestone & definition of done
 | Milestone | Selesai bila |
 |---|---|
-| M0 Baseline & spike | O0 terbukti di niri (screenshot passive click-through & interactive Esc); baseline wake tercatat; `layar` jalan |
+| M0 Baseline & spike | O0 terbukti di niri (screenshot passive click-through & interactive Esc); uji sekilas port shader orb (`reactor`→QML) & `move-floating-window`; baseline wake tercatat; `layar` jalan; keputusan port orb/fallback |
 | M1 Wake data & evaluasi | Trainer v2 + eval melaporkan per kelas & hard-neg/media/fan; sesi 36 lama & sesi baru bisa dilatih; synthetic negatif jalan; gate policy ditulis |
 | M2 Wake runtime | Ring buffer + verifikasi 2 tahap + auto-save hard-neg + CLI aksi + log; test strict/lenient; tidak ada chat/TTS untuk false trigger |
 | M3 Wake UI | Wizard 6 fase, health card, bank manager, diagnostik, tombol aksi; tes i18n hijau |
-| M4 Overlay host & viewer | `xyrion overlay image` tampil interaktif di niri; zoom/pan/close; fallback window; crash recovery; `tampilkan` gambar → overlay |
-| M5 Overlay lengkap | Gallery/slides/actions, pointer/highlight/anchor OCR, draw/text/HUD, tool `overlay` + prompt; `tampilkan` docs tetap window; QA matrix lulus |
+| M4 Overlay host, viewer & orb | `xyrion overlay image` tampil interaktif di niri; **mode orb: summon/hide/state/bubble/menu/drag, fallback compact, `window_mode="orb"` tidak membuka jendela compact**; zoom/pan/close; crash recovery; `tampilkan` gambar → overlay |
+| M5 Overlay lengkap + kursor AI | Gallery/slides/actions, pointer/highlight/anchor OCR, draw/text/HUD, tool `overlay` + prompt; **orb kursor/tether/absptr, card pull, animasi state, reduced motion**; `tampilkan` docs tetap window; QA matrix (termasuk orb) lulus |
 | M6 Quick wins | `xyrion doctor`, redaksi, backup/restore teruji, disk guard, hotkey/tray/panic, **tool `inbox` + CLI `xyrion inbox` (mark read → UI langsung sinkron)**; `xyrion selftest` diperluas; `cargo test` hijau |
 | M7 Uji lapangan & rilis | Target §3.9 lulus 2 sesi; overlay QA lulus; build/CI/install nightly.35; DB/model/recording aman; plan & evidence diperbarui; user konfirmasi |
 
 ### 8.3 Acceptance ringkas (gelombang 1)
 - **Wake:** 0 perintah diterima dari 15 mnt YouTube/lofi + 10 mnt obrolan; ≥ 85% panggilan jauh (20×) & ≥ 95% dekat diterima; 0 deteksi fan; semua false trigger tersimpan & di-drop; latensi verifikasi ≤ 1,5 dtk; rollback model berfungsi.
 - **Overlay:** gambar tanpa title bar < 700 ms (pertama) / < 150 ms (berikutnya); Esc/klik luar/×/panic menutup & fokus kembali; passive benar-benar click-through; gallery/zoom/pan/tombol berfungsi; `tampilkan` routing benar (gambar→overlay, dokumen→window, fallback); crash tidak mematikan app; screenshot tidak menangkap overlay.
+- **Orb & animasi:** wake/hotkey/tray memunculkan orb (bukan jendela compact) < 300 ms; state orb sinkron dengan `AssistantState`; klik orb → bubble input fokus & kirim; drag/posisi tersimpan; klik kanan/double-click berfungsi; klik di luar area orb+bubble tembus; orb kursor + tether + card pull halus (30–60 fps, tanpa nge-lag); `reduced_motion` mematikan spring/trail; overlay mati → fallback compact (tidak dua-duanya); `window_mode="orb"` tidak membuat jendela compact saat startup; screenshot/OCR menyembunyikan orb.
 - **Q:** doctor mendeteksi masalah umum (+ menampilkan `reasoning_effort` aktif); token di log teredaksi; backup → restore teruji di temp dir; disk guard hanya menghapus cache; hotkey/tray berfungsi; **tool `inbox` menandai dibaca → `SharedState.inbox`/UI unread 0 tanpa restart; AI tidak memakai `sqlite3` untuk state app** (tes prompt/skenario).
 - **Regresi:** `cargo fmt --all -- --check`, `cargo test --all-targets` (jumlah tes lama + baru, 0 gagal), `xyrion selftest`; CI success; rilis nightly.35 terpasang; DB/model lama utuh; backup `.bak`.
 
 ### 8.4 Rollback & data safety
 - Sebelum retrain: backup model lama (`models/wake-custom.bak-<ts>`) & sesi tidak dihapus; UI "Pakai model ini" untuk 3 model terakhir; `--synthetic-neg off` & `--eval-only` untuk eksperimen tanpa menyentuh model aktif? (trainer menulis ke out-dir; UI baru menyimpan setelah lulus).
 - Sebelum overlay: `tampilkan` tetap jalan; feature flag `[overlay] enabled=false` → semua gambar kembali ke jendela; QML di `tools/overlay` bisa dihapus & di-materialize ulang.
+- Sebelum orb/animasi: `window_mode="compact"` (jendela 420×420) tetap berfungsi sebagai fallback; `[overlay] orb_enabled=false` → mode orb jatuh ke compact; `reduced_motion=true` mematikan animasi berat; posisi orb di `overlay/orb.json` bisa dihapus (`xyrion orb reset`); tidak ada perubahan DB untuk orb/animasi.
 - Sebelum Q3 restore: backup pre-restore otomatis; restore ke temp dir untuk uji; app dihentikan saat restore; checksum manifest.
 - DB: tidak ada migrasi skema untuk W/O/Q (semua file/JSONL) kecuali bila perlu; jika ada kolom baru → migrasi idempoten + backup.
 
@@ -916,11 +1098,11 @@ Palet Noctalia saat ini (`#070722`, `#fff59b`, `#a9aefe`, `#9bfece`, `#fd4663`) 
 ### 9.10 J. UI/UX
 | ID | Fitur | Keputusan | Alasan singkat | Peta |
 |---|---|---|---|---|
-| J1 | Tray/indikator status | 🔁 ADAPTASI | Tray ksni ada; tambah status & menu (Q6); indikator Noctalia nanti | Q6 / Fase 2 |
-| J2 | Overlay input cepat/launcher | ⏭️ NANTI | Overlay platform bisa jadi dasarnya; launcher nanti | Fase 2 |
+| J1 | Tray/indikator status | 🔁 ADAPTASI | Tray ksni ada + menu Q6; **status utama kini orb overlay (O11)**; indikator Noctalia nanti | Q6 / O11 |
+| J2 | Overlay input cepat/launcher | ⏭️ NANTI | Sebagian terwujud sebagai **orb bubble input (O11)**; launcher overlay besar nanti | O11 / Fase 2 |
 | J3 | Chat search/pin/rename/export | ⏭️ NANTI | Fase 2 | Fase 2 |
 | J4 | Artefak interaktif | ♻️ SUDAH ADA | Markdown/mermaid/tabel/kode/media sudah; overlay menambah viewer gambar interaktif | O |
-| J5 | Caption TTS | ⏭️ NANTI | Bisa pakai overlay nanti | Fase 2 |
+| J5 | Caption TTS | ⏭️ NANTI | Label status di orb (O11); caption TTS/transkrip live penuh nanti | O11 / Fase 2 |
 | J6 | Onboarding/settings UI | ♻️ SUDAH ADA | Settings kompleks sudah ada | — |
 | J7 | Cheatsheet shortcut | ❌ TIDAK | README + `xyrion --help` cukup | — |
 | J8 | Tema Noctalia amber | 🔁 ADAPTASI | Palet Noctalia sekarang beda; overlay pakai token Xyrion + Noctalia; sinkron penuh nanti | O5/§5 |
@@ -982,9 +1164,9 @@ Palet Noctalia saat ini (`#070722`, `#fff59b`, `#a9aefe`, `#9bfece`, `#fd4663`) 
 - **♻️ SUDAH ADA (10):** A6, B6, C10, D3, G5, H1, I5, J4, J6, K6.
 - **⏭️ NANTI (52):** A1, A4, A5, A8, A10, A11, A12, B1, B2, B3, C1, C2, C3, C4, C5, C7, C8, C9, D1, D2, D4, D5, D7, E2, E3, E9, E13, F1, F5, F6, G3, G4, G10, H2, H8, I1, I3, I4, I7, I8, J2, J3, J5, J9, M1, M3, M4, M5, M8, M11, N1, N2.
 - **❌ TIDAK (50):** A9, B4, B5, B7, C6, C11, C12, D6, D9, D10, E4, E7, E8, E10, E11, E12, F2, F3, F4, G1, G2, G6, G7, G8, G9, H7, H9, I2, I6, J7, J10, K5, K7, L1, L2, L3, L4, L5, L6, L7, M2, M6, M7, M9, M10, N3, N4, N5, N7, N8.
-- **Total v1:** 7 + 14 + 10 + 52 + 50 = **133**. Item baru gelombang 1: **W1–W10, O1–O10, Q1–Q7 = 27** (semua **☑ Ya** per 21 Des 20:53).
+- **Total v1:** 7 + 14 + 10 + 52 + 50 = **133**. Item baru gelombang 1: **W1–W10, O1–O13, Q1–Q7 = 30** (semua **☑ Ya**; O11–O13 ditambahkan round 3, 21 Des 21:20).
 
-### 9.16 Lembar audit item baru (W / O / Q) — **DISETUJUI 21 Des 20:53: ☑ Ya semua**
+### 9.16 Lembar audit item baru (W / O / Q) — **DISETUJUI 21 Des 21:20: ☑ Ya semua (O11–O13 ditambahkan)**
 | ID | Item | Keputusan |
 |---|---|---|
 | W1 | Ring buffer 15 dtk + snapshot pre-roll + auto-save klip false trigger | ☑ Ya ☐ Tidak ☐ Nanti |
@@ -1007,6 +1189,9 @@ Palet Noctalia saat ini (`#070722`, `#fff59b`, `#a9aefe`, `#9bfece`, `#fd4663`) 
 | O8 | Routing `tampilkan`: image/gallery→overlay; dokumen→window; `target`; fallback; prompt; tes | ☑ Ya ☐ Tidak ☐ Nanti |
 | O9 | QA matrix overlay, performa, crash/kill, lockscreen/fullscreen, screenshot exclusion, docs/evidence | ☑ Ya ☐ Tidak ☐ Nanti |
 | O10 | Multi-output overlay (explicit screen) — bisa menyusul setelah single-output stabil | ☑ Ya ☐ Tidak ☐ Nanti |
+| O11 | Orb overlay + mode `window_mode="orb"` default (hidden/summon/state/auto-hide/pin/posisi), bubble input, menu klik kanan, drag, fallback compact, prewarm | ☑ Ya ☐ Tidak ☐ Nanti |
+| O12 | Kursor AI: orb aktor independen, tether/glide/ripple/trail, bridge `xyrion-absptr`, `xyrion orb act`, hook opsional computer_use, port shader `reactor` ke QML + fallback Canvas | ☑ Ya ☐ Tidak ☐ Nanti |
+| O13 | Card pull & koreografi animasi: orb tarik kartu overlay, real-window gesture + niri open, circle/draw-on/highlight, state transitions, `reduced_motion`, animasi egui ringan | ☑ Ya ☐ Tidak ☐ Nanti |
 | Q1 | `layar` native (info/windows/screenshot/ocr/find; koordinat logis; hide overlay) — juga prasyarat O5 | ☑ Ya ☐ Tidak ☐ Nanti |
 | Q2 | `xyrion doctor` (config, mic, speaker, wake, overlay, niri, ydotool, disk, playerctl opsional) + `--json` | ☑ Ya ☐ Tidak ☐ Nanti |
 | Q3 | Redaksi rahasia di `tool-errors.log`/Activity (token/key/password/Bearer/pola token) + tes | ☑ Ya ☐ Tidak ☐ Nanti |
@@ -1024,12 +1209,12 @@ Palet Noctalia saat ini (`#070722`, `#fff59b`, `#a9aefe`, `#9bfece`, `#fd4663`) 
 2. **Verifikasi fakta** — bukan percaya klaim v1: cek repo (`Cargo.toml`, `src/…`, `git log`), DB (`sqlite3`), model & metrics (`model.json`/`metrics.json`, sesi `wake-training/`), proses & helper, layanan/desktop (`niri`, `pacs`, `qs`, `gi`, `tesseract`, `playerctl`), disk/RAM/baterai, config & skill, kode `tampilkan`/artefak/`app_kontrol`/wake/worker.
 3. **Temukan bukti masalah** — DB menunjukkan pesan 281/282 (false trigger YouTube); metrics menunjukkan gate ON/fan_aug 0.501/holdout neg 0.496; kode worker menunjukkan aturan accept-command v0.9.2; kode gate menunjukkan threshold tetap 0,045/0,060.
 4. **Inventaris fitur yang sudah ada** (§2.3) agar tidak mengulang pekerjaan (10 item v1 ternyata sudah ada; 13 cukup diadaptasi).
-5. **Grill keputusan** (round 1, 20:30): 4 pertanyaan — wake (data nyata + hard-negative), overlay (Quickshell + interaktif penuh), lingkup (dua pilar dulu), repo (pragmatis). **Round 2 (21 Des 20:53):** user menjawab "sesuai rekomendasi mu saja" → semua rekomendasi §10.3 disetujui; plan menjadi **v2.1**; temuan 19:19 (Inbox) ditambahkan sebagai Q7 & §2.4.
+5. **Grill keputusan** (round 1, 20:30): 4 pertanyaan — wake (data nyata + hard-negative), overlay (Quickshell + interaktif penuh), lingkup (dua pilar dulu), repo (pragmatis). **Round 2 (21 Des 20:53):** user menjawab "sesuai rekomendasi mu saja" → semua rekomendasi §10.3 disetujui; plan menjadi **v2.1**; temuan 19:19 (Inbox) ditambahkan sebagai Q7 & §2.4. **Round 3 (21 Des 21:20):** user "setuju semua" → orb overlay menggantikan compact default, kursor AI + animasi (O11–O13) ditambahkan; plan **v2.2**; §2.5 + §4.6 + §5.7 ditambahkan.
 6. **Rancang W & O dari nol** karena v1 tidak punya item overlay & solusi wake-nya (A7/A1/A5) belum menjawab bukti (verifikasi 2 tahap, synthetic negatif, ring buffer, gate high-conf).
-7. **Petakan 133 item v1** ke 5 label keputusan + peta tujuan; tambah 10 W + 10 O + 6 Q item baru.
+7. **Petakan 133 item v1** ke 5 label keputusan + peta tujuan; tambah item baru **W1–W10, O1–O13, Q1–Q7 = 30** (Q7 round 2; O11–O13 round 3).
 8. **Rancang UI/design** (§5) dan **arsitektur/protokol** (§3.8, §4.2–4.4) supaya bisa langsung dieksekusi.
 9. **Roadmap, acceptance, risiko, rollback, evidence** (§8) + **cara audit & maintenance** (§10.2–10.4).
-10. **Tulis v2 di repo** (`xyrion/plan.md`), salin ke `~/Downloads/plan-personal.md`; v1 tidak diubah. **21 Des 20:53:** user menyetujui semua rekomendasi → v2.1 (Q7 + §2.4 + koreksi A2) di-commit di repo (`docs(plan): personal roadmap v2.1 (accepted)`); salinan Downloads diperbarui. **Belum ada kode fitur yang diubah** — eksekusi menunggu perintah "mulai".
+10. **Tulis v2 di repo** (`xyrion/plan.md`), salin ke `~/Downloads/plan-personal.md`; v1 tidak diubah. **21 Des 20:53:** user menyetujui semua rekomendasi → v2.1 (Q7 + §2.4 + koreksi A2) di-commit di repo (`docs(plan): personal roadmap v2.1 (accepted)`); salinan Downloads diperbarui. **21 Des 21:20:** user "setuju semua" round 3 → v2.2: O11–O13 (orb overlay default, kursor AI, animasi/card pull), §2.5, §4.6, §5.7, update estimasi 9–12 hari; di-commit `docs(plan): v2.2 — orb overlay, AI cursor & animation design`. **Belum ada kode fitur yang diubah** — eksekusi menunggu perintah "mulai".
 
 ### 10.2 Apa yang berubah dari v1 (ringkas)
 | Aspek | v1 (`~/Downloads/plan.md`) | v2 (file ini) |
@@ -1037,7 +1222,8 @@ Palet Noctalia saat ini (`#070722`, `#fff59b`, `#a9aefe`, `#9bfece`, `#fd4663`) 
 | Basis fakta | Sebagian salah/stale (Go, 19 pos, 62 fakta, amber, dll) | Diverifikasi dari repo/DB/model/sistem; tabel koreksi §2 |
 | Arah | Umum, 133 item tersebar, "kalau semuanya boleh" | Personal laptop; 2 pilar + quick wins; sisanya backlog/tidak |
 | Wake | A1/A7/A5/A3/A6 (multi-frasa, hard-neg, speaker ID, VAD, hot-reload) | **W1–W10**: data 3 jarak + negatif media/obrolan/kipas, synthetic **negatif**, ring buffer, verifikasi 2 tahap, gate high-conf bypass, hard-neg/near-miss, diagnostik, protokol uji |
-| Overlay | Tidak ada (hanya J2 launcher, J5 caption, J4 artefak) | **O1–O10**: Quickshell layer-shell interaktif, scene/layer, tool/CLI, routing `tampilkan`, anchor OCR, QA |
+| Overlay | Tidak ada (hanya J2 launcher, J5 caption, J4 artefak) | **O1–O13**: Quickshell layer-shell interaktif, scene/layer, tool/CLI, routing `tampilkan`, anchor OCR, QA |
+| Orb & animasi | Tidak ada (hanya compact 420×420 + shader orb egui) | **O11–O13**: orb overlay default menggantikan compact, kursor AI aktor independen, card pull/draw-on/state orb, calm motion + reduced motion; compact fallback |
 | Item sudah ada | Ditulis sebagai "belum ada" (memory UI, settings, jobs, dll) | Ditandai ♻️ (10 item) + adaptasi (14); A2 barge-in ternyata sudah ada (manual) |
 | Item publik | Banyak (packaging, sync, lintas platform, bilingual, integrasi) | Dilepas/ditunda eksplisit (§7.2) |
 | UI/desain | Hampir tidak ada (satu baris J8) | §5 lengkap: token, wireframe overlay, mode input, wake health card, wizard, tray/hotkey, copy, error states |
@@ -1070,19 +1256,31 @@ User: *"sesuai rekomendasi mu saja."* Plan v2.1 memakai seluruh rekomendasi di b
    - **Rekomendasi:** setelah kamu audit/setuju (v2.1), commit `docs(plan): personal roadmap v2`; sekarang `plan.md` masih untracked supaya bebas diedit. Salinan audit di `~/Downloads/plan-personal.md`; v1 di Downloads tidak ditimpa.
 8. **Overlay `tampilkan` untuk "di layar" user (pesan 262/266/268):** apakah kamu ingin saat bilang "tampilkan … di layar" Xyrion otomatis memilih overlay untuk **gambar** saja (rekomendasi) atau juga untuk **tabel/jadwal** (butuh renderer tambahan, lihat #4)? Rekomendasi: gambar → overlay; tabel/jadwal → jendela (lebih terbaca) sampai ada permintaan khusus.
 
+### 10.3b Keputusan round 3 — **DISETUJUI SEMUA (21 Des 21:20)**
+User: *"setuju semua."* Plan v2.2 memakai seluruh rekomendasi round 3:
+1. **Q1** — Orb overlay jadi mode default baru (`window_mode="orb"`); dashboard/Settings tetap jendela; `compact` & `full` tetap opsi fallback; overlay gagal → compact otomatis.
+2. **Q2** — Orb tersembunyi saat idle; terbang masuk saat wake/hotkey/tray; tetap selama Listening/Thinking/Speaking/Executing + ±6 dtk; bisa di-pin; posisi terakhir diingat; label status kecil; prewarm.
+3. **Q3** — Port preset `reactor` ke QML `ShaderEffect` (parameter sama; spike O0); `particles`/fallback disederhanakan; fallback Canvas/versi ringan/compact bila perlu.
+4. **Q4** — Orb = aktor AI independen; panah OS tetap milik user; `xyrion-absptr` menggerakkan pointer nyata saat AI menunjuk/klik; orb meluncur/tether; user gerakkan mouse → orb tidak mengejar; hit area orb kecil saja.
+5. **Q5** — Dua kelas: kartu overlay (gambar/galeri/slide/ringkasan) ditarik orb penuh; jendela nyata (markdown/tabel/kode/PDF/video) pakai niri `window-open` 200 ms + gestur/tether orb; `tampilkan(target="overlay")` untuk konten ringkas; renderer markdown/tabel QML tidak sekarang.
+6. **Q6** — Klik kiri orb = bubble kecil (input teks + Mic/Stop + Buka dashboard); hover tooltip; drag pindah (simpan posisi); klik kanan menu (Salah deteksi, Tadi aku panggil, Pin, Tutup overlay, Buka dashboard, Keluar); double-click dashboard; hanya area orb+bubble yang menangkap klik.
+7. **Q7** — Gaya "calm holographic, purposeful": state orb, fly-in/out, pointer glide+tether, highlight/draw-on, card pull, circle/underline draw-on, fade; tanpa confetti/random; ≤350 ms kecuali draw-on; `reduced_motion`; animasi egui hanya polish ringan.
+8. **Q8** — Masuk gelombang 1 sebagai **O11–O13**, dikerjakan setelah O0/O2, sebelum/bersamaan O3–O6; compact fallback; +2–3 hari → total **±9–12 hari**.
+
 ### 10.4 Cara audit & maintenance plan ini
-- **Audit:** balas dengan format bebas, mis. `"A7,E5,H10,K3,Q1-Q6 setuju; W5 Nanti; O10 Tidak; B1 Nanti; #3 setuju; #4 setuju; #6 setuju"`. Default: ikuti rekomendasi; override hanya yang berbeda.
-- **Setelah audit:** aku buat v2.1 (keputusan final + rekap) & commit; lalu mulai **M0** (baseline & spike). Status tiap item diubah: `☐ belum` → `❕ sedang` → `✅ selesai (bukti)`; item baru ditambah dengan ID & alasan; perubahan lingkup dicatat di changelog.
+- **Audit:** round 1–3 selesai (21 Des 20:30 / 20:53 / 21:20) dan plan v2.2 disetujui; override masih bisa kapan saja sebelum/di tengah eksekusi — cukup tulis ID + keputusan baru, mis. `"O12 Nanti; #2: klip false trigger retensi 14 hari"`. Default: ikuti rekomendasi; override hanya yang berbeda.
+- **Eksekusi:** setelah kamu bilang **"mulai"**, aku mulai **M0** (baseline & spike); status tiap item diubah `☐ belum` → `❕ sedang` → `✅ selesai (bukti)` di plan; item baru ditambah dengan ID & alasan; perubahan lingkup dicatat di changelog; tiap milestone punya evidence + update plan.
 - **Sumber kebenaran:** `xyrion/plan.md` (repo). Salinan `~/Downloads/plan-personal.md` untuk dibaca; `~/Downloads/plan.md` (v1) tetap sebagai arsip.
 - **Evidence:** tiap milestone menulis bukti ke `/tmp/xyrion-v010-shots/` (+ log/test) dan dirujuk di plan; rencana & kenyataan dibandingkan di akhir gelombang 1.
 - **Aturan:** tidak menambah item baru tanpa ID & alasan; tidak mengubah keputusan ❌ tanpa persetujuan; item ✅ tidak dihapus dari plan (hanya status); jangan mulai implementasi sebelum user bilang mulai.
 
 ### 10.5 Changelog
+- **v2.2 (2026-12-21 21:20 WIB, DISETUJUI):** round 3 "setuju semua": **orb overlay + kursor AI + animasi**; mode `window_mode="orb"` default (compact/full fallback); **O11–O13** (§4.6, §5.7, audit ☑ Ya); fakta orb/compact/niri/QML/absptr (§2.5); routing `tampilkan` & real-window tetap (O8); estimasi O 5–7 hari, gelombang 1 **9–12 hari**; total item baru **30** (W10 + O13 + Q7); commit lokal.
 - **v2.1 (2026-12-21 20:58 WIB, DISETUJUI):** round 2 disetujui semua ("sesuai rekomendasi mu saja"); audit W/O/Q = ☑ Ya; **Q7 — Akses diri: Inbox native + CLI** (§2.4, §6) setelah temuan 21 Des 19:19 (AI ubah DB langsung → UI basi; thinking 27 dtk karena config Auto); koreksi **A2** (barge-in manual sudah ada via `audio.barge_in` → ADAPTASI); rekap v1: ✅7 · 🔁14 · ♻️10 · ⏭️52 · ❌50; item baru 27; total gelombang 1 ± 7–9 hari; `reasoning_effort` diset kembali ke `"none"` (backup config 21 Des 20:58). Di-commit di repo; belum ada kode fitur yang diubah.
 - **v2 (2026-12-21 20:35 WIB, DRAFT):** ditulis ulang dari v1; koreksi fakta; 2 pilar W/O + Q; audit 133 item + 26 item baru; UI/design; acceptance; roadmap; open questions round 2.
 - **v1 (2026-12-21 19:34 WIB, arsip):** `~/Downloads/plan.md` — 133 item ide; dibuat Xyrion di chat; beberapa fakta stale.
 
 ---
 
-*Selesai v2.1 (DISETUJUI 21 Des 20:53). Total item v1: 133 (✅ 7 · 🔁 14 · ♻️ 10 · ⏭️ 52 · ❌ 50) · item baru: 27 (W10 + O10 + Q7; ☑ Ya semua). Salinan audit: `~/Downloads/plan-personal.md`. Status: **disetujui; di-commit di repo; belum ada kode fitur yang diubah** — eksekusi menunggu perintah mulai. Temuan operasional 21 Des: §2.4.*
+*Selesai v2.2 (DISETUJUI 21 Des 21:20). Total item v1: 133 (✅ 7 · 🔁 14 · ♻️ 10 · ⏭️ 52 · ❌ 50) · item baru: **30** (W10 + O13 + Q7; ☑ Ya semua). Salinan audit: `~/Downloads/plan-personal.md`. Status: **disetujui; di-commit di repo; belum ada kode fitur yang diubah** — eksekusi menunggu perintah mulai. Temuan operasional 21 Des: §2.4; fakta orb/animasi: §2.5; orb/kursor/animasi: §4.6 & §5.7.*
 
