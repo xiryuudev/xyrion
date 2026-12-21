@@ -1120,21 +1120,13 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Total bytes under `path` (regular files; symlinks not followed). Uses
-/// `du -sb` when available (fast on big dirs like `target/`), else a manual walk.
+/// Total bytes under `path` (regular files only; symlinks not followed).
+///
+/// Deliberately a manual walk rather than `du -sb`: GNU du counts directory
+/// inodes themselves, whose apparent size is filesystem-dependent (0 on
+/// btrfs, 4096 on ext4), so `BackupInfo.bytes` would disagree with
+/// `BackupReport.bytes` (file content bytes) on CI/ext4 and other filesystems.
 fn dir_size(path: &Path) -> u64 {
-    if let Ok(out) = Command::new("du").arg("-sb").arg("--").arg(path).output() {
-        if out.status.success() {
-            if let Some(tok) = String::from_utf8_lossy(&out.stdout)
-                .split_whitespace()
-                .next()
-            {
-                if let Ok(n) = tok.parse::<u64>() {
-                    return n;
-                }
-            }
-        }
-    }
     size_walk(path)
 }
 
