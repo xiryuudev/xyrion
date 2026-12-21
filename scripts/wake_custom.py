@@ -18,7 +18,10 @@ immediately:
 
     READY                     the model + feature extractors are loaded; it is
                               now safe to send audio frames
-    DETECTED WAKE             the wake phrase was detected (score >= threshold)
+    DETECTED WAKE <score> <window_rms> <energy_gate_ok>
+                              v0.10: detected; score (3 dp), trailing 2 s window
+                              RMS (3 dp), energy-gate ok flag (0/1). Old clients
+                              reading the "DETECTED WAKE" prefix stay compatible.
 
 stdin carries a stream of *frames*, each a 4-byte little-endian unsigned
 length followed by that many payload bytes:
@@ -70,16 +73,14 @@ file:
 `count` is the number of runtime detections and the path is echoed exactly as
 given.  `SCORE` is the maximum raw model score over the continuous stream (no
 reset, same trailing silence, same warm-up skip) in 6 decimals; it is the same
-per-clip score the trainer uses for threshold evaluation (`count > 0` requires
-`SCORE >= threshold` **and** the model's adaptive noise gate to allow the
-window).  The gate follows `model.json` `noise_gate` (missing field -> ON, the
-safe default): the trainer turns it OFF only when fan/room clips were supplied
-(`session/noise/*.wav` or `--noise-wav`) and their conservative augmented score
-`fan_raw_max_aug` (clips at 1.0-2.2x gains + 30 s tiled streams) is at least
-0.20 below the threshold AND <= 0.30 absolute; otherwise stationary fan/room
-noise is gated even when its raw score crosses the threshold (a gated-out clip
-can show `SCORE >= threshold` with `count = 0`).  If `--threshold` is lowered
-below the model's `fan_raw_max` or `fan_raw_max_aug`, the gate is forced ON.  A reset+cooldown detector only
+per-clip score the trainer uses for threshold evaluation.  `count` uses the same
+v0.10 detection policy as the runtime: `score >= threshold` AND (`noise_gate`
+false OR `score >= threshold + gate_policy.bypass_margin` OR energy gate ok,
+where for a model with `gate_policy` the energy gate is `window_rms >=
+gate_policy.min_window_rms`; old models without `gate_policy` keep the legacy
+energy gate as before).  `noise_gate=false` is only written by the trainer when
+fan/media/hard-negative raw scores are safely below threshold; `--threshold`
+overrides below the model's `fan_raw_max`/`fan_raw_max_aug` force the gate ON.  A reset+cooldown detector only
 runs when `SCORE` crosses the threshold.  The helper exits 0 when every file
 could be read, nonzero otherwise; unreadable files are reported on stderr and
 skipped.
@@ -217,15 +218,24 @@ def build_detector(
     """Create the feature model + scorer + detector (raises WakeError)."""
     scorer = wc.ModelScorer(paths["model"])
     models = wc.FeatureModels(paths["feature_dir"], ncpu=1, debug=debug)
+    model = paths["model"]
     # Adaptive energy gate: model.json noise_gate=False only when the trainer
-    # verified fan_raw_max <= threshold - 0.20; older models have no field and
-    # default to the safe gate ON.
-    noise_gate = bool(paths["model"].get("noise_gate", True))
+    # verified fan_raw_max_aug/media/hard-neg safely below threshold; older
+    # models have no field and default to the safe gate ON.
+    noise_gate = bool(model.get("noise_gate", True))
+    policy = model.get("gate_policy")
+    bypass_margin: Optional[float] = None
+    min_window_rms: Optional[float] = None
+    if isinstance(policy, dict) and policy.get("mode") == "high_conf_bypass":
+        bypass_margin = float(policy.get("bypass_margin", 0.10))
+        min_window_rms = float(policy.get("min_window_rms", 0.012))
     return wc.WakeDetector(
         models,
         scorer,
         threshold=threshold,
         noise_gate=noise_gate,
+        bypass_margin=bypass_margin,
+        min_window_rms=min_window_rms,
         on_score=on_score,
     )
 
@@ -311,12 +321,24 @@ def run_protocol(detector: wc.WakeDetector, debug: bool = False) -> int:
         for seen, score, detected in events:
             if detected:
                 detections += 1
-                print("DETECTED WAKE", flush=True)
+                meta = getattr(detector, "last_detection", None)
+                if meta is not None:
+                    d_score, d_rms, d_ok = meta
+                else:
+                    d_score = float(score)
+                    d_rms = float(getattr(detector, "gate_window_rms", 0.0))
+                    d_ok = bool(getattr(detector, "gate_allowed", True))
+                # v0.10 protocol: DETECTED WAKE <score> <window_rms> <energy_gate_ok>
+                # (old clients that only read the "DETECTED WAKE" prefix stay compatible).
+                print(
+                    f"DETECTED WAKE {d_score:.3f} {d_rms:.3f} {1 if d_ok else 0}",
+                    flush=True,
+                )
                 _log(
                     debug,
-                    f"detection #{detections}: score={score:.6f} at "
-                    f"{seen / SAMPLE_RATE:.2f} s ({chunks} chunk(s) this stream); "
-                    "feature state reset, cooldown active",
+                    f"detection #{detections}: score={d_score:.6f} rms={d_rms:.6f} "
+                    f"energy_gate_ok={int(d_ok)} at {seen / SAMPLE_RATE:.2f} s "
+                    f"({chunks} chunk(s) this stream); feature state reset, cooldown active",
                 )
 
 
@@ -378,6 +400,8 @@ def run_test_wav(
     noise_gate: bool = True,
     fan_raw_max: Optional[float] = None,
     fan_raw_max_aug: Optional[float] = None,
+    bypass_margin: Optional[float] = None,
+    min_window_rms: Optional[float] = None,
     debug: bool = False,
 ) -> int:
     """Scan WAV files, print `WAV <path> <count> <labels>` + `SCORE <max>`.
@@ -422,7 +446,12 @@ def run_test_wav(
             if not gate and fan_raw_max_aug is not None and effective_threshold < float(fan_raw_max_aug):
                 gate = True
             detector = wc.WakeDetector(
-                models, scorer, threshold=effective_threshold, noise_gate=gate
+                models,
+                scorer,
+                threshold=effective_threshold,
+                noise_gate=gate,
+                bypass_margin=bypass_margin,
+                min_window_rms=min_window_rms,
             )
             detector.feed(pcm)
             detector.feed_silence(wc.TRAILING_SILENCE_SECONDS)
@@ -487,6 +516,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 fan_raw_max_aug=(
                     float(model["fan_raw_max_aug"])
                     if isinstance(model.get("fan_raw_max_aug"), (int, float))
+                    else None
+                ),
+                bypass_margin=(
+                    float(model["gate_policy"].get("bypass_margin", 0.10))
+                    if isinstance(model.get("gate_policy"), dict)
+                    and model["gate_policy"].get("mode") == "high_conf_bypass"
+                    else None
+                ),
+                min_window_rms=(
+                    float(model["gate_policy"].get("min_window_rms", 0.012))
+                    if isinstance(model.get("gate_policy"), dict)
+                    and model["gate_policy"].get("mode") == "high_conf_bypass"
                     else None
                 ),
                 debug=debug,

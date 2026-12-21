@@ -781,6 +781,80 @@ impl Worker {
                 } else {
                     "Media".to_string()
                 };
+                // O7 routing: images/galleries go to the layer-shell overlay when
+                // enabled; docs/audio/video/PDF stay in egui artifact windows.
+                // `target` (auto|overlay|window) overrides; overlay failure
+                // falls back to the window for `auto` and errors for explicit
+                // `overlay` (unless the overlay is simply disabled).
+                let target = value_as_string(args.get("target")).to_ascii_lowercase();
+                let target = if target.is_empty() {
+                    "auto".to_string()
+                } else {
+                    target
+                };
+                let all_images = !spec.items.is_empty()
+                    && spec
+                        .items
+                        .iter()
+                        .all(|i| i.kind == crate::media::MediaKind::Image);
+                if cfg.overlay.enabled && target != "window" && all_images {
+                    let mut resolved: Vec<String> = Vec::new();
+                    let mut overlay_err: Option<String> = None;
+                    for item in &spec.items {
+                        match crate::overlay::resolve_image_src(
+                            &item.source,
+                            &cfg.workspace.root,
+                            cfg.overlay.allow_remote_images,
+                        ) {
+                            Ok(p) => resolved.push(p),
+                            Err(e) => {
+                                overlay_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if overlay_err.is_none() {
+                        let interval = args.get("interval_ms").and_then(|v| v.as_u64());
+                        match crate::overlay::show_images(
+                            &self.shared,
+                            &resolved,
+                            &title,
+                            "",
+                            0,
+                            interval,
+                            &[],
+                        ) {
+                            Ok(()) => {
+                                let n = resolved.len();
+                                return ToolOutcome::ok(
+                                    kind,
+                                    if n == 1 {
+                                        format!("Ditampilkan di overlay: {} (gambar interaktif; Esc/klik luar menutup).", title)
+                                    } else {
+                                        format!("Ditampilkan di overlay: {} (galeri {} gambar; panah/kiri-kanan, Esc/klik luar menutup).", title, n)
+                                    },
+                                    format!("overlay: {} ({} gambar)", title, n),
+                                );
+                            }
+                            Err(e) => {
+                                overlay_err = Some(e);
+                            }
+                        }
+                    }
+                    if target == "overlay" {
+                        return ToolOutcome::err(
+                            kind,
+                            format!(
+                                "Tampilkan gagal di overlay: {}",
+                                overlay_err.unwrap_or_else(|| "overlay tidak tersedia".into())
+                            ),
+                        );
+                    }
+                    // `auto`: fall through to the egui artifact window (with a log note).
+                    if let Some(e) = &overlay_err {
+                        eprintln!("xyrion: overlay fallback ke jendela: {e}");
+                    }
+                }
                 let item_count = spec.len();
                 let mut kind_labels: Vec<&'static str> = Vec::new();
                 for item in &spec.items {

@@ -110,10 +110,12 @@ impl SettingsUi {
             .collect();
         self.show_key = vec![false; self.draft.llm.profiles.len()];
         // Transient wake-training prompts do not survive a reload/reset; the
-        // phrase text and synthetic checkbox intentionally stay as the user
-        // left them.
+        // phrase text stays as the user left it, while the synthetic-negatives
+        // toggle follows the saved `audio.wake_synthetic_neg` default
+        // (true out of the box).
         self.wake_train_confirm_delete = false;
         self.wake_train_phrase_error = false;
+        self.wake_train_synthetic = self.draft.audio.wake_synthetic_neg;
     }
 
     fn ensure_aux(&mut self) {
@@ -193,7 +195,8 @@ impl SettingsUi {
         {
             d.ui.orb_preset = "plasma".into();
         }
-        if d.ui.window_mode != "compact" && d.ui.window_mode != "full" {
+        if d.ui.window_mode != "compact" && d.ui.window_mode != "full" && d.ui.window_mode != "orb"
+        {
             d.ui.window_mode = "compact".into();
         }
         if d.llm.profiles.is_empty() {
@@ -266,6 +269,13 @@ impl SettingsUi {
         }
         d.voice.stt_vocabulary = seen_vocab;
         d.audio.wake_engine = wake_train::normalize_wake_engine(&d.audio.wake_engine).to_string();
+        // Post-wake phrase verification mode: strict (recommended default),
+        // lenient or off; anything unknown (or blank) falls back to strict.
+        d.audio.wake_verify = match d.audio.wake_verify.trim().to_ascii_lowercase().as_str() {
+            "lenient" => "lenient".into(),
+            "off" => "off".into(),
+            _ => "strict".into(),
+        };
         d.audio.wake_kws_threshold = if d.audio.wake_kws_threshold.is_finite() {
             d.audio.wake_kws_threshold.clamp(0.05, 0.8)
         } else {
@@ -815,16 +825,23 @@ fn appearance_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
 
             // Startup window mode.
             widgets::form_label(ui, theme, ctx.t("set_window_mode"), "");
-            let mode_label = if state.draft.ui.window_mode == "full" {
-                ctx.t("mode_full")
-            } else {
-                ctx.t("mode_compact")
+            let mode_label = match state.draft.ui.window_mode.as_str() {
+                "full" => ctx.t("mode_full"),
+                "orb" => ctx.t("mode_orb"),
+                _ => ctx.t("mode_compact"),
             };
             widgets::combo(ui, theme, "set_window_mode", 250.0, mode_label, |ui| {
                 ui.selectable_value(
                     &mut state.draft.ui.window_mode,
                     "compact".to_string(),
                     RichText::new(ctx.t("mode_compact"))
+                        .size(12.5)
+                        .color(theme.text),
+                );
+                ui.selectable_value(
+                    &mut state.draft.ui.window_mode,
+                    "orb".to_string(),
+                    RichText::new(ctx.t("mode_orb"))
                         .size(12.5)
                         .color(theme.text),
                 );
@@ -924,6 +941,50 @@ fn appearance_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                         .suffix(" px"),
                 );
             });
+            ui.end_row();
+
+            // Orb overlay: pin (no auto-hide).
+            widgets::form_label(ui, theme, ctx.t("set_orb_pin"), ctx.t("set_orb_pin_hint"));
+            check_with_hint(
+                ui,
+                theme,
+                &mut state.draft.ui.orb_pin,
+                ctx.t("enabled"),
+                ctx.t("set_orb_pin_hint"),
+            );
+            ui.end_row();
+
+            // Orb overlay: auto-hide after idle.
+            widgets::form_label(
+                ui,
+                theme,
+                ctx.t("set_orb_auto_hide"),
+                ctx.t("set_orb_auto_hide_hint"),
+            );
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Slider::new(&mut state.draft.ui.orb_auto_hide_ms, 0..=30_000)
+                        .step_by(1000.0)
+                        .fixed_decimals(0)
+                        .suffix(" ms"),
+                );
+            });
+            ui.end_row();
+
+            // Orb/overlay: reduced motion.
+            widgets::form_label(
+                ui,
+                theme,
+                ctx.t("set_reduced_motion"),
+                ctx.t("set_reduced_motion_hint"),
+            );
+            check_with_hint(
+                ui,
+                theme,
+                &mut state.draft.overlay.reduced_motion,
+                ctx.t("enabled"),
+                ctx.t("set_reduced_motion_hint"),
+            );
             ui.end_row();
         });
         ui.add_space(4.0);
@@ -2261,6 +2322,35 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 );
                 ui.end_row();
 
+                // Post-wake phrase verification: strict (default/recommended),
+                // lenient, or off (legacy; can accept random speech).
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_wake_verify"),
+                    ctx.t("set_wake_verify_hint"),
+                );
+                let verify_mode = state.draft.audio.wake_verify.trim().to_ascii_lowercase();
+                let verify_label = match verify_mode.as_str() {
+                    "lenient" => ctx.t("set_wake_verify_lenient"),
+                    "off" => ctx.t("set_wake_verify_off"),
+                    _ => ctx.t("set_wake_verify_strict"),
+                };
+                widgets::combo(ui, theme, "set_wake_verify", 340.0, verify_label, |ui| {
+                    for (value, key) in [
+                        ("strict", "set_wake_verify_strict"),
+                        ("lenient", "set_wake_verify_lenient"),
+                        ("off", "set_wake_verify_off"),
+                    ] {
+                        ui.selectable_value(
+                            &mut state.draft.audio.wake_verify,
+                            value.to_string(),
+                            RichText::new(ctx.t(key)).size(12.5).color(theme.text),
+                        );
+                    }
+                });
+                ui.end_row();
+
                 widgets::form_label(ui, theme, ctx.t("set_wake_phrase"), "");
                 text_field(
                     ui,
@@ -2322,6 +2412,24 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 );
                 ui.end_row();
             });
+            // Show the verification explanation inline (not only as the row's
+            // hover tooltip), then a warning banner when verification is off.
+            hint_text(ui, theme, ctx.t("set_wake_verify_hint"));
+            if state
+                .draft
+                .audio
+                .wake_verify
+                .trim()
+                .eq_ignore_ascii_case("off")
+            {
+                ui.add_space(4.0);
+                widgets::banner(
+                    ui,
+                    theme,
+                    ctx.t("set_wake_verify_off_warn"),
+                    widgets::BannerKind::Warn,
+                );
+            }
             hint_text(ui, theme, ctx.t("set_wake_note"));
 
             // Personal wake-word training lives right after the Audio & wake
@@ -2412,6 +2520,20 @@ fn permissions_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                     "perm_jobs",
                     ctx.t("perm_jobs"),
                     &mut state.draft.permissions.jobs,
+                );
+                perm_row(
+                    ui,
+                    ctx,
+                    "perm_overlay",
+                    ctx.t("perm_overlay"),
+                    &mut state.draft.permissions.overlay,
+                );
+                perm_row(
+                    ui,
+                    ctx,
+                    "perm_inbox",
+                    ctx.t("perm_inbox"),
+                    &mut state.draft.permissions.inbox,
                 );
             });
         },
@@ -3328,5 +3450,65 @@ mod tests {
             crate::i18n::t(crate::i18n::Lang::Id, "set_wake_engine_custom"),
             "Custom (model pribadi)"
         );
+    }
+
+    #[test]
+    fn normalize_wake_verify_accepts_strict_lenient_off_and_falls_back() {
+        let mut s = SettingsUi::new(&Config::default());
+        assert_eq!(s.draft.audio.wake_verify, "strict");
+
+        s.draft.audio.wake_verify = " Lenient ".into();
+        s.normalize();
+        assert_eq!(s.draft.audio.wake_verify, "lenient");
+
+        s.draft.audio.wake_verify = "OFF".into();
+        s.normalize();
+        assert_eq!(s.draft.audio.wake_verify, "off");
+
+        s.draft.audio.wake_verify = "strict".into();
+        s.normalize();
+        assert_eq!(s.draft.audio.wake_verify, "strict");
+
+        for bogus in ["", "nope", "strictish", "on"] {
+            s.draft.audio.wake_verify = bogus.into();
+            s.normalize();
+            assert_eq!(s.draft.audio.wake_verify, "strict", "input {bogus:?}");
+        }
+    }
+
+    #[test]
+    fn wake_verify_keys_exist_in_en_and_id() {
+        for key in [
+            "set_wake_verify",
+            "set_wake_verify_strict",
+            "set_wake_verify_lenient",
+            "set_wake_verify_off",
+            "set_wake_verify_hint",
+            "set_wake_verify_off_warn",
+        ] {
+            assert!(
+                !crate::i18n::t(crate::i18n::Lang::En, key).is_empty(),
+                "missing EN translation for {key}"
+            );
+            assert!(
+                !crate::i18n::t(crate::i18n::Lang::Id, key).is_empty(),
+                "missing ID translation for {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn synthetic_negatives_default_on_and_follow_config() {
+        // Defaults: config.wake_synthetic_neg = true and the wizard checkbox on.
+        let s = SettingsUi::new(&Config::default());
+        assert!(s.draft.audio.wake_synthetic_neg);
+        assert!(s.wake_train_synthetic);
+
+        // Reloading a config with the default off turns the checkbox off too.
+        let mut cfg = Config::default();
+        cfg.audio.wake_synthetic_neg = false;
+        let mut s = SettingsUi::new(&cfg);
+        s.sync_aux();
+        assert!(!s.wake_train_synthetic);
     }
 }

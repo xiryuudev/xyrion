@@ -20,11 +20,13 @@
 //! touched here is `shared.level` (the orb amplitude), together with reading `cancel`.
 
 use crate::config::{AppPaths, AudioConfig, VoiceConfig};
-use crate::state::{with_shared, AssistantState, BackendMsg, BackendTx, Shared, VoiceOption};
+use crate::state::{
+    with_shared, ActivityKind, AssistantState, BackendMsg, BackendTx, Shared, VoiceOption,
+};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, FromSample, Host, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, Read, Write};
@@ -5540,6 +5542,659 @@ pub(crate) fn speech_ms_above(samples: &[f32], threshold: f32) -> u32 {
     ms
 }
 
+// ---------------------------------------------------------------------------
+// Wake capture ring buffer, helper detection parsing, clip saving, wake log
+// ---------------------------------------------------------------------------
+
+/// Default length of the wake capture ring buffer (seconds of 16 kHz mono audio).
+pub const WAKE_RING_DEFAULT_SECONDS: f32 = 15.0;
+/// Trailing seconds saved by manual "wrong"/"miss" actions (capped by the ring).
+pub const WAKE_SAVE_CLIP_SECONDS: f32 = 10.0;
+/// Manual "wrong" pauses wake listening for this long (plan §3.6).
+pub const WAKE_WRONG_PAUSE_SECONDS: u64 = 60;
+/// Max lines kept in `logs/wake.jsonl`.
+const WAKE_LOG_MAX_LINES: usize = 2000;
+/// When over the cap, trim the log to this many newest lines.
+const WAKE_LOG_TRIM_TO: usize = 1500;
+/// File size threshold above which the log line count is checked (the check is
+/// cheap and events are rare, so the log never exceeds `WAKE_LOG_MAX_LINES`).
+const WAKE_LOG_CHECK_BYTES: u64 = 64 * 1024;
+
+/// One detection reported by a wake helper (`wake_custom.py` / `wake_kws.py`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HelperDetection {
+    /// KWS label (`HEY_XIRYUU`) or `"WAKE"` for the custom-model helper.
+    pub label: String,
+    /// Model score (0 for legacy `DETECTED` lines without numbers).
+    pub score: f32,
+    /// Trailing window RMS (0 when the helper did not report it).
+    pub rms: f32,
+    /// Energy-gate result reported by the helper (`true` for legacy lines).
+    pub gate: bool,
+}
+
+/// Parse a wake helper stdout line. Handles:
+/// * `DETECTED WAKE <score> <rms> <energy_gate_ok>` (v0.10 custom helper)
+/// * `DETECTED WAKE` (legacy custom helper, no numbers -> score=0, rms=0, gate=true)
+/// * `DETECTED <LABEL>` (sherpa KWS helper)
+/// * `READY`, `SCORE ...`, debug/other lines -> `None`
+///
+/// Malformed numeric fields fall back to `0.0`/gate-ok instead of failing, so a
+/// truncated line never suppresses a real detection.
+pub fn parse_helper_detection(line: &str) -> Option<HelperDetection> {
+    let rest = line.trim().strip_prefix("DETECTED ")?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut toks = rest.split_whitespace();
+    let first = toks.next()?;
+    if first == "WAKE" {
+        let num = |tok: Option<&str>| -> f32 {
+            tok.and_then(|t| t.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+                .max(0.0)
+        };
+        let score = num(toks.next());
+        let rms = num(toks.next());
+        let gate = match toks.next() {
+            Some("0") | Some("false") | Some("False") | Some("FALSE") | Some("no") | Some("NO") => {
+                false
+            }
+            _ => true,
+        };
+        Some(HelperDetection {
+            label: "WAKE".into(),
+            score,
+            rms,
+            gate,
+        })
+    } else {
+        Some(HelperDetection {
+            label: first.to_string(),
+            score: 0.0,
+            rms: 0.0,
+            gate: true,
+        })
+    }
+}
+
+/// Fixed-capacity mono 16 kHz wake audio ring buffer, plus the most recent
+/// detection metadata (used by the manual "wrong" capture). Thread-safe and
+/// bounded: old audio is dropped as new audio arrives, so it can never grow
+/// without limit even if the consumer stalls.
+pub struct WakeRing {
+    samples: Mutex<VecDeque<f32>>,
+    cap: std::sync::atomic::AtomicUsize,
+    last_detection: Mutex<Option<(Instant, HelperDetection)>>,
+}
+
+fn ring_capacity(seconds: f32) -> usize {
+    let s = if seconds.is_finite() {
+        seconds.clamp(1.0, 60.0)
+    } else {
+        WAKE_RING_DEFAULT_SECONDS
+    };
+    ((s * TARGET_SAMPLE_RATE as f32).round() as usize).max(1)
+}
+
+impl WakeRing {
+    pub fn new(seconds: f32) -> Self {
+        let cap = ring_capacity(seconds);
+        Self {
+            samples: Mutex::new(VecDeque::with_capacity(cap.min(16_000 * 20))),
+            cap: std::sync::atomic::AtomicUsize::new(cap),
+            last_detection: Mutex::new(None),
+        }
+    }
+
+    /// Current capacity in samples.
+    pub fn capacity(&self) -> usize {
+        self.cap.load(Ordering::Relaxed)
+    }
+
+    /// Current capacity in seconds.
+    pub fn capacity_seconds(&self) -> f32 {
+        self.capacity() as f32 / TARGET_SAMPLE_RATE as f32
+    }
+
+    /// Update the configured ring length; shrinking drops the oldest audio.
+    pub fn set_seconds(&self, seconds: f32) {
+        let cap = ring_capacity(seconds);
+        self.cap.store(cap, Ordering::Relaxed);
+        let mut guard = self.samples.lock().unwrap_or_else(|p| p.into_inner());
+        while guard.len() > cap {
+            guard.pop_front();
+        }
+    }
+
+    /// Append mono 16 kHz samples, keeping only the newest `capacity` samples.
+    pub fn push(&self, mono_16k: &[f32]) {
+        if mono_16k.is_empty() {
+            return;
+        }
+        let cap = self.capacity().max(1);
+        let mut guard = self.samples.lock().unwrap_or_else(|p| p.into_inner());
+        let incoming = if mono_16k.len() >= cap {
+            &mono_16k[mono_16k.len() - cap..]
+        } else {
+            mono_16k
+        };
+        let overflow = (guard.len() + incoming.len()).saturating_sub(cap);
+        let drop_n = overflow.min(guard.len());
+        if drop_n > 0 {
+            guard.drain(0..drop_n);
+        }
+        guard.extend(incoming.iter().copied());
+        while guard.len() > cap {
+            guard.pop_front();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Copy the newest `n` samples (or fewer when the ring holds less).
+    pub fn snapshot_last(&self, n: usize) -> Vec<f32> {
+        let guard = self.samples.lock().unwrap_or_else(|p| p.into_inner());
+        let n = n.min(guard.len());
+        guard.iter().skip(guard.len() - n).copied().collect()
+    }
+
+    /// Copy the newest `seconds` of audio (capped by the ring).
+    pub fn snapshot_seconds(&self, seconds: f32) -> Vec<f32> {
+        let secs = if seconds.is_finite() {
+            seconds.max(0.0)
+        } else {
+            0.0
+        };
+        let n = (secs * TARGET_SAMPLE_RATE as f32).round() as usize;
+        self.snapshot_last(n)
+    }
+
+    pub fn note_detection(&self, det: HelperDetection) {
+        *self
+            .last_detection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), det));
+    }
+
+    pub fn recent_detection(&self, max_age: Duration) -> Option<HelperDetection> {
+        let guard = self
+            .last_detection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() <= max_age)
+            .map(|(_, det)| det.clone())
+    }
+}
+
+fn round3(v: f32) -> f64 {
+    ((v as f64) * 1000.0).round() / 1000.0
+}
+
+fn local_stamp(compact: bool) -> String {
+    if compact {
+        chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
+    } else {
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    }
+}
+
+fn wake_tmp_path(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("wake");
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(
+        ".{file}.tmp-{}-{}-{n}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ))
+}
+
+/// Write a 16 kHz mono 16-bit WAV atomically (temp file in the same directory,
+/// then rename) so readers never observe a half-written file.
+pub fn write_wake_wav_atomic(path: &Path, samples: &[f32]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let tmp = wake_tmp_path(path);
+    if let Err(e) = crate::wake_train::write_wav_16k(&tmp, samples) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn write_wake_json_atomic(path: &Path, value: &serde_json::Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let tmp = wake_tmp_path(path);
+    let body = serde_json::to_string_pretty(value).map_err(|e| format!("json: {e}"))?;
+    if let Err(e) = fs::write(&tmp, body.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// Decode a WAV file to mono 16 kHz `f32` samples (resampling when needed).
+pub fn read_wav_16k_mono(path: &Path) -> Result<Vec<f32>, String> {
+    let (mono, rate) = decode_wav_mono(path)?;
+    if rate == TARGET_SAMPLE_RATE {
+        Ok(mono)
+    } else {
+        Ok(resample_audio(&mono, rate, TARGET_SAMPLE_RATE))
+    }
+}
+
+/// `<data>/logs/wake.jsonl` — one JSON object per line (detections,
+/// verifications, saved clips). Trimmed to `WAKE_LOG_MAX_LINES` lines.
+pub fn wake_log_file(paths: &AppPaths) -> PathBuf {
+    paths.data_dir.join("logs").join("wake.jsonl")
+}
+
+fn trim_wake_log(path: &Path) -> Option<usize> {
+    let raw = fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() <= WAKE_LOG_MAX_LINES {
+        return None;
+    }
+    let keep = &lines[lines.len() - WAKE_LOG_TRIM_TO..];
+    let content = format!("{}\n", keep.join("\n"));
+    let tmp = wake_tmp_path(path);
+    fs::write(&tmp, content.as_bytes()).ok()?;
+    fs::rename(&tmp, path).ok()?;
+    Some(keep.len())
+}
+
+/// Append one event to `logs/wake.jsonl`. Adds `at` (local time) when absent,
+/// rotates the file to at most `WAKE_LOG_MAX_LINES` lines, and never panics or
+/// fails the caller (logging is best-effort).
+pub fn log_wake_event(paths: &AppPaths, event: serde_json::Value) {
+    let path = wake_log_file(paths);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let line = match event {
+        serde_json::Value::Object(mut map) => {
+            map.entry("at")
+                .or_insert_with(|| serde_json::json!(local_stamp(false)));
+            serde_json::Value::Object(map)
+        }
+        other => serde_json::json!({"event": "raw", "value": other, "at": local_stamp(false)}),
+    };
+    let line = serde_json::to_string(&line).unwrap_or_default();
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "{line}");
+    }
+    let too_big = fs::metadata(&path)
+        .map(|m| m.len() > WAKE_LOG_CHECK_BYTES)
+        .unwrap_or(false);
+    if too_big {
+        let _ = trim_wake_log(&path);
+    }
+}
+
+/// Read the last `n` raw lines of `logs/wake.jsonl` (oldest first).
+pub fn tail_wake_log(paths: &AppPaths, n: usize) -> Vec<String> {
+    let n = n.max(1);
+    let raw = match fs::read_to_string(wake_log_file(paths)) {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..].iter().map(|l| l.to_string()).collect()
+}
+
+// ───────────────────────────── training paths ────────────────────────────────
+
+pub fn wake_training_root(paths: &AppPaths) -> PathBuf {
+    paths.data_dir.join("wake-training")
+}
+
+pub fn wake_hard_negatives_dir(paths: &AppPaths) -> PathBuf {
+    wake_training_root(paths).join("hard-negatives")
+}
+
+pub fn wake_near_miss_dir(paths: &AppPaths) -> PathBuf {
+    wake_training_root(paths).join("near-miss")
+}
+
+pub fn wake_pending_dir(paths: &AppPaths) -> PathBuf {
+    paths.data_dir.join("wake-pending")
+}
+
+/// Pending pre-roll WAV consumed by the backend worker after a detection.
+pub fn wake_pending_preroll_path(paths: &AppPaths) -> PathBuf {
+    wake_pending_dir(paths).join("pre.wav")
+}
+
+/// Sidecar metadata for the pending pre-roll (detection score/rms/gate/engine).
+pub fn wake_pending_meta_path(paths: &AppPaths) -> PathBuf {
+    wake_pending_dir(paths).join("pre.json")
+}
+
+/// Write the pre-roll snapshot (`wake_pre_roll_ms` of audio before the trigger)
+/// atomically so the worker can read it after `WakeDetected`.
+pub fn write_wake_preroll(paths: &AppPaths, samples: &[f32]) -> Result<PathBuf, String> {
+    let path = wake_pending_preroll_path(paths);
+    write_wake_wav_atomic(&path, samples)?;
+    Ok(path)
+}
+
+pub fn write_wake_preroll_meta(paths: &AppPaths, meta: &serde_json::Value) -> Result<(), String> {
+    write_wake_json_atomic(&wake_pending_meta_path(paths), meta)
+}
+
+/// Pending wake audio + detection metadata read by the worker.
+#[derive(Clone, Debug, Default)]
+pub struct PendingWake {
+    /// Pre-roll audio (16 kHz mono f32); empty when the file was missing/corrupt.
+    pub samples: Vec<f32>,
+    /// Detection metadata (`score`, `rms`, `gate`, `engine`, `at`), when written.
+    pub meta: Option<serde_json::Value>,
+}
+
+/// Read and consume the pending pre-roll + sidecar. Both files are removed so a
+/// stale trigger can never leak into a later turn; returns `None` when no
+/// pending WAV exists.
+pub fn take_pending_wake(paths: &AppPaths) -> Option<PendingWake> {
+    let wav_path = wake_pending_preroll_path(paths);
+    let meta_path = wake_pending_meta_path(paths);
+    let meta = fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    let _ = fs::remove_file(&meta_path);
+    if !wav_path.is_file() {
+        return None;
+    }
+    let samples = read_wav_16k_mono(&wav_path);
+    let _ = fs::remove_file(&wav_path);
+    match samples {
+        Ok(samples) => Some(PendingWake { samples, meta }),
+        Err(e) => {
+            log_wake_event(
+                paths,
+                serde_json::json!({"event": "preroll_read_error", "error": e}),
+            );
+            Some(PendingWake {
+                samples: Vec::new(),
+                meta,
+            })
+        }
+    }
+}
+
+/// Discard any pending pre-roll (used when a detection is ignored as busy).
+pub fn clear_pending_wake(paths: &AppPaths) {
+    let _ = fs::remove_file(wake_pending_preroll_path(paths));
+    let _ = fs::remove_file(wake_pending_meta_path(paths));
+}
+
+/// Save a wake clip under `<data>/wake-training/`:
+/// * `kind == "miss"` -> `near-miss/<prefix>-<ts>.wav` (+ `.json`)
+/// * anything else (`"wrong"` / `"false"`) -> `hard-negatives/<prefix>-<ts>.wav`
+///
+/// Both files are written atomically (tmp -> rename). `duration_s` and `file`
+/// are added to the metadata when absent. Returns `(wav_path, json_path)`.
+pub fn save_wake_clip(
+    paths: &AppPaths,
+    kind: &str,
+    prefix: &str,
+    samples: &[f32],
+    meta: &serde_json::Value,
+) -> Result<(PathBuf, PathBuf), String> {
+    let kind = kind.trim().to_ascii_lowercase();
+    let dir = if kind == "miss" {
+        wake_near_miss_dir(paths)
+    } else {
+        wake_hard_negatives_dir(paths)
+    };
+    fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let ts = local_stamp(true);
+    let prefix = if prefix.trim().is_empty() {
+        "clip"
+    } else {
+        prefix.trim()
+    };
+    let mut n = 1u32;
+    let (wav_path, json_path) = loop {
+        let stem = if n == 1 {
+            format!("{prefix}-{ts}")
+        } else {
+            format!("{prefix}-{ts}-{n}")
+        };
+        let wav = dir.join(format!("{stem}.wav"));
+        let json = dir.join(format!("{stem}.json"));
+        if !wav.exists() && !json.exists() {
+            break (wav, json);
+        }
+        n += 1;
+        if n > 999 {
+            return Err("terlalu banyak klip dengan timestamp yang sama".into());
+        }
+    };
+    write_wake_wav_atomic(&wav_path, samples)?;
+    let mut map = match meta {
+        serde_json::Value::Object(m) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    map.entry("file")
+        .or_insert_with(|| serde_json::json!(wav_path.display().to_string()));
+    map.entry("duration_s").or_insert_with(|| {
+        serde_json::json!(
+            (samples.len() as f64 / TARGET_SAMPLE_RATE as f64 * 1000.0).round() / 1000.0
+        )
+    });
+    write_wake_json_atomic(&json_path, &serde_json::Value::Object(map))?;
+    Ok((wav_path, json_path))
+}
+
+/// Handle a pending `SharedState.wake_save_request` ("Salah deteksi" / "Tadi
+/// aku panggil") on the wake listener thread. Works while idle without any
+/// detection: snapshots the last `WAKE_SAVE_CLIP_SECONDS` (capped by the ring)
+/// and saves WAV + JSON atomically, then shows an Activity entry + toast and
+/// logs `saved_wrong` / `saved_miss`. Returns `true` when a request was
+/// consumed.
+pub fn handle_wake_save_request(
+    shared: &Shared,
+    paths: &AppPaths,
+    ring: &WakeRing,
+    phrase: &str,
+) -> bool {
+    let req = {
+        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        s.wake_save_request.take()
+    };
+    let Some(req) = req else {
+        return false;
+    };
+    let kind = req.kind.trim().to_ascii_lowercase();
+    let is_wrong = kind == "wrong";
+    let is_miss = kind == "miss";
+    if !is_wrong && !is_miss {
+        log_wake_event(
+            paths,
+            serde_json::json!({"event": "saved_skipped", "reason": "unknown_kind", "kind": kind}),
+        );
+        crate::state::with_shared(shared, |s| {
+            s.toast(format!("Jenis klip wake tidak dikenal: {kind}"), true);
+        });
+        return true;
+    }
+    let note = req.note.trim().to_string();
+    let at = local_stamp(false);
+    let secs = WAKE_SAVE_CLIP_SECONDS.min(ring.capacity_seconds());
+    let samples = ring.snapshot_seconds(secs);
+    if samples.len() < 1_600 {
+        log_wake_event(
+            paths,
+            serde_json::json!({
+                "event": "saved_skipped",
+                "reason": "ring_empty",
+                "kind": kind,
+                "samples": samples.len(),
+            }),
+        );
+        crate::state::with_shared(shared, |s| {
+            s.toast(
+                "Belum ada audio wake di ring buffer — klip tidak disimpan.",
+                true,
+            );
+            s.add_activity(
+                ActivityKind::Wake,
+                "Klip wake gagal disimpan",
+                format!("ring buffer kosong ({} sampel)", samples.len()),
+                Some(format!(
+                    "jenis: {kind}\ncatatan: {}\nWake listener mungkin belum aktif atau wake nonaktif.",
+                    if note.is_empty() { "-" } else { note.as_str() }
+                )),
+                false,
+            );
+        });
+        return true;
+    }
+    let duration_s = (samples.len() as f64 / TARGET_SAMPLE_RATE as f64 * 1000.0).round() / 1000.0;
+    let mut meta = serde_json::Map::new();
+    meta.insert("kind".into(), serde_json::json!(kind));
+    meta.insert("note".into(), serde_json::json!(note));
+    meta.insert("phrase".into(), serde_json::json!(phrase));
+    meta.insert("at".into(), serde_json::json!(at));
+    meta.insert("duration_s".into(), serde_json::json!(duration_s));
+    meta.insert("source".into(), serde_json::json!("manual"));
+    if is_wrong {
+        if let Some(det) = ring.recent_detection(Duration::from_secs(120)) {
+            if det.score > 0.0 || det.rms > 0.0 {
+                meta.insert("score".into(), serde_json::json!(round3(det.score)));
+                meta.insert("rms".into(), serde_json::json!(round3(det.rms)));
+                meta.insert("gate".into(), serde_json::json!(det.gate));
+            }
+        }
+    }
+    let prefix = if is_wrong { "wrong" } else { "miss" };
+    let saved = if !req.out_path.trim().is_empty() {
+        // Explicit target path (tests / advanced callers): `<out>.wav` + `<out>.json`.
+        let wav_path = crate::config::expand_tilde(req.out_path.trim());
+        let json_path = wav_path.with_extension("json");
+        (|| -> Result<(PathBuf, PathBuf), String> {
+            write_wake_wav_atomic(&wav_path, &samples)?;
+            let mut map = meta.clone();
+            map.insert(
+                "file".into(),
+                serde_json::json!(wav_path.display().to_string()),
+            );
+            map.insert("duration_s".into(), serde_json::json!(duration_s));
+            write_wake_json_atomic(&json_path, &serde_json::Value::Object(map))?;
+            Ok((wav_path, json_path))
+        })()
+    } else {
+        save_wake_clip(
+            paths,
+            &kind,
+            prefix,
+            &samples,
+            &serde_json::Value::Object(meta),
+        )
+    };
+    match saved {
+        Ok((wav_path, json_path)) => {
+            let wav_str = wav_path.display().to_string();
+            let json_str = json_path.display().to_string();
+            let (title, toast, event) = if is_wrong {
+                (
+                    "Klip salah deteksi disimpan",
+                    "Klip salah deteksi disimpan",
+                    "saved_wrong",
+                )
+            } else {
+                (
+                    "Klip panggilan terlewat disimpan",
+                    "Klip panggilan terlewat disimpan",
+                    "saved_miss",
+                )
+            };
+            let mut log = serde_json::Map::new();
+            log.insert("event".into(), serde_json::json!(event));
+            log.insert("file".into(), serde_json::json!(wav_str));
+            log.insert("meta".into(), serde_json::json!(json_str));
+            log.insert("duration_s".into(), serde_json::json!(duration_s));
+            log.insert("note".into(), serde_json::json!(note));
+            log.insert("kind".into(), serde_json::json!(kind));
+            if is_wrong {
+                log.insert(
+                    "paused_s".into(),
+                    serde_json::json!(WAKE_WRONG_PAUSE_SECONDS),
+                );
+            }
+            log_wake_event(paths, serde_json::Value::Object(log));
+            crate::state::with_shared(shared, |s| {
+                let mut detail = format!(
+                    "jenis: {kind}\nfile: {wav_str}\nmetadata: {json_str}\ndurasi: {duration_s:.2} dtk\nfrasa: \"{phrase}\""
+                );
+                if !note.is_empty() {
+                    detail.push_str(&format!("\ncatatan: {note}"));
+                }
+                if is_wrong {
+                    s.wake_paused_until =
+                        Some(Instant::now() + Duration::from_secs(WAKE_WRONG_PAUSE_SECONDS));
+                    detail.push_str(&format!(
+                        "\nwake dijeda {} dtk agar tidak terpicu berulang",
+                        WAKE_WRONG_PAUSE_SECONDS
+                    ));
+                }
+                s.add_activity(
+                    ActivityKind::Wake,
+                    title,
+                    format!("{duration_s:.1} dtk"),
+                    Some(detail),
+                    true,
+                );
+                s.toast(toast, false);
+            });
+        }
+        Err(e) => {
+            log_wake_event(
+                paths,
+                serde_json::json!({"event": "save_error", "kind": kind, "error": e}),
+            );
+            crate::state::with_shared(shared, |s| {
+                s.toast(format!("Gagal menyimpan klip wake: {e}"), true);
+                s.add_activity(
+                    ActivityKind::Error,
+                    "Klip wake gagal disimpan",
+                    crate::backend::truncate_exact(&e, 140),
+                    Some(e.clone()),
+                    false,
+                );
+            });
+        }
+    }
+    true
+}
+
 pub fn matches_wake_phrase(transcript: &str, phrase: &str, threshold: f32) -> bool {
     let p = wake_words(phrase);
     let t = wake_words(transcript);
@@ -5665,7 +6320,126 @@ fn transcribe_wake_model(model_path: &Path, samples: &[f32]) -> Result<String, S
         .join(" "))
 }
 
-fn capture_wake_segment(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f32>, String> {
+/// Candidate model names for wake verification, requested first then
+/// fallbacks: `base` (default) -> `base`, `tiny`; `small` -> `small`, `base`,
+/// `tiny`; `tiny` -> `tiny`; anything else is treated as an explicit path/name.
+fn verify_model_names(requested: &str) -> Vec<String> {
+    let r = requested.trim();
+    let lower = r.to_ascii_lowercase();
+    let base = lower.trim_end_matches(".bin");
+    let is_name = matches!(
+        base,
+        "tiny"
+            | "base"
+            | "small"
+            | "medium"
+            | "large"
+            | "large-v3"
+            | "tiny.en"
+            | "base.en"
+            | "small.en"
+    );
+    if is_name {
+        let mut out = vec![base.to_string()];
+        match base {
+            "tiny" => {}
+            "base" => out.push("tiny".into()),
+            "small" => {
+                out.push("base".into());
+                out.push("tiny".into());
+            }
+            _ => {
+                out.push("base".into());
+                out.push("tiny".into());
+            }
+        }
+        out
+    } else if !r.is_empty() {
+        vec![r.to_string()]
+    } else {
+        vec!["base".into(), "tiny".into()]
+    }
+}
+
+/// Resolve existing local Whisper models for wake verification, in fallback
+/// order. Looks in `<data>/models/whisper/` and `<data>/models/` for
+/// `ggml-<name>-q5_1.bin` / `ggml-<name>.bin` (the repo's real layout keeps
+/// `ggml-base-q5_1.bin`, `ggml-tiny-q5_1.bin` directly under `models/`).
+pub fn wake_verify_model_paths(paths: &AppPaths, requested: &str) -> Vec<(String, PathBuf)> {
+    let models = paths.models_dir();
+    let whisper_dir = models.join("whisper");
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for name in verify_model_names(requested) {
+        let candidates: Vec<(String, PathBuf)> = if name.contains('/') || name.starts_with('~') {
+            let p = crate::config::expand_tilde(&name);
+            let label = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("custom")
+                .to_string();
+            vec![(label, p)]
+        } else if name.ends_with(".bin") {
+            vec![(name.clone(), models.join(&name))]
+        } else {
+            vec![
+                (
+                    name.clone(),
+                    whisper_dir.join(format!("ggml-{name}-q5_1.bin")),
+                ),
+                (name.clone(), models.join(format!("ggml-{name}-q5_1.bin"))),
+                (name.clone(), whisper_dir.join(format!("ggml-{name}.bin"))),
+                (name.clone(), models.join(format!("ggml-{name}.bin"))),
+            ]
+        };
+        for (label, cand) in candidates {
+            if cand.is_file() {
+                if !out.iter().any(|(_, p)| p == &cand) {
+                    out.push((label, cand));
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Local-only Whisper verification of pre-roll + command audio. Tries the
+/// configured `wake_verify_model` (default `base`), falling back to `tiny` when
+/// base is missing or fails to load. NEVER uses cloud/OpenAI STT.
+/// Returns `(transcript, model_label)`.
+pub fn verify_wake_local(
+    paths: &AppPaths,
+    audio: &AudioConfig,
+    samples: &[f32],
+) -> Result<(String, String), String> {
+    let candidates = wake_verify_model_paths(paths, &audio.wake_verify_model);
+    if candidates.is_empty() {
+        return Err(format!(
+            "model verifikasi Whisper '{}' tidak ditemukan di {} (butuh ggml-base-q5_1.bin atau ggml-tiny-q5_1.bin)",
+            audio.wake_verify_model.trim(),
+            paths.models_dir().display()
+        ));
+    }
+    let mut errors: Vec<String> = Vec::new();
+    for (name, model_path) in candidates {
+        match transcribe_wake_model(&model_path, samples) {
+            Ok(text) => return Ok((text, name)),
+            Err(e) => errors.push(format!("{name} ({}): {e}", model_path.display())),
+        }
+    }
+    Err(format!(
+        "verifikasi Whisper lokal gagal: {}",
+        errors.join("; ")
+    ))
+}
+
+fn capture_wake_segment(
+    shared: &Shared,
+    audio: &AudioConfig,
+    paths: &AppPaths,
+    ring: &WakeRing,
+    phrase: &str,
+) -> Result<Vec<f32>, String> {
     let host = cpal::default_host();
     let device = select_input_device(&host, &audio.input_device)?;
     let supported = device
@@ -5731,6 +6505,14 @@ fn capture_wake_segment(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f32>
             let total = guard.len();
             let start = processed.min(total);
             let got_new = total > start;
+            // Keep the ring buffer filled with the live mic stream (including
+            // waiting-for-speech ambient audio) so pre-roll snapshots and manual
+            // wrong/miss saves work even without a detection.
+            if got_new {
+                let mono = downmix_interleaved(&guard[start..total], channels);
+                let mono_16k = resample_audio(&mono, input_rate, TARGET_SAMPLE_RATE);
+                ring.push(&mono_16k);
+            }
             (
                 rms_interleaved(&guard[start..total], channels),
                 total,
@@ -5738,6 +6520,7 @@ fn capture_wake_segment(shared: &Shared, audio: &AudioConfig) -> Result<Vec<f32>
             )
         };
         processed = total;
+        let _ = handle_wake_save_request(shared, paths, ring, phrase);
         let now = Instant::now();
         if got_new && rms > max_rms {
             max_rms = rms;
@@ -5882,6 +6665,9 @@ pub fn kws_keywords_for_phrase(phrase: &str) -> Option<Vec<String>> {
 }
 
 /// Extract the `@LABEL` part from a `DETECTED <label>` helper line.
+/// (Kept for the existing helper-line tests; runtime parsing goes through
+/// [`parse_helper_detection`].)
+#[allow(dead_code)]
 fn kws_detection_label(line: &str) -> Option<&str> {
     let label = line.trim().strip_prefix("DETECTED ")?.trim();
     if label.is_empty() {
@@ -6244,11 +7030,13 @@ impl KwsEngine {
         self.write_frame(&pcm)
     }
 
-    fn poll_detected(&mut self) -> Vec<String> {
+    /// Drain pending helper stdout lines; returns parsed detections. `READY`,
+    /// `SCORE`, debug and malformed lines are ignored.
+    fn poll_detected(&mut self) -> Vec<HelperDetection> {
         let mut out = Vec::new();
         while let Ok(line) = self.lines.try_recv() {
-            if let Some(label) = kws_detection_label(&line) {
-                out.push(label.to_string());
+            if let Some(det) = parse_helper_detection(&line) {
+                out.push(det);
             }
         }
         out
@@ -6270,7 +7058,10 @@ fn run_kws_session(
     shared: &Shared,
     engine: &mut KwsEngine,
     audio: &AudioConfig,
-) -> Result<bool, String> {
+    paths: &AppPaths,
+    ring: &WakeRing,
+    phrase: &str,
+) -> Result<Option<HelperDetection>, String> {
     engine.reset()?;
     let _ = engine.poll_detected();
     let host = cpal::default_host();
@@ -6318,8 +7109,9 @@ fn run_kws_session(
         };
         if !idle || !enabled || training {
             drop(stream);
-            return Ok(false);
+            return Ok(None);
         }
+        let _ = handle_wake_save_request(shared, paths, ring, phrase);
         if let Some(err) = stream_error
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -6332,13 +7124,13 @@ fn run_kws_session(
         if !hits.is_empty() {
             if wake_debug() {
                 eprintln!(
-                    "xyrion wake: KWS detected {:?} after {}ms",
+                    "xyrion wake: helper detected {:?} after {}ms",
                     hits,
                     started.elapsed().as_millis()
                 );
             }
             drop(stream);
-            return Ok(true);
+            return Ok(hits.into_iter().next());
         }
         let fresh = {
             let guard = interleaved.lock().unwrap_or_else(|p| p.into_inner());
@@ -6354,10 +7146,13 @@ fn run_kws_session(
         if !fresh.is_empty() {
             let mono = downmix_interleaved(&fresh, channels);
             let mono_16k = resample_audio(&mono, input_rate, TARGET_SAMPLE_RATE);
+            // Keep the ring buffer filled continuously while wake listening is
+            // active (including silence/fan audio) for pre-roll + manual capture.
+            ring.push(&mono_16k);
             if wake_debug() && last_log.elapsed() >= Duration::from_secs(5) {
                 last_log = Instant::now();
                 eprintln!(
-                    "xyrion wake: KWS still listening ({}ms, {} samples fed)",
+                    "xyrion wake: helper still listening ({}ms, {} samples fed)",
                     started.elapsed().as_millis(),
                     mono_16k.len()
                 );
@@ -6428,8 +7223,68 @@ fn choose_wake_engine(
 /// loop from re-firing within a few hundred milliseconds.
 const WAKE_REARM_COOLDOWN: Duration = Duration::from_millis(1800);
 
+/// Persist the pre-roll (last `wake_pre_roll_ms` before the trigger) + detection
+/// metadata BEFORE notifying the worker, then log the `detected` event.
+/// Written atomically (`tmp` -> rename) so the worker never reads a partial WAV.
+fn publish_wake_detection(
+    paths: &AppPaths,
+    ring: &WakeRing,
+    audio: &AudioConfig,
+    det: &HelperDetection,
+    engine: &str,
+) {
+    let pre_ms = audio.wake_pre_roll_ms.clamp(500, 10_000);
+    let pre_samples =
+        ring.snapshot_last(((pre_ms as f32 / 1000.0) * TARGET_SAMPLE_RATE as f32).round() as usize);
+    if let Err(e) = write_wake_preroll(paths, &pre_samples) {
+        log_wake_event(
+            paths,
+            serde_json::json!({"event": "preroll_error", "engine": engine, "error": e}),
+        );
+    }
+    let at = local_stamp(false);
+    let meta = serde_json::json!({
+        "score": round3(det.score),
+        "rms": round3(det.rms),
+        "gate": det.gate,
+        "engine": engine,
+        "at": at,
+        "pre_ms": pre_ms,
+        "pre_samples": pre_samples.len(),
+    });
+    if let Err(e) = write_wake_preroll_meta(paths, &meta) {
+        log_wake_event(
+            paths,
+            serde_json::json!({"event": "preroll_meta_error", "engine": engine, "error": e}),
+        );
+    }
+    let numeric = engine == "custom";
+    let threshold = if audio.wake_threshold.is_finite() {
+        audio.wake_threshold.clamp(0.1, 1.0)
+    } else {
+        0.5
+    };
+    let margin = if audio.wake_bypass_margin.is_finite() {
+        audio.wake_bypass_margin.clamp(0.0, 1.0)
+    } else {
+        0.10
+    };
+    let bypass = numeric && !det.gate && det.score >= threshold + margin;
+    let mut event = serde_json::Map::new();
+    event.insert("event".into(), serde_json::json!("detected"));
+    event.insert("engine".into(), serde_json::json!(engine));
+    event.insert("score".into(), serde_json::json!(round3(det.score)));
+    event.insert("rms".into(), serde_json::json!(round3(det.rms)));
+    event.insert("gate".into(), serde_json::json!(det.gate));
+    event.insert("bypass".into(), serde_json::json!(bypass));
+    event.insert("pre_ms".into(), serde_json::json!(pre_ms));
+    event.insert("pre_samples".into(), serde_json::json!(pre_samples.len()));
+    log_wake_event(paths, serde_json::Value::Object(event));
+}
+
 fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
     let mut warned = false;
+    let ring = WakeRing::new(WAKE_RING_DEFAULT_SECONDS);
     let mut kws: Option<KwsEngine> = None;
     let mut kws_mode: Option<WakeEngineChoice> = None;
     let mut kws_warned = false;
@@ -6458,6 +7313,19 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
                 s.config.voice.clone(),
             )
         };
+        ring.set_seconds(audio.wake_ring_seconds);
+        let phrase_now = {
+            let p = audio.wake_phrase.trim();
+            if p.is_empty() {
+                "Hei Xyrion".to_string()
+            } else {
+                p.to_string()
+            }
+        };
+        // One-shot "Salah deteksi" / "Tadi aku panggil" requests are handled on
+        // every iteration (including while idle and while a turn/pause is
+        // active) so the ring snapshot can be saved without a detection.
+        let _ = handle_wake_save_request(&shared, &paths, &ring, &phrase_now);
         if !enabled || !idle || training || wake_paused {
             // Release the helper while a turn/training/false-trigger pause is
             // active so it cannot latch stale audio or hold the microphone;
@@ -6566,12 +7434,18 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
                     kws = None;
                     kws_mode = None;
                 } else {
-                    match run_kws_session(&shared, engine, &audio) {
-                        Ok(true) => {
-                            // Send the wake event, drop the helper at once and
-                            // hold off re-arming for the cooldown so a false
-                            // trigger cannot fire again before the worker has
-                            // even started listening.
+                    let engine_name = if mode == WakeEngineChoice::Custom {
+                        "custom"
+                    } else {
+                        "kws"
+                    };
+                    match run_kws_session(&shared, engine, &audio, &paths, &ring, &phrase_now) {
+                        Ok(Some(det)) => {
+                            // Persist the pre-roll BEFORE notifying the worker;
+                            // the worker reads `<data>/wake-pending/pre.wav` when
+                            // the turn ends to verify the wake phrase.
+                            ring.note_detection(det.clone());
+                            publish_wake_detection(&paths, &ring, &audio, &det, engine_name);
                             let _ = tx.send(BackendMsg::WakeDetected);
                             kws = None;
                             kws_mode = None;
@@ -6579,7 +7453,7 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
                             std::thread::sleep(Duration::from_millis(120));
                             continue;
                         }
-                        Ok(false) => continue,
+                        Ok(None) => continue,
                         Err(e) => {
                             if mode == WakeEngineChoice::Custom {
                                 eprintln!(
@@ -6613,7 +7487,7 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
             continue;
         };
         warned = false;
-        match capture_wake_segment(&shared, &audio) {
+        match capture_wake_segment(&shared, &audio, &paths, &ring, &phrase_now) {
             Ok(samples) if !samples.is_empty() => {
                 let phrase = audio.wake_phrase.as_str();
                 let threshold = audio.wake_threshold;
@@ -6629,6 +7503,14 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
                             );
                         }
                         if matched {
+                            let det = HelperDetection {
+                                label: "WAKE".into(),
+                                score: 0.0,
+                                rms: 0.0,
+                                gate: true,
+                            };
+                            ring.note_detection(det.clone());
+                            publish_wake_detection(&paths, &ring, &audio, &det, "whisper");
                             let _ = tx.send(BackendMsg::WakeDetected);
                             std::thread::sleep(Duration::from_millis(300));
                         }
@@ -6888,5 +7770,492 @@ mod cloud_stt_and_kws_tests {
         assert_eq!(choose_wake_engine("whisper", true, true), Whisper);
         assert_eq!(choose_wake_engine(" AUTO ", true, false), Custom);
         assert_eq!(choose_wake_engine("", false, false), Whisper);
+    }
+}
+
+#[cfg(test)]
+mod wake_capture_tests {
+    use super::*;
+    use crate::config::{AppPaths, Config};
+    use crate::state::{new_shared, with_shared, WakeSaveRequest};
+
+    fn temp_paths(tag: &str) -> AppPaths {
+        let base = std::env::temp_dir().join(format!(
+            "xyrion-wakecapture-{tag}-{}-{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        AppPaths {
+            config_dir: base.join("config"),
+            data_dir: base.join("data"),
+            socket_path: base.join("xyrion.sock"),
+        }
+    }
+
+    fn tone(seconds: f32, hz: f32) -> Vec<f32> {
+        let n = (seconds * TARGET_SAMPLE_RATE as f32) as usize;
+        (0..n)
+            .map(|i| {
+                (i as f32 / TARGET_SAMPLE_RATE as f32 * hz * std::f32::consts::TAU).sin() * 0.1
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parse_helper_detection_old_new_kws_and_garbage() {
+        // v0.10 custom helper: DETECTED WAKE <score> <rms> <gate>
+        let d = parse_helper_detection("DETECTED WAKE 0.812 0.034 1").expect("new line");
+        assert_eq!(d.label, "WAKE");
+        assert!((d.score - 0.812).abs() < 1e-6);
+        assert!((d.rms - 0.034).abs() < 1e-6);
+        assert!(d.gate);
+
+        let d = parse_helper_detection("DETECTED WAKE 0.900 0.020 0").expect("gate blocked");
+        assert!(!d.gate);
+        assert!((d.score - 0.9).abs() < 1e-6);
+
+        // Legacy custom helper line (no numbers): score=0, rms=0, gate=true.
+        let d = parse_helper_detection("DETECTED WAKE").expect("legacy");
+        assert_eq!(d.label, "WAKE");
+        assert_eq!(d.score, 0.0);
+        assert_eq!(d.rms, 0.0);
+        assert!(d.gate);
+        let d = parse_helper_detection("DETECTED WAKE   ").expect("legacy padded");
+        assert_eq!((d.score, d.rms, d.gate), (0.0, 0.0, true));
+
+        // Sherpa KWS helper: DETECTED <LABEL> (no numbers).
+        let d = parse_helper_detection("DETECTED HEY_XIRYUU").expect("kws");
+        assert_eq!(d.label, "HEY_XIRYUU");
+        assert_eq!((d.score, d.rms, d.gate), (0.0, 0.0, true));
+
+        // Non-detection lines are ignored (READY, SCORE, WAV, debug, empty).
+        for line in [
+            "READY",
+            "SCORE 0.812345",
+            "WAV /tmp/x.wav 1 WAKE",
+            "DETECTED ",
+            "DETECTED",
+            "garbage",
+            "DETECTED WAKEEXTRA",
+            "",
+        ] {
+            assert!(
+                parse_helper_detection(line).is_none()
+                    || parse_helper_detection(line).unwrap().label == "WAKEEXTRA",
+                "line={line:?} -> {:?}",
+                parse_helper_detection(line)
+            );
+        }
+        assert!(parse_helper_detection("DETECTED ").is_none());
+        assert!(parse_helper_detection("READY").is_none());
+        assert!(parse_helper_detection("SCORE 0.5").is_none());
+
+        // Broken numeric fields fall back to safe defaults instead of failing.
+        let d = parse_helper_detection("DETECTED WAKE abc def xyz").expect("broken numbers");
+        assert_eq!(d.label, "WAKE");
+        assert_eq!(d.score, 0.0);
+        assert_eq!(d.rms, 0.0);
+        assert!(d.gate);
+        let d = parse_helper_detection("DETECTED WAKE 0.8").expect("score only");
+        assert!((d.score - 0.8).abs() < 1e-6);
+        assert_eq!(d.rms, 0.0);
+        assert!(d.gate);
+        let d = parse_helper_detection("DETECTED WAKE 0.8 0.05").expect("score+rms");
+        assert!(d.gate, "missing gate token defaults to ok");
+        let d = parse_helper_detection("DETECTED WAKE -0.2 NaN 1").expect("negative");
+        assert_eq!(d.score, 0.0);
+        assert_eq!(d.rms, 0.0);
+        assert!(d.gate);
+    }
+
+    #[test]
+    fn ring_buffer_appends_slices_and_stays_bounded() {
+        let ring = WakeRing::new(1.0);
+        assert_eq!(ring.capacity(), 16_000);
+        assert!(ring.is_empty());
+        ring.push(&[1.0, 2.0, 3.0]);
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring.snapshot_last(2), vec![2.0, 3.0]);
+        assert_eq!(ring.snapshot_last(99), vec![1.0, 2.0, 3.0]);
+        assert!(ring.snapshot_last(0).is_empty());
+
+        // Push more than capacity in one chunk: only the newest 16 000 survive.
+        let big: Vec<f32> = (0..20_000).map(|i| i as f32).collect();
+        ring.push(&big);
+        assert_eq!(ring.len(), 16_000);
+        assert_eq!(ring.snapshot_last(1), vec![19_999.0]);
+        let tail = ring.snapshot_last(16_000);
+        assert_eq!(tail.first().copied(), Some(4_000.0));
+        assert_eq!(ring.snapshot_seconds(0.5).len(), 8_000);
+        assert_eq!(ring.snapshot_seconds(0.5)[0], 12_000.0);
+        // Snapshot asks for more than capacity -> capped, no panic.
+        assert_eq!(ring.snapshot_last(1_000_000).len(), 16_000);
+
+        // Small appends keep sliding the window; never exceeds capacity.
+        for chunk in 0..100 {
+            ring.push(&[chunk as f32; 100]);
+            assert_eq!(ring.len(), 16_000);
+        }
+        assert_eq!(ring.snapshot_last(1), vec![99.0]);
+
+        // Shrinking below 1 s is clamped (minimum ring length is 1 s).
+        ring.set_seconds(0.5);
+        assert_eq!(ring.capacity(), 16_000);
+        assert_eq!(ring.len(), 16_000);
+        assert_eq!(ring.snapshot_last(1), vec![99.0]);
+        // Growing keeps existing audio and accepts more without fabricating any.
+        ring.set_seconds(2.0);
+        assert_eq!(ring.capacity(), 32_000);
+        assert_eq!(ring.len(), 16_000);
+        ring.push(&vec![7.0f32; 16_000]);
+        assert_eq!(ring.len(), 32_000);
+        assert_eq!(ring.snapshot_last(1), vec![7.0]);
+        // Shrinking again drops the oldest audio immediately.
+        ring.set_seconds(1.0);
+        assert_eq!(ring.capacity(), 16_000);
+        assert_eq!(ring.len(), 16_000);
+        assert_eq!(ring.snapshot_last(1), vec![7.0]);
+        ring.set_seconds(15.0);
+        assert_eq!(ring.capacity(), 240_000);
+        assert_eq!(ring.len(), 16_000);
+        // Invalid/out-of-range seconds are clamped, never panic.
+        let r = WakeRing::new(f32::NAN);
+        assert_eq!(r.capacity(), 240_000);
+        let r = WakeRing::new(0.0);
+        assert_eq!(r.capacity(), 16_000);
+        let r = WakeRing::new(9999.0);
+        assert_eq!(r.capacity(), 960_000);
+    }
+
+    #[test]
+    fn wake_wav_is_atomic_16k_mono_and_reads_back() {
+        let p = temp_paths("wav");
+        let path = p.data_dir.join("nested").join("pre.wav");
+        let samples = vec![0.0, 0.5, -0.5, 0.25, -0.25];
+        write_wake_wav_atomic(&path, &samples).expect("write wav");
+        let raw = fs::read(&path).expect("read wav");
+        assert_eq!(&raw[0..4], b"RIFF");
+        assert_eq!(&raw[8..12], b"WAVE");
+        // fmt chunk: PCM, mono, 16000 Hz, 16-bit.
+        assert_eq!(u16::from_le_bytes(raw[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(raw[22..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(raw[24..28].try_into().unwrap()), 16_000);
+        assert_eq!(u32::from_le_bytes(raw[28..32].try_into().unwrap()), 32_000);
+        assert_eq!(u16::from_le_bytes(raw[34..36].try_into().unwrap()), 16);
+        assert_eq!(u32::from_le_bytes(raw[40..44].try_into().unwrap()), 10);
+        assert_eq!(raw.len(), 44 + 10);
+        // No temp files left behind in the target directory.
+        let names: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["pre.wav".to_string()]);
+
+        let back = read_wav_16k_mono(&path).expect("read back");
+        assert_eq!(back.len(), samples.len());
+        for (a, b) in samples.iter().zip(back.iter()) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+
+        // Non-16k input is resampled to 16 kHz on read.
+        let other = p.data_dir.join("8k.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 8_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&other, spec).unwrap();
+        for i in 0..8_000 {
+            w.write_sample(
+                ((i as f32 / 8_000.0 * 440.0 * std::f32::consts::TAU).sin() * 8000.0) as i16,
+            )
+            .unwrap();
+        }
+        w.finalize().unwrap();
+        let resampled = read_wav_16k_mono(&other).expect("resampled");
+        assert!(
+            (resampled.len() as i64 - 16_000).abs() <= 2,
+            "len={}",
+            resampled.len()
+        );
+        let _ = fs::remove_dir_all(&p.data_dir);
+    }
+
+    #[test]
+    fn save_request_wrong_writes_clip_meta_pauses_and_logs() {
+        let p = temp_paths("wrong");
+        let shared = new_shared(Config::default());
+        let ring = WakeRing::new(15.0);
+        ring.note_detection(HelperDetection {
+            label: "WAKE".into(),
+            score: 0.812,
+            rms: 0.034,
+            gate: true,
+        });
+        ring.push(&tone(6.0, 440.0));
+        assert_eq!(ring.snapshot_seconds(10.0).len(), 96_000);
+
+        let out_wav = p.data_dir.join("explicit").join("wrong-clip.wav");
+        with_shared(&shared, |s| {
+            s.wake_save_request = Some(WakeSaveRequest {
+                kind: "wrong".into(),
+                note: "video youtube".into(),
+                at: Instant::now(),
+                out_path: out_wav.display().to_string(),
+            });
+        });
+        assert!(handle_wake_save_request(&shared, &p, &ring, "Hei Xyrion"));
+        // Request consumed; second call is a no-op.
+        assert!(!handle_wake_save_request(&shared, &p, &ring, "Hei Xyrion"));
+
+        let wav = read_wav_16k_mono(&out_wav).expect("saved wav");
+        assert_eq!(wav.len(), 96_000, "6 s of ring audio saved");
+        let json_path = out_wav.with_extension("json");
+        let meta: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&json_path).expect("meta json")).unwrap();
+        assert_eq!(meta["kind"], "wrong");
+        assert_eq!(meta["note"], "video youtube");
+        assert_eq!(meta["phrase"], "Hei Xyrion");
+        assert_eq!(meta["source"], "manual");
+        assert!((meta["duration_s"].as_f64().unwrap() - 6.0).abs() < 1e-3);
+        assert!((meta["score"].as_f64().unwrap() - 0.812).abs() < 1e-3);
+        assert!((meta["rms"].as_f64().unwrap() - 0.034).abs() < 1e-3);
+        assert_eq!(meta["gate"], true);
+
+        let s = shared.lock().unwrap();
+        assert!(s.wake_save_request.is_none());
+        assert!(
+            s.wake_paused_until.is_some(),
+            "manual wrong pauses wake 60 s"
+        );
+        let toast = s.toasts.last().expect("toast");
+        assert_eq!(toast.text, "Klip salah deteksi disimpan");
+        assert!(!toast.error);
+        let act = s.activity.last().expect("activity");
+        assert_eq!(act.title, "Klip salah deteksi disimpan");
+        assert!(act.detail.as_ref().unwrap().contains("wrong-clip.wav"));
+        assert!(act.detail.as_ref().unwrap().contains("video youtube"));
+        assert!(act.detail.as_ref().unwrap().contains("dijeda 60 dtk"));
+        drop(s);
+
+        let log = tail_wake_log(&p, 10);
+        assert!(
+            log.iter()
+                .any(|l| l.contains("saved_wrong") && l.contains("wrong-clip.wav")),
+            "log={log:?}"
+        );
+        let _ = fs::remove_dir_all(&p.data_dir);
+    }
+
+    #[test]
+    fn save_request_miss_works_without_detection_and_saves_to_near_miss() {
+        let p = temp_paths("miss");
+        let shared = new_shared(Config::default());
+        let ring = WakeRing::new(15.0);
+        ring.push(&tone(4.0, 330.0));
+        with_shared(&shared, |s| {
+            s.wake_save_request = Some(WakeSaveRequest {
+                kind: "miss".into(),
+                note: "panggilan dari dapur".into(),
+                at: Instant::now(),
+                out_path: String::new(),
+            });
+        });
+        assert!(handle_wake_save_request(&shared, &p, &ring, "Hei Xyrion"));
+
+        let dir = wake_near_miss_dir(&p);
+        let wavs: Vec<PathBuf> = fs::read_dir(&dir)
+            .expect("near-miss dir")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|e| e.extension().and_then(|x| x.to_str()) == Some("wav"))
+            .collect();
+        assert_eq!(wavs.len(), 1, "one near-miss wav saved");
+        let name = wavs[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("miss-"), "name={name}");
+        let meta_path = wavs[0].with_extension("json");
+        let meta: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&meta_path).expect("meta")).unwrap();
+        assert_eq!(meta["kind"], "miss");
+        assert_eq!(meta["note"], "panggilan dari dapur");
+        assert_eq!(meta["phrase"], "Hei Xyrion");
+        assert!(meta["score"].is_null(), "miss has no score field");
+        let saved = read_wav_16k_mono(&wavs[0]).unwrap();
+        assert_eq!(saved.len(), 64_000, "4 s saved");
+        // Nothing written to hard-negatives for a miss.
+        assert!(!wake_hard_negatives_dir(&p).exists());
+
+        let s = shared.lock().unwrap();
+        assert!(s.wake_save_request.is_none());
+        assert!(s.wake_paused_until.is_none(), "miss does not pause wake");
+        assert_eq!(
+            s.toasts.last().unwrap().text,
+            "Klip panggilan terlewat disimpan"
+        );
+        assert_eq!(
+            s.activity.last().unwrap().title,
+            "Klip panggilan terlewat disimpan"
+        );
+        drop(s);
+        let log = tail_wake_log(&p, 10);
+        assert!(
+            log.iter()
+                .any(|l| l.contains("saved_miss") && l.contains("miss-")),
+            "log={log:?}"
+        );
+        let _ = fs::remove_dir_all(&p.data_dir);
+    }
+
+    #[test]
+    fn save_request_with_empty_ring_reports_error_and_clears() {
+        let p = temp_paths("empty");
+        let shared = new_shared(Config::default());
+        let ring = WakeRing::new(15.0);
+        // Short burst (< 0.1 s) is not enough to save.
+        ring.push(&[0.1f32; 800]);
+        with_shared(&shared, |s| {
+            s.wake_save_request = Some(WakeSaveRequest {
+                kind: "wrong".into(),
+                note: "".into(),
+                at: Instant::now(),
+                out_path: p
+                    .data_dir
+                    .join("should-not-exist.wav")
+                    .display()
+                    .to_string(),
+            });
+        });
+        assert!(handle_wake_save_request(&shared, &p, &ring, "Hei Xyrion"));
+        assert!(!p.data_dir.join("should-not-exist.wav").exists());
+        let s = shared.lock().unwrap();
+        assert!(
+            s.wake_save_request.is_none(),
+            "request cleared even on failure"
+        );
+        let toast = s.toasts.last().unwrap();
+        assert!(toast.error);
+        assert!(
+            toast.text.contains("Belum ada audio wake"),
+            "{}",
+            toast.text
+        );
+        assert_eq!(s.activity.last().unwrap().title, "Klip wake gagal disimpan");
+        drop(s);
+        let log = tail_wake_log(&p, 10);
+        assert!(
+            log.iter()
+                .any(|l| l.contains("saved_skipped") && l.contains("ring_empty")),
+            "log={log:?}"
+        );
+
+        // Unknown kind is rejected (cleared + error toast), nothing written.
+        with_shared(&shared, |s| {
+            s.wake_save_request = Some(WakeSaveRequest {
+                kind: "nonsense".into(),
+                note: String::new(),
+                at: Instant::now(),
+                out_path: String::new(),
+            });
+        });
+        ring.push(&tone(1.0, 200.0));
+        assert!(handle_wake_save_request(&shared, &p, &ring, "Hei Xyrion"));
+        assert!(!wake_hard_negatives_dir(&p).exists());
+        assert!(!wake_near_miss_dir(&p).exists());
+        assert!(shared.lock().unwrap().toasts.last().unwrap().error);
+        let _ = fs::remove_dir_all(&p.data_dir);
+    }
+
+    #[test]
+    fn wake_log_appends_rotates_and_tails() {
+        let p = temp_paths("log");
+        let path = wake_log_file(&p);
+        // Append adds an `at` timestamp and preserves the event fields.
+        log_wake_event(
+            &p,
+            serde_json::json!({"event": "detected", "score": 0.8, "engine": "custom"}),
+        );
+        log_wake_event(
+            &p,
+            serde_json::json!({"event": "verification", "accepted": false, "mode": "strict"}),
+        );
+        let lines = tail_wake_log(&p, 20);
+        assert_eq!(lines.len(), 2);
+        let v: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(v["event"], "detected");
+        assert!(
+            v["at"].as_str().map(|s| s.len() >= 19).unwrap_or(false),
+            "at missing: {v}"
+        );
+        assert_eq!(tail_wake_log(&p, 1).len(), 1);
+        assert!(tail_wake_log(&p, 1)[0].contains("verification"));
+
+        // Rotation: 2100 lines are trimmed to the newest 1500.
+        let mut raw = String::new();
+        for i in 0..2100 {
+            raw.push_str(&format!("{{\"event\":\"detected\",\"i\":{i}}}\n"));
+        }
+        fs::write(&path, raw).unwrap();
+        let kept = trim_wake_log(&path).expect("trimmed");
+        assert_eq!(kept, 1500);
+        let after = tail_wake_log(&p, 5000);
+        assert_eq!(after.len(), 1500);
+        assert!(after[0].contains("\"i\":600"), "first={}", after[0]);
+        assert!(after[1499].contains("\"i\":2099"), "last={}", after[1499]);
+
+        // Below the cap nothing is trimmed.
+        fs::write(&path, "{\"event\":\"x\"}\n{\"event\":\"y\"}\n").unwrap();
+        assert!(trim_wake_log(&path).is_none());
+        assert_eq!(tail_wake_log(&p, 20).len(), 2);
+        let _ = fs::remove_dir_all(&p.data_dir);
+    }
+
+    #[test]
+    fn verify_model_paths_prefer_base_then_fallback_tiny() {
+        let p = temp_paths("models");
+        let models = p.models_dir();
+        fs::create_dir_all(&models).unwrap();
+        // Only tiny present: base request falls back to tiny.
+        fs::write(models.join("ggml-tiny-q5_1.bin"), b"t").unwrap();
+        let got = wake_verify_model_paths(&p, "base");
+        assert_eq!(
+            got.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            vec!["tiny"]
+        );
+        // Add base: base requested first, tiny still listed as fallback.
+        fs::write(models.join("ggml-base-q5_1.bin"), b"b").unwrap();
+        let got = wake_verify_model_paths(&p, "base");
+        assert_eq!(
+            got.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            vec!["base", "tiny"]
+        );
+        assert_eq!(wake_verify_model_paths(&p, "tiny").len(), 1);
+        assert_eq!(wake_verify_model_paths(&p, "TINY")[0].0, "tiny");
+        // `small` is missing -> base, tiny fallbacks.
+        let got = wake_verify_model_paths(&p, "small");
+        assert_eq!(
+            got.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            vec!["base", "tiny"]
+        );
+        // Empty config behaves like `base`.
+        assert_eq!(wake_verify_model_paths(&p, "  ")[0].0, "base");
+        // `<data>/models/whisper/ggml-base-q5_1.bin` is preferred over the flat
+        // layout when both exist.
+        fs::create_dir_all(models.join("whisper")).unwrap();
+        fs::write(models.join("whisper").join("ggml-base-q5_1.bin"), b"w").unwrap();
+        let got = wake_verify_model_paths(&p, "base");
+        assert!(got[0].1.ends_with("whisper/ggml-base-q5_1.bin"), "{got:?}");
+        // Explicit file path in the config is honoured directly.
+        let custom = p.data_dir.join("my-model.bin");
+        fs::write(&custom, b"c").unwrap();
+        let got = wake_verify_model_paths(&p, &custom.display().to_string());
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, custom);
+        // No models at all -> empty list (verification falls back to lenient).
+        let empty = temp_paths("models-empty");
+        assert!(wake_verify_model_paths(&empty, "base").is_empty());
+        let _ = fs::remove_dir_all(&p.data_dir);
+        let _ = fs::remove_dir_all(&empty.data_dir);
     }
 }

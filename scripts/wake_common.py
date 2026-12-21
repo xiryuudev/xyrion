@@ -805,6 +805,8 @@ class WakeDetector:
         cooldown_seconds: float = DETECTION_COOLDOWN_SECONDS,
         warmup_chunks: int = WARMUP_CHUNKS,
         noise_gate: bool = True,
+        bypass_margin: Optional[float] = None,
+        min_window_rms: Optional[float] = None,
         on_score=None,
     ) -> None:
         self.models = models
@@ -818,6 +820,13 @@ class WakeDetector:
         # first padding-free window (chunk 25 = 2.0 s, see WARMUP_CHUNKS).
         self.warmup_chunks = max(1, int(warmup_chunks))
         self.noise_gate = bool(noise_gate)
+        # v0.10 gate_policy (high_conf_bypass): when bypass_margin is given and
+        # min_window_rms is given, a window is allowed when score >= threshold +
+        # bypass_margin (high confidence) OR window_rms >= min_window_rms (the
+        # anti-silence floor replaces the legacy 0.045 floor).  None keeps the
+        # legacy v0.9 energy gate + no bypass (old models).
+        self.bypass_margin = None if bypass_margin is None else float(bypass_margin)
+        self.min_window_rms = None if min_window_rms is None else float(min_window_rms)
         self._on_score = on_score
         self.reset()
 
@@ -840,6 +849,10 @@ class WakeDetector:
         self.gate_allowed = False
         self.gate_ready = False
         self.gate_blocks = 0
+        # v0.10 protocol metadata for the most recent scored window / detection.
+        self.last_window_rms = 0.0
+        self.last_gate_ok = False
+        self.last_detection: Optional[Tuple[float, float, bool]] = None
 
     @staticmethod
     def _noise_gate_allows(window_rms: float, floor_p20: float, floor_med: float) -> bool:
@@ -916,14 +929,28 @@ class WakeDetector:
             self.gate_allowed = self._noise_gate_allows(
                 self.gate_window_rms, self.gate_floor_p20, self.gate_floor_med
             )
+            # v0.10 gate policy: energy_gate_ok = min_window_rms floor when a
+            # gate_policy is active, else the legacy energy gate result.
+            if self.min_window_rms is not None:
+                energy_ok = self.gate_window_rms >= self.min_window_rms
+            else:
+                energy_ok = self.gate_allowed
+            self.last_window_rms = self.gate_window_rms
+            self.last_gate_ok = bool(energy_ok)
+            allowed = not self.noise_gate
+            if not allowed and self.bypass_margin is not None:
+                allowed = score >= self.threshold + self.bypass_margin
+            if not allowed:
+                allowed = bool(energy_ok)
             self.score_history.append((self.samples_seen, score))
             if self._on_score is not None:
                 self._on_score(self.samples_seen, score)
             detected = False
-            if self.noise_gate and not self.gate_allowed:
+            if self.noise_gate and not allowed:
                 self.gate_blocks += 1
             elif score >= self.threshold and self.samples_seen >= self.cooldown_until:
                 detected = True
+                self.last_detection = (float(score), float(self.gate_window_rms), bool(energy_ok))
                 self.detections += 1
                 self.cooldown_until = self.samples_seen + self.cooldown_samples
                 # Reset the feature stream right after a hit so a repeated or

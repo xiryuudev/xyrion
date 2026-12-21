@@ -508,11 +508,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="wake phrase the user was asked to say (e.g. 'Hei Xyrion')",
     )
     parser.add_argument(
+        "--synthetic-neg",
+        choices=("auto", "off", "force"),
+        default=None,
+        help="v0.10 synthetic NEGATIVES only (positives are never generated): "
+        "'auto' (default; Edge TTS 4 voices + Piper when available, skip failures), "
+        "'off' (no synthetic clips), 'force' (error if none could be generated). "
+        "Legacy --synthetic is still accepted (off -> off, auto -> auto).",
+    )
+    parser.add_argument(
         "--synthetic",
         choices=("auto", "off"),
-        default="auto",
-        help="synthetic TTS augmentation: 'auto' (default; use Edge TTS/Piper "
-        "when available, otherwise skip) or 'off' (no synthetic clips at all)",
+        default=None,
+        help="legacy alias for --synthetic-neg auto|off (kept for back-compat)",
+    )
+    parser.add_argument(
+        "--hard-neg-dir",
+        default=None,
+        metavar="DIR",
+        help="hard-negative bank directory (*.wav; default "
+        "~/.local/share/xyrion/wake-training/hard-negatives); all clips are "
+        "trained and evaluated for false positives",
+    )
+    parser.add_argument(
+        "--eval-only",
+        action="store_true",
+        help="evaluate the existing model.json in --out-dir on the dataset "
+        "(no training); writes metrics.json and prints RESULT",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="load the dataset + holdout plan and print counts, then exit without training",
     )
     parser.add_argument(
         "--edge-tts",
@@ -1027,10 +1054,14 @@ def generate_synthetic(
     piper_model_args: Sequence[str],
     progress: Progress,
     debug: bool = False,
+    negative_only: bool = True,
 ) -> Tuple[List[str], List[str], float, List[str]]:
     """Generate synthetic TTS clips; returns (pos_paths, neg_paths, seconds, reasons).
 
-    Never raises on TTS problems; logs progress and returns what succeeded.
+    v0.10: synthetic POSITIVES are never generated (``negative_only=True``);
+    only negative TTS clips are created (existing phrase/background/near-miss
+    lists, Edge 4 voices + Piper).  Never raises on TTS problems; logs progress
+    and returns what succeeded.
     """
     started = time.monotonic()
     deadline = started + SYNTHETIC_TOTAL_BUDGET_SECONDS
@@ -1044,6 +1075,8 @@ def generate_synthetic(
     jobs, reasons = build_tts_jobs(
         phrase, session_dir, edge_bin, ffmpeg_bin, piper_bin, piper_models, debug=debug
     )
+    if negative_only:
+        jobs = [j for j in jobs if j.get("polarity") == "neg"]
     synth_pos_dir = session_dir / "synthetic" / "pos"
     synth_neg_dir = session_dir / "synthetic" / "neg"
     if not jobs:
@@ -1102,7 +1135,7 @@ def generate_synthetic(
     # Collect what actually landed on disk (readable, canonical 16 kHz mono).
     pos_paths: List[str] = []
     neg_paths: List[str] = []
-    for path in list_wav_files(synth_pos_dir):
+    for path in ([] if negative_only else list_wav_files(synth_pos_dir)):
         try:
             pcm = wc.read_wav_16k_int16(path)
             if pcm.size >= int(TTS_MIN_SECONDS * SAMPLE_RATE):
@@ -1258,6 +1291,7 @@ def positive_variants(
     augment: bool = True,
     noise_source: Optional[np.ndarray] = None,
     noise_rms: float = 0.0,
+    include_far: bool = True,
 ) -> List[Tuple[str, np.ndarray, float]]:
     """Build ``(tag, waveform, trailing_silence_seconds)`` variants for one positive clip.
 
@@ -1318,17 +1352,18 @@ def positive_variants(
                 POSITIVE_AUG_TRAILING_SILENCE,
             )
         )
-    # Far-field variants (always added: real user far clips are the hard cases;
-    # with no usable room-noise source a neutral room-tone noise is used).
-    for i, (tag, atten, noise_gain) in enumerate(FAR_VARIANTS):
-        seed = (int(noise_seed) ^ (0xFA4 + i * 0x101)) & 0xFFFFFFFF
-        variants.append(
-            (
-                tag,
-                _make_far_variant(clip, atten, noise_source, noise_rms, noise_gain, seed),
-                POSITIVE_AUG_TRAILING_SILENCE,
+    # Far-field variants: v0.10 adds them to mid/far clips (and to all clips of
+    # flat/old sessions where no distance classes exist).
+    if include_far:
+        for i, (tag, atten, noise_gain) in enumerate(FAR_VARIANTS):
+            seed = (int(noise_seed) ^ (0xFA4 + i * 0x101)) & 0xFFFFFFFF
+            variants.append(
+                (
+                    tag,
+                    _make_far_variant(clip, atten, noise_source, noise_rms, noise_gain, seed),
+                    POSITIVE_AUG_TRAILING_SILENCE,
+                )
             )
-        )
     return variants
 
 
@@ -1347,6 +1382,7 @@ def build_positive_examples(
     augment: bool,
     noise_source: Optional[np.ndarray] = None,
     noise_rms: float = 0.0,
+    include_far: bool = True,
     debug: bool = False,
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     """Extract positive training windows + runtime-equivalent eval windows.
@@ -1361,7 +1397,8 @@ def build_positive_examples(
     """
     seed = (TRAIN_SEED + zlib.crc32(name.encode("utf-8"))) & 0xFFFFFFFF
     variants = positive_variants(
-        pcm, seed, augment=augment, noise_source=noise_source, noise_rms=noise_rms
+        pcm, seed, augment=augment, noise_source=noise_source, noise_rms=noise_rms,
+        include_far=include_far,
     )
     seen = set()
     blocks: List[np.ndarray] = []
@@ -1843,12 +1880,545 @@ def _max_score_windows(scorer: wc.ModelScorer, windows: np.ndarray) -> float:
 
 
 # ── Main training pipeline ───────────────────────────────────────────────────
+# ════════════════════════════════════════════════════════════════════════════
+# v0.10 trainer: 3-distance positives, classified negatives, synthetic
+# NEGATIVES only, hard-negative bank, gate_policy + high-confidence bypass.
+# ════════════════════════════════════════════════════════════════════════════
+
+
+def _level_and_mix(
+    clips: List[Tuple[str, np.ndarray]],
+    targets: Sequence[float],
+    jitter: Sequence[float],
+    tag: str,
+    noise_source: Optional[np.ndarray],
+) -> List[Tuple[str, np.ndarray]]:
+    """Level-match synthetic clips to user RMS targets and mix clean fan noise."""
+    out: List[Tuple[str, np.ndarray]] = []
+    for i, (nm, pcm) in enumerate(clips):
+        rng = np.random.default_rng(
+            (TRAIN_SEED + zlib.crc32(f"{tag}:{nm}".encode("utf-8"))) & 0xFFFFFFFF
+        )
+        target = float(rng.choice(np.asarray(targets, dtype=np.float64))) * float(
+            rng.choice(np.asarray(jitter, dtype=np.float64))
+        )
+        scaled = scale_clip_to_rms(pcm, target)
+        snr = SYNTH_NOISE_SNRS[i % len(SYNTH_NOISE_SNRS)]
+        seed = (TRAIN_SEED + zlib.crc32(f"mix:{tag}:{nm}".encode("utf-8"))) & 0xFFFFFFFF
+        out.append((nm, mix_noise_into_clip(scaled, noise_source, snr, seed)))
+    return out
+
+
+POS_CLASSES = ("near", "mid", "far")
+NEG_CLASSES = ("talk", "media", "ambient")
+FAR_CLASS = "far"
+GATE_BYPASS_MARGIN = 0.10
+GATE_MIN_WINDOW_RMS = 0.012
+FAR_RECALL_TARGET = 0.75
+HOLDOUT_POS_TARGET = 5
+
+
+def _default_hard_neg_dir() -> Path:
+    return Path.home() / ".local/share/xyrion/wake-training/hard-negatives"
+
+
+def load_dataset(
+    session_dir: Path,
+    hard_neg_dir: Optional[str],
+    noise_wav_args: Sequence[str],
+    debug: bool = False,
+) -> Dict[str, Any]:
+    """Load a v0.10 session with backward compatibility for flat sessions.
+
+    New layout: pos/{near,mid,far}/*.wav, neg/{talk,media,ambient}/*.wav,
+    noise/*.wav, near-miss/*.wav (+ .json), hard-negatives/*.wav (--hard-neg-dir
+    or <data>/wake-training/hard-negatives).  Old flat pos/*.wav + neg/*.wav
+    (36/5/2 sessions) are mapped to a single positive class "near" and negative
+    class "talk" (warned: far recall is not measurable).
+    """
+    pos_dir = session_dir / "pos"
+    neg_dir = session_dir / "neg"
+    pos_multi = any((pos_dir / c).is_dir() for c in POS_CLASSES)
+    pos_classes: Dict[str, List[Tuple[str, np.ndarray, str]]] = {c: [] for c in POS_CLASSES}
+    if pos_multi:
+        for c in POS_CLASSES:
+            for base, pcm in load_clip_list(pos_dir / c, debug):
+                pos_classes[c].append((f"{c}/{base}", pcm, base))
+        for base, pcm in load_clip_list(pos_dir, debug):
+            pos_classes["near"].append((f"near/{base}", pcm, base))
+    else:
+        for base, pcm in load_clip_list(pos_dir, debug):
+            pos_classes["near"].append((base, pcm, base))
+    near_miss: List[Tuple[str, bool]] = []
+    nm_dir = session_dir / "near-miss"
+    for base, pcm in load_clip_list(nm_dir, debug):
+        verified = False
+        meta = nm_dir / (Path(base).stem + ".json")
+        if meta.is_file():
+            try:
+                md = json.loads(meta.read_text(encoding="utf-8"))
+                verified = bool(
+                    md.get("verified") or md.get("include_positive") or md.get("phrase_found")
+                )
+            except (OSError, ValueError):
+                verified = False
+        near_miss.append((base, verified))
+        if verified:
+            cls = "near"
+            pos_classes[cls].append((f"near/{base}" if pos_multi else base, pcm, base))
+
+    neg_multi = any((neg_dir / c).is_dir() for c in NEG_CLASSES)
+    neg_classes: Dict[str, List[Tuple[str, np.ndarray, str]]] = {c: [] for c in NEG_CLASSES}
+    if neg_multi:
+        for c in NEG_CLASSES:
+            for base, pcm in load_clip_list(neg_dir / c, debug):
+                neg_classes[c].append((f"{c}/{base}", pcm, base))
+        for base, pcm in load_clip_list(neg_dir, debug):
+            neg_classes["talk"].append((f"talk/{base}", pcm, base))
+    else:
+        for base, pcm in load_clip_list(neg_dir, debug):
+            neg_classes["talk"].append((base, pcm, base))
+
+    # Fan/room noise clips: --noise-wav + session/noise/*.wav.
+    fan_clips = load_noise_wavs(list(noise_wav_args or []), session_dir, debug=debug)
+    # Media/ambient clips are also used (contiguously) in the noise source.
+    media_clips = [(n, p) for n, p, _b in neg_classes["media"]]
+    ambient_clips = [(n, p) for n, p, _b in neg_classes["ambient"]]
+    ext_for_source: List[Tuple[str, np.ndarray]] = list(fan_clips)
+    ext_for_source += [(f"media:{n}", p) for n, p in media_clips]
+    if not fan_clips:
+        ext_for_source += [(f"ambient:{n}", p) for n, p in ambient_clips]
+
+    hard_dir = Path(hard_neg_dir).expanduser() if hard_neg_dir else _default_hard_neg_dir()
+    hard_clips: List[Tuple[str, np.ndarray, str]] = []
+    if hard_dir.is_dir():
+        for base, pcm in load_clip_list(hard_dir, debug):
+            hard_clips.append((f"hard/{base}", pcm, base))
+    return {
+        "pos_classes": pos_classes,
+        "neg_classes": neg_classes,
+        "pos_multi": pos_multi,
+        "neg_multi": neg_multi,
+        "near_miss": near_miss,
+        "fan_clips": fan_clips,
+        "ext_for_source": ext_for_source,
+        "hard_clips": hard_clips,
+        "hard_dir": str(hard_dir),
+    }
+
+
+def plan_holdout_v2(pos_classes: Dict[str, list], neg_classes: Dict[str, list]) -> Tuple[Dict[str, int], Dict[str, int]]:
+    """Stratified per-class holdout allocation (v0.10)."""
+    counts = {c: len(pos_classes.get(c, [])) for c in POS_CLASSES}
+    total = sum(counts.values())
+    if total <= 1:
+        hp = 0
+    elif total < 8:
+        hp = min(2, max(1, total // 2))
+        hp = min(hp, total - 1)
+    else:
+        hp = min(HOLDOUT_POS_TARGET, max(2, int(round(total / 5.0))))
+        if all(counts[c] >= 2 for c in POS_CLASSES) and total >= 9:
+            hp = max(hp, 3)
+        hp = min(hp, total - 1)
+    caps = {c: max(0, counts[c] - 1) for c in POS_CLASSES}
+    alloc = {c: 0 for c in POS_CLASSES}
+    if hp > 0 and counts["far"] >= 2 and caps["far"] > 0:
+        if counts["far"] >= 8:
+            alloc["far"] = min(2, hp, caps["far"])
+        elif hp >= 2:
+            alloc["far"] = 1
+    rem = hp - sum(alloc.values())
+    if rem > 0 and alloc["mid"] == 0 and counts["mid"] >= 2:
+        alloc["mid"] = 1
+        rem -= 1
+    for _ in range(16):
+        if rem <= 0:
+            break
+        weights = {c: max(0, counts[c] - alloc[c]) for c in POS_CLASSES}
+        tot = sum(weights.values())
+        if tot <= 0:
+            break
+        progressed = False
+        for c in POS_CLASSES:
+            if rem <= 0:
+                break
+            if alloc[c] >= caps[c] or weights[c] <= 0:
+                continue
+            share = rem * weights[c] / float(tot)
+            add = min(caps[c] - alloc[c], rem, max(1, int(round(share))))
+            if add > 0:
+                alloc[c] += add
+                rem -= add
+                progressed = True
+                tot = sum(max(0, counts[x] - alloc[x]) for x in POS_CLASSES)
+        if not progressed:
+            break
+    for c in POS_CLASSES:
+        alloc[c] = min(alloc[c], caps[c], counts[c])
+    while sum(alloc.values()) > hp:
+        for c in reversed(POS_CLASSES):
+            if sum(alloc.values()) <= hp:
+                break
+            if alloc[c] > 0:
+                alloc[c] -= 1
+    nalloc = {c: 0 for c in NEG_CLASSES}
+    for c in NEG_CLASSES:
+        n = len(neg_classes.get(c, []))
+        if c == "talk":
+            # never hold out talking clips when the talk class is small (<4)
+            nalloc[c] = 2 if n >= 8 else (1 if n >= 4 else 0)
+        else:
+            nalloc[c] = 1 if n >= 2 else 0
+    return alloc, nalloc
+
+
+def split_dataset_v2(
+    ds: Dict[str, Any], debug: bool = False
+) -> Dict[str, Any]:
+    """Split dataset into train/held-out clips per class (stratified)."""
+    pos_classes = ds["pos_classes"]
+    neg_classes = ds["neg_classes"]
+    alloc, nalloc = plan_holdout_v2(pos_classes, neg_classes)
+    pos_multi = bool(ds["pos_multi"])
+    train_pos: List[Tuple[str, np.ndarray]] = []
+    eval_pos: List[Tuple[str, np.ndarray]] = []
+    pos_class: Dict[str, str] = {}
+    pos_all: List[Tuple[str, np.ndarray]] = []
+    pos_hold_names: List[str] = []
+    pos_hold_by_class: Dict[str, List[str]] = {c: [] for c in POS_CLASSES}
+    for c in POS_CLASSES:
+        clips = pos_classes[c]
+        idx = set(stratified_holdout_indices(len(clips), alloc[c]))
+        for i, (name, pcm, _base) in enumerate(clips):
+            pos_class[name] = c
+            pos_all.append((name, pcm))
+            if i in idx:
+                eval_pos.append((name, pcm))
+                pos_hold_names.append(name)
+                pos_hold_by_class[c].append(name)
+            else:
+                train_pos.append((name, pcm))
+    # negatives: user clips (talk/media/ambient) + hard negatives (always trained + evaluated)
+    train_neg: List[Tuple[str, np.ndarray]] = []
+    eval_neg: List[Tuple[str, np.ndarray]] = []
+    neg_class: Dict[str, str] = {}
+    neg_all: List[Tuple[str, np.ndarray]] = []
+    neg_hold_names: List[str] = []
+    for c in NEG_CLASSES:
+        clips = neg_classes[c]
+        idx = set(stratified_holdout_indices(len(clips), nalloc[c]))
+        for i, (name, pcm, _base) in enumerate(clips):
+            neg_class[name] = c
+            neg_all.append((name, pcm))
+            if i in idx:
+                eval_neg.append((name, pcm))
+                neg_hold_names.append(name)
+            else:
+                train_neg.append((name, pcm))
+    hard_names: List[str] = []
+    for name, pcm, _base in ds["hard_clips"]:
+        neg_class[name] = "hard"
+        neg_all.append((name, pcm))
+        train_neg.append((name, pcm))
+        hard_names.append(name)
+    if debug:
+        _dbg(
+            debug,
+            f"holdout alloc: pos={alloc} -> heldout {[n for n, _ in eval_pos]}; "
+            f"neg={nalloc} -> heldout {[n for n, _ in eval_neg]}; hard={len(hard_names)} "
+            f"(all trained+evaluated)",
+        )
+    return {
+        "train_pos": train_pos,
+        "eval_pos": eval_pos,
+        "pos_all": pos_all,
+        "pos_class": pos_class,
+        "pos_hold_names": pos_hold_names,
+        "pos_hold_by_class": pos_hold_by_class,
+        "train_neg": train_neg,
+        "eval_neg": eval_neg,
+        "neg_all": neg_all,
+        "neg_class": neg_class,
+        "neg_hold_names": neg_hold_names,
+        "hard_names": hard_names,
+        "alloc": alloc,
+        "nalloc": nalloc,
+    }
+
+
+def select_threshold_v2(
+    heldout_pos_scores: Sequence[float],
+    pos_by_class: Dict[str, Sequence[float]],
+    all_user_neg_scores: Sequence[float],
+    heldout_neg_scores: Optional[Sequence[float]] = None,
+    aug_neg_scores: Optional[Sequence[float]] = None,
+    noise_neg_scores: Optional[Sequence[float]] = None,
+    candidates: Sequence[float] = wc.THRESHOLD_CANDIDATES,
+    target_recall: float = THRESHOLD_TARGET_RECALL,
+    far_target: float = FAR_RECALL_TARGET,
+    min_margin: float = NEG_MARGIN_TARGET,
+) -> Tuple[float, str, List[Dict[str, Any]], Dict[str, Any]]:
+    """v0.10 threshold selection: overall recall + far recall + FP=0 everywhere.
+
+    Feasible = overall held-out recall >= 0.8, far held-out recall >= 0.75 (when
+    a far class exists), FP == 0 on all user+hard negatives, augmented
+    negatives and pure-noise negatives.  Prefer candidates with a >= 0.12
+    safety margin above the highest negative score; pick the one closest to the
+    midpoint between held-out pos minimum and that highest negative score.
+    """
+    pos = [float(s) for s in heldout_pos_scores]
+    neg = [float(s) for s in all_user_neg_scores]
+    hneg = [float(s) for s in heldout_neg_scores] if heldout_neg_scores is not None else []
+    aug = [float(s) for s in aug_neg_scores] if aug_neg_scores is not None else []
+    noise = [float(s) for s in noise_neg_scores] if noise_neg_scores is not None else []
+    by_cls = {c: [float(s) for s in vals] for c, vals in (pos_by_class or {}).items() if vals}
+    far_scores = by_cls.get(FAR_CLASS, [])
+    far_total = len(far_scores)
+    cand = [float(t) for t in candidates]
+    if not cand:
+        raise wc.WakeError("no threshold candidates")
+    if not pos:
+        raise wc.WakeError("tidak ada skor positif untuk memilih threshold")
+    pos_min = min(pos)
+    pos_med = float(np.median(pos))
+    pos_max = max(pos)
+    neg_max = max(neg) if neg else 0.0
+    neg_med = float(np.median(neg)) if neg else 0.0
+    hneg_max = max(hneg) if hneg else 0.0
+    aug_max = max(aug) if aug else neg_max
+    noise_max = max(noise) if noise else aug_max
+    strong_max = max(neg_max, aug_max, noise_max)
+    ideal = (pos_min + strong_max) / 2.0
+    ideal = min(max(ideal, cand[0]), cand[-1])
+    scan: List[Dict[str, Any]] = []
+    for t in cand:
+        hits = sum(1 for s in pos if s >= t)
+        fp_all = sum(1 for s in neg if s >= t)
+        fp_hold = sum(1 for s in hneg if s >= t)
+        fp_aug = sum(1 for s in aug if s >= t)
+        fp_noise = sum(1 for s in noise if s >= t)
+        recall = hits / float(len(pos))
+        far_hits = sum(1 for s in far_scores if s >= t)
+        far_recall = (far_hits / float(far_total)) if far_total else 0.0
+        cls_recall = {
+            c: {"hits": int(sum(1 for s in vals if s >= t)), "total": int(len(vals)),
+                "recall": round(sum(1 for s in vals if s >= t) / float(len(vals)), 6)}
+            for c, vals in by_cls.items()
+        }
+        scan.append(
+            {
+                "threshold": round(float(t), 4),
+                "recall": round(recall, 6),
+                "pos_hits": int(hits),
+                "pos_total": int(len(pos)),
+                "far_recall": round(far_recall, 6),
+                "far_hits": int(far_hits),
+                "far_total": int(far_total),
+                "class_recall": cls_recall,
+                "false_positives": int(fp_hold),
+                "neg_total": int(len(hneg)),
+                "all_neg_false_positives": int(fp_all),
+                "all_neg_total": int(len(neg)),
+                "aug_neg_false_positives": int(fp_aug),
+                "aug_neg_total": int(len(aug)),
+                "noise_neg_false_positives": int(fp_noise),
+                "noise_neg_total": int(len(noise)),
+                "margin_above_neg_max": round(float(t) - neg_max, 6),
+                "margin_above_aug_neg_max": round(float(t) - aug_max, 6),
+                "margin_above_noise_neg_max": round(float(t) - noise_max, 6),
+                "margin_above_strong_neg_max": round(float(t) - strong_max, 6),
+                "margin_below_pos_min": round(pos_min - float(t), 6),
+            }
+        )
+
+    def _clean(row: Dict[str, Any]) -> bool:
+        return (
+            row["all_neg_false_positives"] == 0
+            and row["aug_neg_false_positives"] == 0
+            and row["noise_neg_false_positives"] == 0
+        )
+
+    def _far_ok(row: Dict[str, Any]) -> bool:
+        return far_total == 0 or row["far_recall"] >= far_target - 1e-12
+
+    feasible = [r for r in scan if _clean(r) and r["recall"] >= target_recall - 1e-12 and _far_ok(r)]
+    safe = [r for r in feasible if r["margin_above_strong_neg_max"] >= float(min_margin) - 1e-12]
+    far_tag = f"far>={far_target:g}&" if far_total else ""
+    if safe:
+        best = min(safe, key=lambda r: (abs(r["threshold"] - ideal), -r["threshold"]))
+        mode = f"recall>={target_recall:g}&{far_tag}neg_fp=0&margin>={min_margin:g}"
+    elif feasible:
+        best = max(feasible, key=lambda r: (r["margin_above_strong_neg_max"], -abs(r["threshold"] - ideal), r["threshold"]))
+        mode = f"recall>={target_recall:g}&{far_tag}neg_fp=0 (margin<{min_margin:g})"
+    else:
+        def _ok_core(row: Dict[str, Any]) -> bool:
+            return _clean(row) and _far_ok(row)
+        core = [r for r in scan if _ok_core(r)]
+        if core:
+            best = max(core, key=lambda r: (r["recall"], r["margin_above_strong_neg_max"], -abs(r["threshold"] - ideal)))
+            mode = f"neg_fp=0&{far_tag}recall<{target_recall:g}"
+        else:
+            def _fp_total(row: Dict[str, Any]) -> int:
+                return row["all_neg_false_positives"] + row["aug_neg_false_positives"] + row["noise_neg_false_positives"]
+            min_fp = min(_fp_total(r) for r in scan)
+            cand_rows = [r for r in scan if _fp_total(r) == min_fp]
+            best = max(cand_rows, key=lambda r: (r["far_recall"] if far_total else 0.0, r["recall"], -_fp_total(r), r["margin_above_strong_neg_max"], -abs(r["threshold"] - ideal)))
+            mode = "best-effort (neg_fp>0)"
+    thr = float(best["threshold"])
+    diag = {
+        "ideal_threshold": round(float(ideal), 4),
+        "score_pos_min": round(pos_min, 6),
+        "score_pos_median": round(pos_med, 6),
+        "score_pos_max": round(pos_max, 6),
+        "score_neg_max": round(neg_max, 6),
+        "score_neg_median": round(neg_med, 6),
+        "score_holdout_neg_max": round(hneg_max, 6),
+        "score_aug_neg_max": round(aug_max, 6),
+        "score_noise_neg_max": round(noise_max, 6),
+        "score_strong_neg_max": round(strong_max, 6),
+        "aug_neg_total": int(len(aug)),
+        "noise_neg_total": int(len(noise)),
+        "margin_above_neg_max": round(thr - neg_max, 6),
+        "margin_above_aug_neg_max": round(thr - aug_max, 6),
+        "margin_above_noise_neg_max": round(thr - noise_max, 6),
+        "margin_above_strong_neg_max": round(thr - strong_max, 6),
+        "margin_below_pos_min": round(pos_min - thr, 6),
+        "margin_target": float(min_margin),
+        "margin_warning": bool(thr - strong_max < min_margin),
+        "far_recall": best["far_recall"],
+        "far_hits": best["far_hits"],
+        "far_total": best["far_total"],
+        "far_recall_target": float(far_target),
+        "class_recall": best["class_recall"],
+    }
+    return thr, mode, scan, diag
+
+
+def _orig_windows(
+    models: wc.FeatureModels,
+    clips: Sequence[Tuple[str, np.ndarray]],
+    debug: bool = False,
+) -> Dict[str, np.ndarray]:
+    """Runtime-equivalent windows for original clips (+1.5 s trailing silence)."""
+    out: Dict[str, np.ndarray] = {}
+    for name, pcm in clips:
+        wins = models.streaming_windows(_context_audio(pcm, wc.TRAILING_SILENCE_SECONDS))
+        if wins.shape[0]:
+            out[name] = wins
+    return out
+
+
+def compute_fan_metrics(
+    models: wc.FeatureModels,
+    scorer: wc.ModelScorer,
+    fan_clips: Sequence[Tuple[str, np.ndarray]],
+    debug: bool = False,
+) -> Dict[str, Any]:
+    """Raw + conservative augmented/tiled fan/noise scores (same streaming eval)."""
+    fan_raw_scores: Dict[str, float] = {}
+    fan_aug_scores: Dict[str, float] = {}
+    for nm, pcm in fan_clips:
+        nw = models.streaming_windows(_context_audio(pcm, wc.TRAILING_SILENCE_SECONDS))
+        fan_raw_scores[nm] = _max_score_windows(scorer, nw)
+        base = wc.int16_to_float(pcm)
+        for gain in FAN_AUG_GAINS:
+            gw = models.streaming_windows(
+                _context_audio(wc.float_to_int16(base * np.float32(gain)), wc.TRAILING_SILENCE_SECONDS)
+            )
+            fan_aug_scores[f"{nm}@{gain:g}x"] = _max_score_windows(scorer, gw)
+    if fan_clips:
+        clips_i16 = [pcm for _nm, pcm in fan_clips]
+        stream_n = int(round(FAN_AUG_STREAM_SECONDS * SAMPLE_RATE))
+        for order_tag, ordered in (("fwd", clips_i16), ("rev", list(reversed(clips_i16)))):
+            unit = np.concatenate(ordered).astype(np.int16)
+            reps = int(math.ceil(stream_n / float(max(1, unit.size))))
+            lw = models.streaming_windows(
+                _context_audio(np.tile(unit, reps)[:stream_n].astype(np.int16), wc.TRAILING_SILENCE_SECONDS)
+            )
+            fan_aug_scores[f"tiled_{order_tag}"] = _max_score_windows(scorer, lw)
+    return {
+        "fan_raw_scores": fan_raw_scores,
+        "fan_aug_scores": fan_aug_scores,
+        "fan_raw_max": max(fan_raw_scores.values()) if fan_raw_scores else None,
+        "fan_raw_max_aug": max(fan_aug_scores.values()) if fan_aug_scores else None,
+        "noise_clips": [nm for nm, _p in fan_clips],
+    }
+
+
+def decide_gate(
+    threshold: float,
+    fan_metrics: Dict[str, Any],
+    media_raw_max: Optional[float],
+    hard_neg_raw_max: Optional[float],
+) -> Tuple[bool, str]:
+    """Conservative noise_gate rule (v0.10, same as v0.9.3 + media/hard)."""
+    fan_aug = fan_metrics.get("fan_raw_max_aug")
+    fan_max = fan_metrics.get("fan_raw_max")
+    problems: List[str] = []
+    if not fan_metrics.get("noise_clips"):
+        problems.append("no fan/noise clips (session/noise/*.wav or --noise-wav)")
+    else:
+        rel = float(threshold) - NOISE_GATE_MARGIN
+        if fan_aug is None or fan_aug > rel:
+            problems.append(f"fan_raw_max_aug {fan_aug} > threshold-{NOISE_GATE_MARGIN:g} ({rel:.2f})")
+        if fan_aug is None or fan_aug > NOISE_GATE_ABS_MAX:
+            problems.append(f"fan_raw_max_aug {fan_aug} > {NOISE_GATE_ABS_MAX:g}")
+    rel = float(threshold) - NOISE_GATE_MARGIN
+    if media_raw_max is not None and media_raw_max > rel:
+        problems.append(f"media_raw_max {media_raw_max:.3f} > threshold-{NOISE_GATE_MARGIN:g} ({rel:.2f})")
+    if hard_neg_raw_max is not None and hard_neg_raw_max > rel:
+        problems.append(f"hard_neg_raw_max {hard_neg_raw_max:.3f} > threshold-{NOISE_GATE_MARGIN:g} ({rel:.2f})")
+    if problems:
+        return True, "energy gate ON: " + "; ".join(problems)
+    return (
+        False,
+        f"noise_gate OFF: fan_raw_max_aug {fan_aug:.3f} <= min(threshold-{NOISE_GATE_MARGIN:g}={rel:.2f}, "
+        f"{NOISE_GATE_ABS_MAX:g}) and media/hard-neg raw <= {rel:.2f}",
+    )
+
+
+def _gate_policy_dict() -> Dict[str, Any]:
+    return {
+        "mode": "high_conf_bypass",
+        "bypass_margin": float(GATE_BYPASS_MARGIN),
+        "min_window_rms": float(GATE_MIN_WINDOW_RMS),
+    }
+
+
+def _log_gate(debug: bool, tag: str, threshold: float, fan_metrics: Dict[str, Any], media_raw_max, hard_neg_raw_max, noise_gate: bool, reason: str) -> None:
+    _dbg(
+        debug,
+        f"{tag}: fan_raw_max={fan_metrics.get('fan_raw_max')} "
+        f"fan_raw_max_aug={fan_metrics.get('fan_raw_max_aug')} "
+        f"media_raw_max={media_raw_max} hard_neg_raw_max={hard_neg_raw_max} "
+        f"threshold={threshold:.2f} -> noise_gate={noise_gate} ({reason}); "
+        "raw=" + ", ".join(f"{k}={v:.3f}" for k, v in fan_metrics.get("fan_raw_scores", {}).items())
+        + "; aug=" + ", ".join(f"{k}={v:.3f}" for k, v in fan_metrics.get("fan_aug_scores", {}).items()),
+    )
+
+
+def _resolve_synthetic_neg(args: argparse.Namespace) -> str:
+    """Resolve --synthetic-neg (auto|off|force) with legacy --synthetic fallback."""
+    sn = getattr(args, "synthetic_neg", None)
+    legacy = getattr(args, "synthetic", None)
+    if sn:
+        mode = str(sn)
+    elif legacy is not None:
+        mode = "off" if legacy == "off" else "auto"
+    else:
+        mode = "auto"
+    return mode
+
+
+# ── v0.10 trainer ────────────────────────────────────────────────────────────
 def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
     debug = bool(args.debug)
+    if getattr(args, "eval_only", False):
+        return run_eval_only(args, progress, t_start)
     phrase = " ".join(str(args.phrase).split())
     if not phrase:
         raise wc.WakeError("--phrase tidak boleh kosong")
-
     session_dir = Path(args.session_dir).expanduser()
     out_dir = Path(args.out_dir).expanduser()
     if not session_dir.is_dir():
@@ -1857,74 +2427,69 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise wc.WakeError(f"tidak bisa membuat out-dir {out_dir}: {exc}") from exc
-
-    # Resolve + load the feature models BEFORE synthetic TTS so a missing
-    # onnxruntime / feature models fails fast (no 30 s wasted on TTS).
+    synth_mode = _resolve_synthetic_neg(args)
     feature_dir = wc.resolve_feature_dir(feature_dir=args.feature_dir, model_dir=out_dir)
     _dbg(debug, f"session dir: {session_dir}")
     _dbg(debug, f"out dir:     {out_dir}")
     _dbg(debug, f"feature dir: {feature_dir}")
     _dbg(debug, f"phrase:      {phrase!r}")
-    _dbg(debug, f"synthetic:   {args.synthetic}")
+    _dbg(debug, f"synthetic-neg: {synth_mode} (legacy --synthetic={getattr(args, 'synthetic', None)}); synthetic positives: never generated")
     progress(2, "Menyiapkan model fitur openWakeWord…")
-    # More ORT threads for offline feature extraction (speed); the runtime
-    # helper uses 1 thread to keep CPU low, and BLAS is pinned to 1 thread by
-    # wake_common so the Newton solve stays fast.
     train_ncpu = max(1, min(8, os.cpu_count() or 1))
     models = wc.FeatureModels(feature_dir, ncpu=train_ncpu, debug=debug)
     _dbg(debug, f"feature models loaded (ncpu={train_ncpu})")
 
-    # ── 1. Read user clips, split train / held-out ───────────────────────────
+    # ── 1. Read v0.10 dataset (multi-class; flat sessions map to near/talk) ──
     progress(4, "Membaca sesi latih…")
-    user_pos = load_clip_list(session_dir / "pos", debug)
-    user_neg = load_clip_list(session_dir / "neg", debug)
-    if not user_pos:
-        raise wc.WakeError(
-            f"tidak ada klip positif yang bisa dibaca di {session_dir / 'pos'} "
-            "(butuh pos/*.wav)"
-        )
-    if not user_neg:
-        raise wc.WakeError(
-            f"tidak ada klip negatif yang bisa dibaca di {session_dir / 'neg'} "
-            "(butuh neg/*.wav)"
-        )
-    hp, hn = holdout_counts(len(user_pos), len(user_neg))
-    pos_holdout_idx = set(stratified_holdout_indices(len(user_pos), hp))
-    neg_holdout_idx = set(stratified_holdout_indices(len(user_neg), hn))
-    train_pos_clips = [c for i, c in enumerate(user_pos) if i not in pos_holdout_idx]
-    eval_pos_clips = [c for i, c in enumerate(user_pos) if i in pos_holdout_idx]
-    train_neg_clips = [c for i, c in enumerate(user_neg) if i not in neg_holdout_idx]
-    eval_neg_clips = [c for i, c in enumerate(user_neg) if i in neg_holdout_idx]
-    eval_pos_on_train = hp == 0
-    eval_neg_on_train = hn == 0
-    _dbg(
-        debug,
-        f"stratified holdout: pos indices {sorted(pos_holdout_idx)} "
-        f"({[n for n, _ in eval_pos_clips]}), neg indices {sorted(neg_holdout_idx)} "
-        f"({[n for n, _ in eval_neg_clips]})",
-    )
-    _dbg(
-        debug,
-        f"user clips: pos={len(user_pos)} (train={len(train_pos_clips)}, heldout={hp}), "
-        f"neg={len(user_neg)} (train={len(train_neg_clips)}, heldout={hn})",
-    )
-    for name, pcm in user_pos:
+    ds = load_dataset(session_dir, getattr(args, "hard_neg_dir", None), getattr(args, "noise_wav", []) or [], debug=debug)
+    sp = split_dataset_v2(ds, debug=debug)
+    train_pos_clips = sp["train_pos"]
+    eval_pos_clips = sp["eval_pos"]
+    pos_all = sp["pos_all"]
+    pos_class = sp["pos_class"]
+    train_neg_clips = sp["train_neg"]
+    eval_neg_clips = sp["eval_neg"]
+    neg_class = sp["neg_class"]
+    hard_names = set(sp["hard_names"])
+    pos_multi = bool(ds["pos_multi"])
+    if not pos_all:
+        raise wc.WakeError(f"tidak ada klip positif yang bisa dibaca di {session_dir / 'pos'} (butuh pos/*.wav atau pos/{near,mid,far}/*.wav)")
+    if not sp["neg_all"]:
+        raise wc.WakeError(f"tidak ada klip negatif yang bisa dibaca di {session_dir / 'neg'} (butuh neg/*.wav atau neg/{talk,media,ambient}/*.wav)")
+    if not pos_multi:
+        _warn("sesi flat lama: semua positif dianggap satu kelas (near); far recall tidak terukur")
+    for c in POS_CLASSES:
+        n = len(ds["pos_classes"][c])
+        if n:
+            _dbg(debug, f"  pos/{c}: {n} klip")
+    for c in NEG_CLASSES:
+        n = len(ds["neg_classes"][c])
+        if n:
+            _dbg(debug, f"  neg/{c}: {n} klip")
+    _dbg(debug, f"  noise clips: {[nm for nm, _p in ds['fan_clips']]}; hard negatives: {len(hard_names)} from {ds['hard_dir']}")
+    _dbg(debug, f"  near-miss: {ds['near_miss']}")
+    for name, pcm in pos_all:
         _dbg(debug, f"  user pos {name}: {pcm.size / SAMPLE_RATE:.2f}s")
-    for name, pcm in user_neg:
+    for name, pcm in sp["neg_all"]:
         _dbg(debug, f"  user neg {name}: {pcm.size / SAMPLE_RATE:.2f}s")
     progress(
         6,
-        f"Membaca {len(user_pos)} klip positif, {len(user_neg)} klip negatif "
-        f"(held-out: {len(eval_pos_clips)} positif, {len(eval_neg_clips)} negatif)",
+        f"Membaca {len(pos_all)} klip positif ({', '.join(f'{c}={len(ds['pos_classes'][c])}' for c in POS_CLASSES if ds['pos_classes'][c])}), "
+        f"{len(sp['neg_all'])} negatif (talk={len(ds['neg_classes']['talk'])}, media={len(ds['neg_classes']['media'])}, "
+        f"ambient={len(ds['neg_classes']['ambient'])}, hard={len(hard_names)}; held-out: {len(eval_pos_clips)} pos, {len(eval_neg_clips)} neg)",
     )
 
-    # ── 2. Synthetic TTS augmentation ────────────────────────────────────────
-    synth_pos_paths: List[str] = []
+    if getattr(args, "dry_run", False):
+        progress(100, f"Dry-run: {len(pos_all)} pos, {len(sp['neg_all'])} neg ({len(hard_names)} hard), "
+                      f"{len(ds['fan_clips'])} noise, holdout pos={sp['alloc']} neg={sp['nalloc']}")
+        return 0
+
+    # ── 2. Synthetic TTS: NEGATIVES ONLY ─────────────────────────────────────
     synth_neg_paths: List[str] = []
     synthetic_seconds = 0.0
     synth_reasons: List[str] = []
-    if args.synthetic == "auto":
-        synth_pos_paths, synth_neg_paths, synthetic_seconds, synth_reasons = generate_synthetic(
+    if synth_mode in ("auto", "force"):
+        _sp, synth_neg_paths, synthetic_seconds, synth_reasons = generate_synthetic(
             session_dir=session_dir,
             phrase=phrase,
             edge_arg=args.edge_tts,
@@ -1933,156 +2498,72 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
             progress=progress,
             debug=debug,
         )
+        if synth_mode == "force" and not synth_neg_paths:
+            raise wc.WakeError(
+                "synthetic-neg mode=force tetapi tidak ada klip sintetis negatif yang berhasil dibuat: "
+                + ("; ".join(synth_reasons) if synth_reasons else "TTS tidak tersedia")
+            )
     else:
-        # Explicitly off: no synthetic generation and no reading of any
-        # pre-existing session/synthetic files.
-        progress(10, "Sintetis dimatikan (--synthetic off); memakai klip user saja")
-        _dbg(debug, "synthetic off: skipping TTS and session/synthetic/*")
-
-    # Read synthetic clips (canonical 16 kHz wavs written by generate_synthetic).
-    synth_pos_clips: List[Tuple[str, np.ndarray]] = []
-    for path in synth_pos_paths:
-        try:
-            synth_pos_clips.append((Path(path).name, wc.read_wav_16k_int16(path)))
-        except wc.WakeError as exc:
-            _warn(f"melewati klip sintetis positif {path}: {exc}")
+        progress(10, "Sintetis dimatikan (--synthetic-neg off); memakai klip user saja")
+        _dbg(debug, "synthetic-neg off: skipping TTS and session/synthetic/*")
     synth_neg_clips: List[Tuple[str, np.ndarray]] = []
     for path in synth_neg_paths:
         try:
             synth_neg_clips.append((Path(path).name, wc.read_wav_16k_int16(path)))
         except wc.WakeError as exc:
             _warn(f"melewati klip sintetis negatif {path}: {exc}")
+    synth_pos_clips: List[Tuple[str, np.ndarray]] = []  # synthetic positives are NEVER generated
 
-    # Clean room/fan noise source: only low-energy frames of the user's clips
-    # (never full talking clips).  Used for synthetic mixing, the user-neg
-    # `fanmix` variant, and explicit pure-noise negatives.
-    external_noise = load_noise_wavs(
-        list(getattr(args, "noise_wav", []) or []), session_dir, debug=debug
-    )
-    noise_source = extract_noise_source(
-        list(user_pos) + list(user_neg), extra_noise=external_noise, debug=debug
-    )
+    # ── 2b. Clean noise source (quiet user frames + contiguous fan/ambient/media)
+    user_all_for_noise = list(pos_all) + [(n, p) for n, p in sp["neg_all"]]
+    noise_source = extract_noise_source(user_all_for_noise, extra_noise=ds["ext_for_source"], debug=debug)
     noise_rms = _clip_rms(noise_source) if noise_source.size else 0.0
     _dbg(
         debug,
-        f"noise source: {noise_source.size / SAMPLE_RATE:.2f}s clean low-energy frames, "
-        f"rms={noise_rms:.4f} (user clip rms: pos="
-        + ", ".join(f"{_clip_rms(p):.3f}" for _n, p in train_pos_clips[:4])
-        + " ... neg="
-        + ", ".join(f"{_clip_rms(p):.3f}" for _n, p in train_neg_clips)
-        + ")",
+        f"noise source: {noise_source.size / SAMPLE_RATE:.2f}s, rms={noise_rms:.4f}; "
+        f"external segments from: {[nm for nm, _p in ds['ext_for_source']]}",
     )
-
-    # Level-match synthetic clips to the user's real levels (RMS drawn from the
-    # train user-positive / user-negative RMS distributions times a jitter
-    # factor), then mix the clean room/fan noise at 6/9/12 dB SNR.  This stops
-    # synthetic positives from always being louder than real (quiet) positives
-    # and stops synthetic negatives from all sitting at one level.
-    pos_rms = [_clip_rms(pcm) for _n, pcm in train_pos_clips] or [0.05]
     neg_rms = [_clip_rms(pcm) for _n, pcm in train_neg_clips] or [0.05]
-    pos_rms = [r for r in pos_rms if r > 1e-4] or [0.05]
     neg_rms = [r for r in neg_rms if r > 1e-4] or [0.05]
+    if synth_neg_clips:
+        synth_neg_clips = _level_and_mix(synth_neg_clips, neg_rms, SYNTH_NEG_LEVEL_JITTER, "mixneg", noise_source)
+        _dbg(debug, f"synth level+mix: {len(synth_neg_clips)} neg clips, targets user neg RMS [{min(neg_rms):.3f},{max(neg_rms):.3f}], SNRs {SYNTH_NOISE_SNRS}")
 
-    def _level_and_mix(
-        clips: List[Tuple[str, np.ndarray]],
-        targets: Sequence[float],
-        jitter: Sequence[float],
-        tag: str,
-    ) -> List[Tuple[str, np.ndarray]]:
-        out: List[Tuple[str, np.ndarray]] = []
-        for i, (nm, pcm) in enumerate(clips):
-            rng = np.random.default_rng(
-                (TRAIN_SEED + zlib.crc32(f"{tag}:{nm}".encode("utf-8"))) & 0xFFFFFFFF
-            )
-            target = float(rng.choice(np.asarray(targets, dtype=np.float64))) * float(
-                rng.choice(np.asarray(jitter, dtype=np.float64))
-            )
-            scaled = scale_clip_to_rms(pcm, target)
-            snr = SYNTH_NOISE_SNRS[i % len(SYNTH_NOISE_SNRS)]
-            seed = (TRAIN_SEED + zlib.crc32(f"mix:{tag}:{nm}".encode("utf-8"))) & 0xFFFFFFFF
-            out.append((nm, mix_noise_into_clip(scaled, noise_source, snr, seed)))
-        return out
-
-    if synth_pos_clips:
-        synth_pos_clips = _level_and_mix(
-            synth_pos_clips, pos_rms, SYNTH_POS_LEVEL_JITTER, "mixpos"
-        )
-        synth_neg_clips = _level_and_mix(
-            synth_neg_clips, neg_rms, SYNTH_NEG_LEVEL_JITTER, "mixneg"
-        )
-        _dbg(
-            debug,
-            f"synth level+mix: pos targets from user pos RMS "
-            f"[{min(pos_rms):.3f},{max(pos_rms):.3f}] x {SYNTH_POS_LEVEL_JITTER}; "
-            f"neg targets from user neg RMS [{min(neg_rms):.3f},{max(neg_rms):.3f}] x "
-            f"{SYNTH_NEG_LEVEL_JITTER}; fan noise mixed at SNRs {SYNTH_NOISE_SNRS} dB "
-            f"(user-neg fanmix at {NEGATIVE_FANMIX_SNR_DB:g} dB)",
-        )
-
-    # ── 3. Feature extraction (runtime-aligned windows) ──────────────────────
+    # ── 3. Feature extraction ────────────────────────────────────────────────
     t_feat = time.monotonic()
-    dim = wc.WINDOW_FRAMES * wc.EMBEDDING_DIM
-
-    # 3a. Positive clips: user train clips (augmented) + all user clips for
-    # evaluation (eval windows come from the original context) + synthetic.
-    progress(
-        62,
-        f"Mengekstrak fitur positif ({len(train_pos_clips)} klip user + "
-        f"{len(synth_pos_clips)} sintetis)…",
-    )
+    progress(66, f"Mengekstrak fitur positif ({len(train_pos_clips)} klip user, tanpa sintetis)…")
     pos_blocks: List[np.ndarray] = []
     pos_weights: List[np.ndarray] = []
     eval_pos_windows: Dict[str, np.ndarray] = {}
-    user_pos_by_name = dict(user_pos)
 
-    def _add_pos_clip(windows: np.ndarray, total_weight: float) -> None:
+    def _add_pos_clip(name: str, windows: np.ndarray, total_weight: float) -> None:
         if windows.shape[0] == 0:
             return
         pos_blocks.append(windows.astype(np.float64))
         pos_weights.append(np.full(windows.shape[0], float(total_weight) / windows.shape[0]))
 
     for name, pcm in train_pos_clips:
+        cls = pos_class.get(name, "near")
+        include_far = (not pos_multi) or cls in ("mid", "far")
         wins, eval_w = build_positive_examples(
-            models,
-            pcm,
-            name,
-            augment=True,
-            noise_source=noise_source,
-            noise_rms=noise_rms,
-            debug=debug,
+            models, pcm, name, augment=True, noise_source=noise_source, noise_rms=noise_rms,
+            include_far=include_far, debug=debug,
         )
-        _add_pos_clip(wins, POS_USER_CLIP_WEIGHT)
+        _add_pos_clip(name, wins, POS_USER_CLIP_WEIGHT)
         if eval_w is not None:
             eval_pos_windows[name] = eval_w
-    # Held-out user positives: only the original variant is needed (evaluation).
     for name, pcm in eval_pos_clips:
         _wins, eval_w = build_positive_examples(models, pcm, name, augment=False, debug=debug)
         if eval_w is not None:
             eval_pos_windows[name] = eval_w
-    for name, pcm in synth_pos_clips:
-        wins, _eval_w = build_positive_examples(models, pcm, name, augment=False, debug=debug)
-        _add_pos_clip(wins, POS_SYNTH_CLIP_WEIGHT)
     if not pos_blocks:
         raise wc.WakeError("tidak ada window positif yang bisa dibentuk dari klip yang ada")
     X_pos = np.vstack(pos_blocks)
     W_pos = np.concatenate(pos_weights)
-    progress(
-        68,
-        f"Fitur positif siap: {X_pos.shape[0]} window dari {len(train_pos_clips)} klip user + "
-        f"{len(synth_pos_clips)} sintetis (bobot efektif {W_pos.sum():.1f})",
-    )
+    progress(68, f"Fitur positif siap: {X_pos.shape[0]} window dari {len(train_pos_clips)} klip user (tanpa sintetis; bobot efektif {W_pos.sum():.1f})")
 
-    # 3b. Negative clips: full-context sliding windows for user train negatives
-    # (extra gain/noise variants when the session is short) + synthetic negatives.
-    progress(
-        70,
-        f"Mengekstrak fitur negatif ({len(train_neg_clips)} klip user + "
-        f"{len(synth_neg_clips)} sintetis + noise)…",
-    )
-    # Every real user negative gets all augmentation variants (gain
-    # 0.5/0.7/1.3/1.5, noise, +80 ms shift, room/fan-noise mix); windows are
-    # de-duplicated across variants.  `train_aug_windows` keeps the combined
-    # original+augmented windows for threshold safety-margin evaluation.
+    # 3b. Negatives: user classes + hard negatives (augmented, 4x), pure noise (6x), synthetic (1x)
+    progress(70, f"Mengekstrak fitur negatif ({len(train_neg_clips)} klip user+hard + {len(synth_neg_clips)} sintetis + noise)…")
     user_neg_tags: Tuple[str, ...] = ("orig",) + tuple(NEGATIVE_EXTRA_VARIANTS)
     user_neg_blocks: List[np.ndarray] = []
     noise_neg_blocks: List[np.ndarray] = []
@@ -2091,42 +2572,27 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
     train_aug_windows: Dict[str, np.ndarray] = {}
     noise_neg_windows: Dict[str, np.ndarray] = {}
     for name, pcm in train_neg_clips:
-        wins, orig_wins = build_negative_examples(
-            models, pcm, name, user_neg_tags, noise_source=noise_source, debug=debug
-        )
+        wins, orig_wins = build_negative_examples(models, pcm, name, user_neg_tags, noise_source=noise_source, debug=debug)
         if wins.shape[0]:
             user_neg_blocks.append(wins.astype(np.float64))
             train_aug_windows[name] = wins
         if orig_wins.shape[0]:
             eval_neg_windows[name] = orig_wins
     for name, pcm in eval_neg_clips:
-        _wins, orig_wins = build_negative_examples(
-            models, pcm, name, ("orig",), noise_source=noise_source, debug=debug
-        )
+        _wins, orig_wins = build_negative_examples(models, pcm, name, ("orig",), noise_source=noise_source, debug=debug)
         if orig_wins.shape[0]:
             eval_neg_windows[name] = orig_wins
-    # Explicit pure-noise negatives: the clean noise source at several gains
-    # (0.7x..3.5x), full-context stride-1 windows; high weight in the negative
-    # class and included in threshold selection.
     if noise_source.size:
         for gain in NOISE_NEG_GAINS:
             gain = float(gain)
             wave = wc.float_to_int16(wc.int16_to_float(noise_source) * np.float32(gain))
-            ctx = _context_audio(wave, NEGATIVE_TRAILING_SILENCE)
-            wins = models.streaming_windows(ctx)
+            wins = models.streaming_windows(_context_audio(wave, NEGATIVE_TRAILING_SILENCE))
             nm = f"noise_gain{gain:g}"
             if wins.shape[0]:
                 noise_neg_blocks.append(wins.astype(np.float64))
                 noise_neg_windows[nm] = wins
-                _dbg(
-                    debug,
-                    f"neg {nm}: {wave.size / SAMPLE_RATE:.2f}s noise (rms="
-                    f"{_clip_rms(wave):.4f}) -> {wins.shape[0]} window(s)",
-                )
     for name, pcm in synth_neg_clips:
-        wins, _orig_wins = build_negative_examples(
-            models, pcm, name, ("orig",), debug=debug
-        )
+        wins, _orig_wins = build_negative_examples(models, pcm, name, ("orig",), debug=debug)
         if wins.shape[0]:
             synth_neg_blocks.append(wins.astype(np.float64))
     if not user_neg_blocks and not synth_neg_blocks and not noise_neg_blocks:
@@ -2134,55 +2600,34 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
     n_user_neg = int(sum(b.shape[0] for b in user_neg_blocks))
     n_noise_neg = int(sum(b.shape[0] for b in noise_neg_blocks))
     n_synth_neg = int(sum(b.shape[0] for b in synth_neg_blocks))
-    neg_all_blocks = user_neg_blocks + noise_neg_blocks + synth_neg_blocks
-    X_neg = np.vstack(neg_all_blocks)
+    X_neg = np.vstack(user_neg_blocks + noise_neg_blocks + synth_neg_blocks)
     feature_seconds = time.monotonic() - t_feat
-    progress(
-        72,
-        f"Fitur negatif siap: {X_neg.shape[0]} window dari {len(train_neg_clips)} klip user + "
-        f"{len(synth_neg_clips)} sintetis",
-    )
+    progress(72, f"Fitur negatif siap: {X_neg.shape[0]} window dari {len(train_neg_clips)} klip user+hard + {len(synth_neg_clips)} sintetis + noise")
 
-    # Class weights: positive clips carry POS_*_CLIP_WEIGHT each; total negative
-    # weight = NEG_TO_POS_WEIGHT_RATIO x total positive weight.  Inside the
-    # negative class: pure-noise windows get NEG_NOISE_TO_SYNTH_WEIGHT (6x),
-    # real user-negative speech windows NEG_USER_TO_SYNTH_WEIGHT (4x), synthetic
-    # negatives 1x.  With --synthetic off all negative weight is split between
-    # the user-neg and pure-noise groups.
+    # Class weights: total negative = 2x positive.  Inside negatives: pure-noise
+    # 6x, user/hard negatives 4x, synthetic negatives 1x (per window).
     pos_total_weight = float(W_pos.sum())
     total_neg_weight = NEG_TO_POS_WEIGHT_RATIO * pos_total_weight
     if n_synth_neg == 0:
         synth_neg_window_weight = 0.0
-        if n_noise_neg == 0:
+        if n_noise_neg == 0 or n_user_neg == 0:
             user_neg_window_weight = total_neg_weight / float(max(1, n_user_neg))
-            noise_neg_window_weight = 0.0
-        elif n_user_neg == 0:
-            user_neg_window_weight = 0.0
-            noise_neg_window_weight = total_neg_weight / float(n_noise_neg)
+            noise_neg_window_weight = total_neg_weight / float(max(1, n_noise_neg)) if n_noise_neg and not n_user_neg else 0.0
         else:
-            denom = (
-                NEG_USER_TO_SYNTH_WEIGHT * float(n_user_neg)
-                + NEG_NOISE_TO_SYNTH_WEIGHT * float(n_noise_neg)
-            )
+            denom = NEG_USER_TO_SYNTH_WEIGHT * float(n_user_neg) + NEG_NOISE_TO_SYNTH_WEIGHT * float(n_noise_neg)
             unit_weight = total_neg_weight / denom
             user_neg_window_weight = NEG_USER_TO_SYNTH_WEIGHT * unit_weight
             noise_neg_window_weight = NEG_NOISE_TO_SYNTH_WEIGHT * unit_weight
     else:
-        denom = (
-            NEG_USER_TO_SYNTH_WEIGHT * float(n_user_neg)
-            + NEG_NOISE_TO_SYNTH_WEIGHT * float(n_noise_neg)
-            + float(n_synth_neg)
-        )
+        denom = NEG_USER_TO_SYNTH_WEIGHT * float(n_user_neg) + NEG_NOISE_TO_SYNTH_WEIGHT * float(n_noise_neg) + float(n_synth_neg)
         synth_neg_window_weight = total_neg_weight / denom
         user_neg_window_weight = NEG_USER_TO_SYNTH_WEIGHT * synth_neg_window_weight
         noise_neg_window_weight = NEG_NOISE_TO_SYNTH_WEIGHT * synth_neg_window_weight
-    W_neg = np.concatenate(
-        [
-            np.full(n_user_neg, user_neg_window_weight, dtype=np.float64),
-            np.full(n_noise_neg, noise_neg_window_weight, dtype=np.float64),
-            np.full(n_synth_neg, synth_neg_window_weight, dtype=np.float64),
-        ]
-    )
+    W_neg = np.concatenate([
+        np.full(n_user_neg, user_neg_window_weight, dtype=np.float64),
+        np.full(n_noise_neg, noise_neg_window_weight, dtype=np.float64),
+        np.full(n_synth_neg, synth_neg_window_weight, dtype=np.float64),
+    ])
     user_neg_weight = float(W_neg[:n_user_neg].sum())
     noise_neg_weight = float(W_neg[n_user_neg : n_user_neg + n_noise_neg].sum())
     synth_neg_weight = float(W_neg[n_user_neg + n_noise_neg :].sum())
@@ -2190,53 +2635,27 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
         debug,
         f"training data: pos windows={X_pos.shape[0]} weight={pos_total_weight:.2f}; "
         f"neg windows={X_neg.shape[0]} weight={W_neg.sum():.2f} "
-        f"[user {n_user_neg} win / {user_neg_weight:.2f} wt; noise {n_noise_neg} win / "
-        f"{noise_neg_weight:.2f} wt; synth {n_synth_neg} win / {synth_neg_weight:.2f} wt; "
-        f"per-window user:noise:synth="
-        f"{NEG_USER_TO_SYNTH_WEIGHT:g}:{NEG_NOISE_TO_SYNTH_WEIGHT:g}:1]; "
-        f"ratio neg:pos={W_neg.sum() / pos_total_weight:.2f}; "
-        f"feature extraction {feature_seconds:.2f}s",
+        f"[user+hard {n_user_neg}/{user_neg_weight:.2f} wt; noise {n_noise_neg}/{noise_neg_weight:.2f} wt; "
+        f"synth {n_synth_neg}/{synth_neg_weight:.2f} wt; per-window user:noise:synth=4:6:1]; "
+        f"ratio neg:pos={W_neg.sum() / pos_total_weight:.2f}; feature extraction {feature_seconds:.2f}s",
     )
 
-    # ── 4. Standardise + fit logistic regression (pure numpy) ────────────────
-    progress(
-        74,
-        f"Melatih model logistic regression (C={LOGREG_C:g}, "
-        f"{X_pos.shape[0]}+{X_neg.shape[0]} window)…",
-    )
+    # ── 4. Fit logistic regression ───────────────────────────────────────────
+    progress(74, f"Melatih model logistic regression (C={LOGREG_C:g}, {X_pos.shape[0]}+{X_neg.shape[0]} window)…")
     t_fit = time.monotonic()
     X_all = np.vstack((X_pos, X_neg))
-    y_all = np.concatenate(
-        (np.ones(X_pos.shape[0], dtype=np.float64), np.zeros(X_neg.shape[0], dtype=np.float64))
-    )
+    y_all = np.concatenate((np.ones(X_pos.shape[0], dtype=np.float64), np.zeros(X_neg.shape[0], dtype=np.float64)))
     sw_all = np.concatenate((W_pos, W_neg))
     mean, std = wc.fit_standardizer(X_all)
     X_std = (X_all - mean) / std
     weights, bias, fit_info = wc.fit_logistic_regression(
-        X_std,
-        y_all,
-        C=LOGREG_C,
-        max_iter=LOGREG_MAX_ITER,
-        sample_weight=sw_all,
+        X_std, y_all, C=LOGREG_C, max_iter=LOGREG_MAX_ITER, sample_weight=sw_all,
         debug=(lambda msg: _dbg(debug, msg)) if debug else None,
     )
     fit_seconds = time.monotonic() - t_fit
-    train_pred = (X_std @ weights + bias) >= 0.0
-    train_acc = float(np.mean(train_pred == (y_all > 0.5)))
-    _dbg(
-        debug,
-        f"fit: {X_all.shape[0]}x{X_all.shape[1]}, C={LOGREG_C}, weights pos={W_pos.sum():.1f} "
-        f"neg={W_neg.sum():.1f}, iters={fit_info['iterations']}, "
-        f"obj={fit_info['objective']:.6f}, train_acc={train_acc:.4f}, fit={fit_seconds:.2f}s",
-    )
-    progress(
-        84,
-        f"Model terlatih ({fit_info['iterations']} iterasi, {fit_seconds:.1f} dtk, "
-        f"akurasi latih {train_acc * 100:.0f}%)",
-    )
-
-    # Build the exact model dict (without metrics yet) so the scorer used for
-    # evaluation is identical to the runtime scorer.
+    train_acc = float(np.mean(((X_std @ weights + bias) >= 0.0) == (y_all > 0.5)))
+    _dbg(debug, f"fit: {X_all.shape[0]}x{X_all.shape[1]}, C={LOGREG_C}, weights pos={W_pos.sum():.1f} neg={W_neg.sum():.1f}, iters={fit_info['iterations']}, obj={fit_info['objective']:.6f}, train_acc={train_acc:.4f}, fit={fit_seconds:.2f}s")
+    progress(84, f"Model terlatih ({fit_info['iterations']} iterasi, {fit_seconds:.1f} dtk, akurasi latih {train_acc * 100:.0f}%)")
     base_model: Dict[str, Any] = {
         "version": wc.MODEL_VERSION,
         "phrase": phrase,
@@ -2244,188 +2663,111 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
         "threshold": 0.5,
         "window_frames": wc.WINDOW_FRAMES,
         "feature_dim": wc.FEATURE_DIM,
-        "standardization": {
-            "mean": [float(v) for v in mean.tolist()],
-            "std": [float(v) for v in std.tolist()],
-        },
+        "standardization": {"mean": [float(v) for v in mean.tolist()], "std": [float(v) for v in std.tolist()]},
         "weights": [float(v) for v in weights.tolist()],
         "bias": float(bias),
         "metrics": {},
-        "synthetic": {"pos": len(synth_pos_clips), "neg": len(synth_neg_clips)},
+        "synthetic": {"pos": 0, "neg": len(synth_neg_clips)},
     }
     scorer = wc.ModelScorer(base_model)
 
     # ── 5. Runtime-style evaluation + threshold selection ────────────────────
     t_eval = time.monotonic()
-    progress(86, "Mengevaluasi klip held-out dan semua klip negatif user…")
-    all_pos_scores: Dict[str, float] = {}
-    for name, windows in eval_pos_windows.items():
-        all_pos_scores[name] = _max_score_windows(scorer, windows)
-    all_neg_scores: Dict[str, float] = {}
-    for name, windows in eval_neg_windows.items():
-        all_neg_scores[name] = _max_score_windows(scorer, windows)
-    # Augmented user negatives (train negatives with gain/noise/shift/fan-mix
-    # variants): threshold selection must keep a safety margin above these too.
-    aug_neg_scores: Dict[str, float] = {}
-    for name, windows in train_aug_windows.items():
-        aug_neg_scores[name] = _max_score_windows(scorer, windows)
-    noise_neg_scores: Dict[str, float] = {}
-    for name, windows in noise_neg_windows.items():
-        noise_neg_scores[name] = _max_score_windows(scorer, windows)
-
-    heldout_pos_names = [name for name, _ in eval_pos_clips]
-    heldout_neg_names = [name for name, _ in eval_neg_clips]
-    heldout_pos_scores = {
-        n: all_pos_scores[n] for n in heldout_pos_names if n in all_pos_scores
-    }
-    heldout_neg_scores = {
-        n: all_neg_scores[n] for n in heldout_neg_names if n in all_neg_scores
-    }
-    # Threshold selection uses held-out positives and *all* user negatives
-    # (train + held-out) so it cannot sit on top of a training negative.
-    selection_pos = list(heldout_pos_scores.values())
-    selection_neg = list(all_neg_scores.values())
-    if not selection_pos:
-        selection_pos = list(all_pos_scores.values())
-    if not selection_neg:
-        selection_neg = list(heldout_neg_scores.values())
-    _dbg(
-        debug,
-        "held-out pos scores: "
-        + ", ".join(f"{k}={v:.4f}" for k, v in heldout_pos_scores.items()),
+    progress(86, "Mengevaluasi klip held-out per kelas dan semua negatif user/hard/media/ambient…")
+    all_pos_scores = {n: _max_score_windows(scorer, w) for n, w in eval_pos_windows.items()}
+    all_neg_scores = {n: _max_score_windows(scorer, w) for n, w in eval_neg_windows.items()}
+    aug_neg_scores = {n: _max_score_windows(scorer, w) for n, w in train_aug_windows.items()}
+    noise_neg_scores = {n: _max_score_windows(scorer, w) for n, w in noise_neg_windows.items()}
+    heldout_pos_names = [n for n, _ in eval_pos_clips if n in all_pos_scores]
+    if not heldout_pos_names:
+        heldout_pos_names = list(all_pos_scores.keys())
+    heldout_pos_scores = {n: all_pos_scores[n] for n in heldout_pos_names}
+    pos_hold_by_class: Dict[str, List[float]] = {c: [] for c in POS_CLASSES}
+    for n in heldout_pos_names:
+        pos_hold_by_class.setdefault(pos_class.get(n, "near"), []).append(all_pos_scores[n])
+    heldout_neg_names = [n for n, _ in eval_neg_clips if n in all_neg_scores]
+    heldout_neg_scores = {n: all_neg_scores[n] for n in heldout_neg_names}
+    _dbg(debug, "held-out pos scores: " + ", ".join(f"{k}={v:.4f}" for k, v in heldout_pos_scores.items()))
+    _dbg(debug, "all neg (user+hard) scores: " + ", ".join(f"{k}={v:.4f}" for k, v in all_neg_scores.items()))
+    _dbg(debug, "aug neg scores: " + ", ".join(f"{k}={v:.4f}" for k, v in aug_neg_scores.items()))
+    _dbg(debug, "pure-noise neg scores: " + ", ".join(f"{k}={v:.4f}" for k, v in noise_neg_scores.items()))
+    if not heldout_pos_scores:
+        raise wc.WakeError("tidak ada skor positif held-out untuk memilih threshold")
+    progress(90, "Memilih threshold 0.30–0.90 (overall recall, far recall, FP=0 user/hard/media/ambient/noise, margin)…")
+    threshold, threshold_mode, threshold_scan, threshold_diag = select_threshold_v2(
+        list(heldout_pos_scores.values()), pos_hold_by_class,
+        list(all_neg_scores.values()), list(heldout_neg_scores.values()),
+        aug_neg_scores=list(aug_neg_scores.values()), noise_neg_scores=list(noise_neg_scores.values()),
     )
-    _dbg(
-        debug,
-        "all user neg scores: "
-        + ", ".join(f"{k}={v:.4f}" for k, v in all_neg_scores.items()),
-    )
-    _dbg(
-        debug,
-        "augmented user neg scores: "
-        + ", ".join(f"{k}={v:.4f}" for k, v in aug_neg_scores.items()),
-    )
-    _dbg(
-        debug,
-        "pure-noise neg scores: "
-        + ", ".join(f"{k}={v:.4f}" for k, v in noise_neg_scores.items()),
-    )
-    progress(
-        90,
-        "Memilih threshold dari kandidat 0.30–0.90 (semua neg user + teraugmentasi + noise + margin)…",
-    )
-    threshold, threshold_mode, threshold_scan, threshold_diag = select_threshold(
-        selection_pos,
-        selection_neg,
-        list(heldout_neg_scores.values()),
-        aug_neg_scores=list(aug_neg_scores.values()),
-        noise_neg_scores=list(noise_neg_scores.values()),
-    )
-    pos_scores = list(heldout_pos_scores.values())
-    neg_scores = list(heldout_neg_scores.values())
-    pos_hits = sum(1 for s in pos_scores if s >= threshold)
-    pos_total = len(pos_scores)
-    false_positives = sum(1 for s in neg_scores if s >= threshold)
-    neg_total = len(neg_scores)
-    recall = (pos_hits / float(pos_total)) if pos_total else 0.0
-    all_pos_hits = sum(1 for s in all_pos_scores.values() if s >= threshold)
-    all_neg_fp = sum(1 for s in all_neg_scores.values() if s >= threshold)
+    pos_hits = int(sum(1 for s in heldout_pos_scores.values() if s >= threshold))
+    pos_total = int(len(heldout_pos_scores))
+    recall = pos_hits / float(pos_total) if pos_total else 0.0
+    false_positives = int(sum(1 for s in heldout_neg_scores.values() if s >= threshold))
+    neg_total = int(len(heldout_neg_scores))
+    all_pos_hits = int(sum(1 for s in all_pos_scores.values() if s >= threshold))
+    all_neg_fp = int(sum(1 for s in all_neg_scores.values() if s >= threshold))
+    media_names = [n for n, c in neg_class.items() if c == "media"]
+    ambient_names = [n for n, c in neg_class.items() if c == "ambient"]
+    talk_names = [n for n, c in neg_class.items() if c == "talk"]
+    hard_neg_scores = {n: all_neg_scores[n] for n in hard_names if n in all_neg_scores}
+    media_scores = {n: all_neg_scores[n] for n in media_names if n in all_neg_scores}
+    media_raw_max = max(media_scores.values()) if media_scores else None
+    media_neg_fp = int(sum(1 for s in media_scores.values() if s >= threshold))
+    hard_neg_raw_max = max(hard_neg_scores.values()) if hard_neg_scores else None
+    hard_neg_fp = int(sum(1 for s in hard_neg_scores.values() if s >= threshold))
+    ambient_raw_max = max((all_neg_scores[n] for n in ambient_names if n in all_neg_scores), default=None)
+    ambient_neg_fp = int(sum(1 for n in ambient_names if n in all_neg_scores and all_neg_scores[n] >= threshold))
+    # per-class recall (held-out) and all-pos per-class hits
+    holdout_by_class: Dict[str, Any] = {}
+    for c in POS_CLASSES:
+        hs = pos_hold_by_class.get(c, [])
+        ah = [all_pos_scores[n] for n in all_pos_scores if pos_class.get(n) == c]
+        holdout_by_class[c] = {
+            "hits": int(sum(1 for s in hs if s >= threshold)),
+            "total": int(len(hs)),
+            "recall": (round(sum(1 for s in hs if s >= threshold) / float(len(hs)), 6) if hs else None),
+            "scores": {n: round(float(all_pos_scores[n]), 6) for n in heldout_pos_names if pos_class.get(n) == c},
+            "all_hits": int(sum(1 for s in ah if s >= threshold)),
+            "all_total": int(len(ah)),
+        }
+    far_recall = holdout_by_class[FAR_CLASS]["recall"]
+    far_hits = holdout_by_class[FAR_CLASS]["hits"]
+    far_total = holdout_by_class[FAR_CLASS]["total"]
     eval_seconds = time.monotonic() - t_eval
-    margin_note = ""
-    if threshold_diag["margin_warning"]:
-        margin_note = f" (margin {threshold_diag['margin_above_strong_neg_max']:+.2f} di atas neg max — tipis)"
-        _warn(
-            "threshold margin thd negatif user/teraugmentasi tertinggi hanya "
-            f"{threshold_diag['margin_above_strong_neg_max']:+.3f} "
-            f"(target >= {NEG_MARGIN_TARGET:g}); pertimbangkan data negatif lebih banyak"
-        )
     _dbg(
         debug,
         f"threshold={threshold:.2f} mode={threshold_mode} ideal={threshold_diag['ideal_threshold']:.2f} "
-        f"heldpos_min={threshold_diag['score_pos_min']:.4f} userneg_max={threshold_diag['score_neg_max']:.4f} "
-        f"augneg_max={threshold_diag['score_aug_neg_max']:.4f} "
-        f"margin_strong={threshold_diag['margin_above_strong_neg_max']:+.4f}",
+        f"heldout overall={pos_hits}/{pos_total} far={far_hits}/{far_total} "
+        f"heldout_neg_fp={false_positives}/{neg_total} all_neg_fp={all_neg_fp}/{len(all_neg_scores)} "
+        f"media_fp={media_neg_fp}/{len(media_scores)} hard_fp={hard_neg_fp}/{len(hard_neg_scores)} "
+        f"userneg_max={threshold_diag['score_neg_max']:.4f} aug_max={threshold_diag['score_aug_neg_max']:.4f} "
+        f"noise_max={threshold_diag['score_noise_neg_max']:.4f} margin_strong={threshold_diag['margin_above_strong_neg_max']:+.4f}",
     )
     progress(
         91,
-        f"Evaluasi held-out: recall {pos_hits}/{pos_total} ({recall * 100:.0f}%), "
-        f"FP held-out {false_positives}/{neg_total}, FP semua neg user {all_neg_fp}/{len(all_neg_scores)}, "
-        f"threshold {threshold:.2f}{margin_note}",
+        f"Evaluasi held-out: recall {pos_hits}/{pos_total} (overall), far {far_hits}/{far_total}, "
+        f"FP heldout {false_positives}/{neg_total}, FP semua neg {all_neg_fp}/{len(all_neg_scores)}, threshold {threshold:.2f}",
     )
+
+    # ── 5b. Gate decision: fan aug + media + hard-negative raw scores ────────
+    fan_metrics = compute_fan_metrics(models, scorer, ds["fan_clips"], debug=debug)
+    noise_gate, noise_gate_reason = decide_gate(threshold, fan_metrics, media_raw_max, hard_neg_raw_max)
+    _log_gate(debug, "noise gate", threshold, fan_metrics, media_raw_max, hard_neg_raw_max, noise_gate, noise_gate_reason)
+    fan_raw_max = fan_metrics["fan_raw_max"]
+    fan_raw_max_aug = fan_metrics["fan_raw_max_aug"]
+
     progress(
         95,
-        f"Semua klip user: {all_pos_hits}/{len(all_pos_scores)} positif terdeteksi, "
-        f"FP {all_neg_fp}/{len(all_neg_scores)} negatif",
+        f"Semua klip user: {all_pos_hits}/{len(all_pos_scores)} positif terdeteksi "
+        f"(far {holdout_by_class[FAR_CLASS]['all_hits']}/{holdout_by_class[FAR_CLASS]['all_total']}), "
+        f"FP {all_neg_fp}/{len(all_neg_scores)} neg; noise_gate={noise_gate}",
     )
 
-    # ── 5b. Fan/noise gate decision (conservative) ──────────────────────────
-    # `fan_raw_max`: original fan/room clips only (1.0x), same streaming eval as
-    # --test-wav/held-out positives (1.5 s trailing silence, runtime windows,
-    # raw model score, no gate).
-    # `fan_raw_max_aug`: max over those clips at gains FAN_AUG_GAINS (1.0-2.2x)
-    # AND over longer tiled streams built from the clips (both orders, 30 s) —
-    # short clips at 1.0x can miss bursts/continuation effects that full fan
-    # captures trigger.  The energy gate is turned OFF only when BOTH:
-    #   fan_raw_max_aug <= threshold - NOISE_GATE_MARGIN (0.20)  AND
-    #   fan_raw_max_aug <= NOISE_GATE_ABS_MAX (0.30)
-    # (and noise clips exist); otherwise noise_gate=true (safe default).
-    fan_raw_scores: Dict[str, float] = {}
-    fan_aug_scores: Dict[str, float] = {}
-    for nm, pcm in external_noise:
-        nw = models.streaming_windows(_context_audio(pcm, wc.TRAILING_SILENCE_SECONDS))
-        fan_raw_scores[nm] = _max_score_windows(scorer, nw)
-        base = wc.int16_to_float(pcm)
-        for gain in FAN_AUG_GAINS:
-            gwave = wc.float_to_int16(base * np.float32(gain))
-            gw = models.streaming_windows(_context_audio(gwave, wc.TRAILING_SILENCE_SECONDS))
-            fan_aug_scores[f"{nm}@{gain:g}x"] = _max_score_windows(scorer, gw)
-    if external_noise:
-        # Tiled longer streams (both clip orders) to expose continuation/burst
-        # sensitivity that 5 s clips alone may miss.
-        clips_i16 = [pcm for _nm, pcm in external_noise]
-        stream_n = int(round(FAN_AUG_STREAM_SECONDS * SAMPLE_RATE))
-        for order_tag, ordered in (("fwd", clips_i16), ("rev", list(reversed(clips_i16)))):
-            unit = np.concatenate(ordered).astype(np.int16)
-            reps = int(math.ceil(stream_n / float(max(1, unit.size))))
-            long_stream = np.tile(unit, reps)[:stream_n].astype(np.int16)
-            lw = models.streaming_windows(_context_audio(long_stream, wc.TRAILING_SILENCE_SECONDS))
-            fan_aug_scores[f"tiled_{order_tag}"] = _max_score_windows(scorer, lw)
-    fan_raw_max: Optional[float] = max(fan_raw_scores.values()) if fan_raw_scores else None
-    fan_raw_max_aug: Optional[float] = max(fan_aug_scores.values()) if fan_aug_scores else None
-    if fan_raw_max_aug is not None and fan_raw_max_aug <= float(threshold) - NOISE_GATE_MARGIN and fan_raw_max_aug <= NOISE_GATE_ABS_MAX:
-        noise_gate = False
-        noise_gate_reason = (
-            f"fan_raw_max_aug <= min(threshold - {NOISE_GATE_MARGIN:g}, {NOISE_GATE_ABS_MAX:g}) "
-            f"({fan_raw_max_aug:.3f} <= {min(float(threshold) - NOISE_GATE_MARGIN, NOISE_GATE_ABS_MAX):.3f}); "
-            "fan safely below threshold"
-        )
-    elif fan_raw_max_aug is not None:
-        noise_gate = True
-        noise_gate_reason = (
-            f"fan_raw_max_aug {fan_raw_max_aug:.3f} not safely below threshold "
-            f"(need <= {float(threshold) - NOISE_GATE_MARGIN:.2f} relative and <= {NOISE_GATE_ABS_MAX:g} "
-            f"absolute); energy gate kept ON"
-        )
-    else:
-        noise_gate = True
-        noise_gate_reason = "no fan/noise clips (session/noise/*.wav or --noise-wav); energy gate kept ON"
-    _dbg(
-        debug,
-        f"noise gate: fan_raw_max="
-        f"{'n/a' if fan_raw_max is None else f'{fan_raw_max:.4f}'} "
-        f"fan_raw_max_aug="
-        f"{'n/a' if fan_raw_max_aug is None else f'{fan_raw_max_aug:.4f}'} "
-        f"threshold={threshold:.2f} -> noise_gate={noise_gate} ({noise_gate_reason}); "
-        f"raw="
-        + ", ".join(f"{k}={v:.3f}" for k, v in fan_raw_scores.items())
-        + "; aug="
-        + ", ".join(f"{k}={v:.3f}" for k, v in fan_aug_scores.items()),
-    )
-
-    # ── 6. Assemble metrics, write model.json + metrics.json + --json-out ────
+    # ── 6. Assemble metrics + write model.json / metrics.json / --json-out ───
     trained_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     model_path = (out_dir / MODEL_FILENAME).resolve()
     train_seconds = round(time.monotonic() - t_start, 3)
-
+    gate_policy = _gate_policy_dict()
     result: Dict[str, Any] = {
         "phrase": phrase,
         "trained_at": trained_at,
@@ -2435,7 +2777,7 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
         "false_positives": int(false_positives),
         "neg_total": int(neg_total),
         "threshold": round(float(threshold), 4),
-        "synthetic_pos": int(len(synth_pos_clips)),
+        "synthetic_pos": 0,
         "synthetic_neg": int(len(synth_neg_clips)),
         "train_seconds": float(train_seconds),
         "model_path": str(model_path),
@@ -2446,22 +2788,45 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
             "version": wc.MODEL_VERSION,
             "window_frames": wc.WINDOW_FRAMES,
             "feature_dim": wc.FEATURE_DIM,
-            "synthetic": {"pos": int(len(synth_pos_clips)), "neg": int(len(synth_neg_clips))},
+            "dataset_version": 2,
+            "synthetic": {"pos": 0, "neg": int(len(synth_neg_clips))},
+            "synthetic_neg_mode": synth_mode,
             "synthetic_seconds": round(float(synthetic_seconds), 3),
             "synthetic_skipped_reasons": list(synth_reasons),
             "feature_seconds": round(float(feature_seconds), 3),
             "fit_seconds": round(float(fit_seconds), 3),
             "eval_seconds": round(float(eval_seconds), 3),
             "ml_seconds": round(float(feature_seconds + fit_seconds + eval_seconds), 3),
-            "eval_method": "window streaming runtime dari klip+1.5dtk trailing silence, chunk 25+ (identik dengan runtime dan --test-wav SCORE; diverifikasi sampai 1e-6)",
-            "user_pos_clips": len(user_pos),
-            "user_neg_clips": len(user_neg),
+            "eval_method": "window streaming runtime dari klip+1.5dtk trailing silence, chunk 25+ (identik dengan runtime dan --test-wav SCORE)",
+            "user_pos_clips": len(pos_all),
+            "user_neg_clips": len([n for n in neg_class if n not in hard_names]),
+            "hard_neg_clips": len(hard_names),
             "train_pos_clips": len(train_pos_clips),
             "train_neg_clips": len(train_neg_clips),
-            "heldout_pos": int(hp),
-            "heldout_neg": int(hn),
-            "eval_pos_on_train": bool(eval_pos_on_train),
-            "eval_neg_on_train": bool(eval_neg_on_train),
+            "heldout_pos": len(heldout_pos_names),
+            "heldout_neg": len(heldout_neg_names),
+            "eval_pos_on_train": len(heldout_pos_names) == 0,
+            "eval_neg_on_train": len(heldout_neg_names) == 0,
+            "pos_classes": {c: len(ds["pos_classes"][c]) for c in POS_CLASSES},
+            "neg_classes": {c: len(ds["neg_classes"][c]) for c in NEG_CLASSES},
+            "hard_negatives": {"dir": ds["hard_dir"], "count": len(hard_names), "included": True},
+            "near_miss": {"count": len(ds["near_miss"]), "verified_positives": sum(1 for _n, v in ds["near_miss"] if v)},
+            "holdout_alloc": {"pos": sp["alloc"], "neg": sp["nalloc"]},
+            "holdout_by_class": holdout_by_class,
+            "far_recall": far_recall,
+            "far_hits": int(far_hits),
+            "far_total": int(far_total),
+            "far_recall_target": float(FAR_RECALL_TARGET),
+            "media_neg_fp": int(media_neg_fp),
+            "media_neg_total": int(len(media_scores)),
+            "media_raw_max": None if media_raw_max is None else round(float(media_raw_max), 6),
+            "media_scores": {k: round(float(v), 6) for k, v in media_scores.items()},
+            "hard_neg_fp": int(hard_neg_fp),
+            "hard_neg_total": int(len(hard_neg_scores)),
+            "hard_neg_raw_max": None if hard_neg_raw_max is None else round(float(hard_neg_raw_max), 6),
+            "hard_neg_scores": {k: round(float(v), 6) for k, v in hard_neg_scores.items()},
+            "ambient_raw_max": None if ambient_raw_max is None else round(float(ambient_raw_max), 6),
+            "ambient_neg_fp": int(ambient_neg_fp),
             "train_pos_windows": int(X_pos.shape[0]),
             "train_neg_windows": int(X_neg.shape[0]),
             "train_pos_weight": round(float(pos_total_weight), 4),
@@ -2473,11 +2838,13 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
             "user_neg_window_weight": round(float(user_neg_window_weight), 6),
             "synth_neg_window_weight": round(float(synth_neg_window_weight), 6),
             "neg_user_to_synth_weight": float(NEG_USER_TO_SYNTH_WEIGHT),
+            "neg_noise_to_synth_weight": float(NEG_NOISE_TO_SYNTH_WEIGHT),
             "neg_to_pos_weight_ratio": float(NEG_TO_POS_WEIGHT_RATIO),
             "user_neg_variants": list(user_neg_tags),
-            "train_pos_sources": {"user": len(train_pos_clips), "synthetic": len(synth_pos_clips)},
-            "train_neg_sources": {"user": len(train_neg_clips), "synthetic": len(synth_neg_clips)},
+            "train_pos_sources": {"user": len(train_pos_clips), "synthetic": 0},
+            "train_neg_sources": {"user": len(train_neg_clips) - len(hard_names), "hard": len(hard_names), "synthetic": len(synth_neg_clips)},
             "pos_max_windows_per_variant": int(POS_MAX_WINDOWS_PER_VARIANT),
+            "far_augmentation": {"variants": [t for t, _a, _g in FAR_VARIANTS], "applied_to": "mid/far (flat sessions: all)"},
             "logreg_C": float(LOGREG_C),
             "logreg_solver": str(fit_info.get("solver", "newton")),
             "logreg_iterations": int(fit_info["iterations"]),
@@ -2500,10 +2867,10 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
             "noise_neg_scores": {k: round(float(v), 6) for k, v in noise_neg_scores.items()},
             "noise_neg_windows": int(n_noise_neg),
             "noise_neg_weight": round(float(noise_neg_weight), 4),
-            "neg_noise_to_synth_weight": float(NEG_NOISE_TO_SYNTH_WEIGHT),
             "noise_neg_gains": list(NOISE_NEG_GAINS),
             "noise_frame_rms_max": float(NOISE_FRAME_RMS_MAX),
             "noise_source_rms": round(float(noise_rms), 6),
+            "noise_source_seconds": round(float(noise_source.size) / wc.SAMPLE_RATE, 3),
             "margin_above_neg_max": threshold_diag["margin_above_neg_max"],
             "margin_above_aug_neg_max": threshold_diag["margin_above_aug_neg_max"],
             "margin_above_noise_neg_max": threshold_diag["margin_above_noise_neg_max"],
@@ -2512,22 +2879,16 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
             "margin_target": threshold_diag["margin_target"],
             "neg_margin_target": float(NEG_MARGIN_TARGET),
             "margin_warning": bool(threshold_diag["margin_warning"]),
-            "noise_source_seconds": round(float(noise_source.size) / wc.SAMPLE_RATE, 3),
-            "synth_noise_snrs_db": list(SYNTH_NOISE_SNRS),
-            "negative_fanmix_snr_db": float(NEGATIVE_FANMIX_SNR_DB),
-            "negative_gains": list(NEGATIVE_GAINS),
-            "positive_gains": list(POSITIVE_GAINS),
-            "synth_pos_level_jitter": list(SYNTH_POS_LEVEL_JITTER),
-            "synth_neg_level_jitter": list(SYNTH_NEG_LEVEL_JITTER),
             "threshold_scan": threshold_scan,
+            "gate_policy": gate_policy,
             "noise_gate": bool(noise_gate),
             "fan_raw_max": None if fan_raw_max is None else round(float(fan_raw_max), 6),
             "fan_raw_max_aug": None if fan_raw_max_aug is None else round(float(fan_raw_max_aug), 6),
-            "fan_raw_scores": {k: round(float(v), 6) for k, v in fan_raw_scores.items()},
-            "fan_aug_scores": {k: round(float(v), 6) for k, v in fan_aug_scores.items()},
+            "fan_raw_scores": {k: round(float(v), 6) for k, v in fan_metrics["fan_raw_scores"].items()},
+            "fan_aug_scores": {k: round(float(v), 6) for k, v in fan_metrics["fan_aug_scores"].items()},
             "fan_aug_gains": list(FAN_AUG_GAINS),
             "fan_aug_stream_seconds": float(FAN_AUG_STREAM_SECONDS),
-            "noise_clips": [nm for nm, _ in external_noise],
+            "noise_clips": list(fan_metrics["noise_clips"]),
             "noise_gate_margin": float(NOISE_GATE_MARGIN),
             "noise_gate_abs_max": float(NOISE_GATE_ABS_MAX),
             "noise_gate_reason": noise_gate_reason,
@@ -2539,17 +2900,20 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
             "all_neg_total": int(len(all_neg_scores)),
             "all_pos_scores": {k: round(float(v), 6) for k, v in all_pos_scores.items()},
             "all_neg_scores": {k: round(float(v), 6) for k, v in all_neg_scores.items()},
+            "neg_class_map": dict(neg_class),
+            "pos_class_map": dict(pos_class),
         }
     )
 
     base_model["phrase"] = phrase
     base_model["trained_at"] = trained_at
     base_model["threshold"] = round(float(threshold), 4)
+    base_model["gate_policy"] = gate_policy
     base_model["noise_gate"] = bool(noise_gate)
     base_model["fan_raw_max"] = None if fan_raw_max is None else round(float(fan_raw_max), 6)
-    base_model["fan_raw_max_aug"] = (
-        None if fan_raw_max_aug is None else round(float(fan_raw_max_aug), 6)
-    )
+    base_model["fan_raw_max_aug"] = None if fan_raw_max_aug is None else round(float(fan_raw_max_aug), 6)
+    base_model["media_raw_max"] = None if media_raw_max is None else round(float(media_raw_max), 6)
+    base_model["hard_neg_raw_max"] = None if hard_neg_raw_max is None else round(float(hard_neg_raw_max), 6)
     base_model["metrics"] = metrics
 
     progress(98, f"Menulis model ke {out_dir}…")
@@ -2559,22 +2923,110 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
         json_out = Path(args.json_out).expanduser()
         wc.atomic_write_json(json_out, metrics)
         _dbg(debug, f"metrics juga ditulis ke {json_out}")
-    _dbg(
-        debug,
-        f"model.json: {model_path} ({model_path.stat().st_size if model_path.exists() else 0} bytes); "
-        f"metrics.json: {out_dir / METRICS_FILENAME}; train_seconds={train_seconds}",
-    )
     progress(
         100,
-        f"Selesai — recall {pos_hits}/{pos_total}, FP {all_neg_fp}/{len(all_neg_scores)} neg user, "
-        f"threshold {threshold:.2f}",
+        f"Selesai — recall {pos_hits}/{pos_total} (far {far_hits}/{far_total}), FP {all_neg_fp}/{len(all_neg_scores)} neg, "
+        f"threshold {threshold:.2f}, noise_gate={noise_gate}",
     )
-    # Exactly one RESULT line, at the very end (12 fields in the documented order).
-    print(
-        "RESULT " + json.dumps(result, ensure_ascii=False, allow_nan=False),
-        flush=True,
-    )
+    print("RESULT " + json.dumps(result, ensure_ascii=False, allow_nan=False), flush=True)
     return 0
+
+
+# ── --eval-only: evaluate an existing model on the dataset (no training) ─────
+def run_eval_only(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
+    debug = bool(args.debug)
+    phrase = " ".join(str(args.phrase).split())
+    session_dir = Path(args.session_dir).expanduser()
+    out_dir = Path(args.out_dir).expanduser()
+    if not session_dir.is_dir():
+        raise wc.WakeError(f"session dir tidak ditemukan: {session_dir}")
+    feature_dir = wc.resolve_feature_dir(feature_dir=args.feature_dir, model_dir=out_dir)
+    model = wc.load_model(out_dir)
+    phrase = str(model.get("phrase") or phrase)
+    threshold = float(model["threshold"])
+    progress(2, "Menyiapkan model fitur openWakeWord…")
+    models = wc.FeatureModels(feature_dir, ncpu=max(1, min(8, os.cpu_count() or 1)), debug=debug)
+    progress(4, "Membaca sesi latih…")
+    ds = load_dataset(session_dir, getattr(args, "hard_neg_dir", None), getattr(args, "noise_wav", []) or [], debug=debug)
+    sp = split_dataset_v2(ds, debug=debug)
+    pos_all = sp["pos_all"]
+    pos_class = sp["pos_class"]
+    neg_class = sp["neg_class"]
+    hard_names = set(sp["hard_names"])
+    if not pos_all or not sp["neg_all"]:
+        raise wc.WakeError("sesi tidak punya positif/negatif untuk dievaluasi")
+    progress(40, f"Mengekstrak fitur evaluasi ({len(pos_all)} pos, {len(sp['neg_all'])} neg, {len(ds['fan_clips'])} fan)…")
+    scorer = wc.ModelScorer(model)
+    pos_wins = _orig_windows(models, pos_all, debug)
+    neg_wins = _orig_windows(models, sp["neg_all"], debug)
+    pos_scores = {n: _max_score_windows(scorer, w) for n, w in pos_wins.items()}
+    neg_scores = {n: _max_score_windows(scorer, w) for n, w in neg_wins.items()}
+    eval_pos_names = [n for n, _ in sp["eval_pos"] if n in pos_scores]
+    eval_neg_names = [n for n, _ in sp["eval_neg"] if n in neg_scores]
+    holdout_by_class: Dict[str, Any] = {}
+    for c in POS_CLASSES:
+        hs = [pos_scores[n] for n in eval_pos_names if pos_class.get(n) == c]
+        ah = [pos_scores[n] for n in pos_scores if pos_class.get(n) == c]
+        holdout_by_class[c] = {"hits": int(sum(1 for s in hs if s >= threshold)), "total": int(len(hs)),
+                               "recall": (round(sum(1 for s in hs if s >= threshold) / float(len(hs)), 6) if hs else None),
+                               "all_hits": int(sum(1 for s in ah if s >= threshold)), "all_total": int(len(ah))}
+    far = holdout_by_class[FAR_CLASS]
+    pos_hits = int(sum(1 for n in eval_pos_names if pos_scores[n] >= threshold))
+    pos_total = len(eval_pos_names)
+    recall = pos_hits / float(pos_total) if pos_total else 0.0
+    heldout_neg_fp = int(sum(1 for n in eval_neg_names if neg_scores[n] >= threshold))
+    media_names = [n for n, c in neg_class.items() if c == "media"]
+    media_scores = {n: neg_scores[n] for n in media_names if n in neg_scores}
+    hard_scores = {n: neg_scores[n] for n in hard_names if n in neg_scores}
+    media_raw_max = max(media_scores.values()) if media_scores else None
+    hard_neg_raw_max = max(hard_scores.values()) if hard_scores else None
+    fan_metrics = compute_fan_metrics(models, scorer, ds["fan_clips"], debug=debug)
+    noise_gate_rec, reason = decide_gate(threshold, fan_metrics, media_raw_max, hard_neg_raw_max)
+    all_neg_fp = int(sum(1 for n, s in neg_scores.items() if s >= threshold))
+    result: Dict[str, Any] = {
+        "phrase": phrase, "trained_at": str(model.get("trained_at", "")), "recall": round(float(recall), 6),
+        "pos_hits": pos_hits, "pos_total": pos_total, "false_positives": heldout_neg_fp,
+        "neg_total": len(eval_neg_names), "threshold": round(threshold, 4),
+        "synthetic_pos": 0, "synthetic_neg": int(model.get("synthetic", {}).get("neg", 0)),
+        "train_seconds": round(time.monotonic() - t_start, 3), "model_path": str((out_dir / MODEL_FILENAME).resolve()),
+    }
+    metrics: Dict[str, Any] = dict(result)
+    metrics.update({
+        "eval_only": True,
+        "holdout_by_class": holdout_by_class,
+        "far_recall": far["recall"], "far_hits": far["hits"], "far_total": far["total"],
+        "all_pos_hits": int(sum(1 for s in pos_scores.values() if s >= threshold)),
+        "all_pos_total": len(pos_scores),
+        "all_neg_false_positives": all_neg_fp, "all_neg_total": len(neg_scores),
+        "media_neg_fp": int(sum(1 for s in media_scores.values() if s >= threshold)),
+        "media_raw_max": None if media_raw_max is None else round(float(media_raw_max), 6),
+        "hard_neg_fp": int(sum(1 for s in hard_scores.values() if s >= threshold)),
+        "hard_neg_raw_max": None if hard_neg_raw_max is None else round(float(hard_neg_raw_max), 6),
+        "fan_raw_max": None if fan_metrics["fan_raw_max"] is None else round(float(fan_metrics["fan_raw_max"]), 6),
+        "fan_raw_max_aug": None if fan_metrics["fan_raw_max_aug"] is None else round(float(fan_metrics["fan_raw_max_aug"]), 6),
+        "fan_raw_scores": {k: round(float(v), 6) for k, v in fan_metrics["fan_raw_scores"].items()},
+        "fan_aug_scores": {k: round(float(v), 6) for k, v in fan_metrics["fan_aug_scores"].items()},
+        "gate_policy": model.get("gate_policy"), "noise_gate": bool(model.get("noise_gate", True)),
+        "noise_gate_recommended": bool(noise_gate_rec), "noise_gate_reason": reason,
+        "holdout_pos_scores": {n: round(float(pos_scores[n]), 6) for n in eval_pos_names},
+        "holdout_neg_scores": {n: round(float(neg_scores[n]), 6) for n in eval_neg_names},
+        "all_pos_scores": {k: round(float(v), 6) for k, v in pos_scores.items()},
+        "all_neg_scores": {k: round(float(v), 6) for k, v in neg_scores.items()},
+        "pos_class_map": dict(pos_class), "neg_class_map": dict(neg_class),
+        "synthetic": {"pos": 0, "neg": int(model.get("synthetic", {}).get("neg", 0))},
+    })
+    wc.atomic_write_json(out_dir / METRICS_FILENAME, metrics)
+    if args.json_out:
+        wc.atomic_write_json(Path(args.json_out).expanduser(), metrics)
+    _dbg(debug, f"eval-only: threshold={threshold:.2f} recall={pos_hits}/{pos_total} far={far['hits']}/{far['total']} "
+                f"all_neg_fp={all_neg_fp}/{len(neg_scores)} media_max={media_raw_max} hard_max={hard_neg_raw_max} "
+                f"fan_max={fan_metrics['fan_raw_max']} fan_aug={fan_metrics['fan_raw_max_aug']} "
+                f"noise_gate(model)={model.get('noise_gate', True)} recommended={noise_gate_rec}")
+    progress(100, f"Eval-only selesai — threshold {threshold:.2f}, recall {pos_hits}/{pos_total}, far {far['hits']}/{far['total']}, FP {all_neg_fp}/{len(neg_scores)}")
+    print("RESULT " + json.dumps(result, ensure_ascii=False, allow_nan=False), flush=True)
+    return 0
+
+
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

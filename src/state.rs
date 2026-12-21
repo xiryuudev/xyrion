@@ -456,6 +456,19 @@ pub struct WakeTrainMetrics {
     pub synthetic_neg: u32,
     pub train_seconds: f32,
     pub model_path: String,
+    /// Far/standing positive recall (v0.10 multi-class dataset). `None` for
+    /// flat sessions where far clips were not recorded/identified.
+    pub far_hits: Option<u32>,
+    pub far_total: Option<u32>,
+    pub far_recall: Option<f32>,
+    /// Whether the model's adaptive energy gate is enabled (`noise_gate`).
+    pub gate_on: Option<bool>,
+    /// Raw fan/room scores from the trainer (for the health card).
+    pub fan_raw_max: Option<f32>,
+    pub fan_raw_max_aug: Option<f32>,
+    /// Size of the hard-negative bank / near-miss bank used by the trainer.
+    pub hard_neg_count: u32,
+    pub near_miss_count: u32,
 }
 
 /// Info about the currently saved custom wake-word model on disk.
@@ -471,6 +484,18 @@ pub struct WakeModelInfo {
     pub neg_total: Option<u32>,
     pub threshold: f32,
     pub model_path: String,
+    /// v0.10 health-card fields (all optional for older `model.json` files).
+    pub far_hits: Option<u32>,
+    pub far_total: Option<u32>,
+    pub far_recall: Option<f32>,
+    pub gate_on: Option<bool>,
+    pub fan_raw_max: Option<f32>,
+    pub fan_raw_max_aug: Option<f32>,
+    /// Number of clips currently in the hard-negative / near-miss banks.
+    pub hard_neg_count: u32,
+    pub near_miss_count: u32,
+    /// Synthetic negatives used by the last training run (`0` for old models).
+    pub synthetic_neg: u32,
 }
 
 /// Live state of the in-app wake-word training wizard (shown in Settings →
@@ -495,6 +520,13 @@ pub struct WakeTrainState {
     pub neg_target_ms: u32,
     /// Overall progress estimate 0..1.
     pub progress: f32,
+    /// v0.10 multi-phase wizard: `near` | `mid` | `far` | `neg_talk` |
+    /// `neg_media` | `ambient` | `training` | `evaluating` | `done` | `""`.
+    pub phase: String,
+    /// 1-based index of the current recording phase (1..=6; 0 outside).
+    pub phase_index: u32,
+    /// Total recording phases (6 in the v0.10 flow: 3 positive + 3 negative).
+    pub phase_total: u32,
     pub error: Option<String>,
     /// Set when a training run finishes successfully; also copied to `model`.
     pub result: Option<WakeTrainMetrics>,
@@ -672,6 +704,65 @@ pub enum BackendMsg {
 
 pub type BackendTx = Sender<BackendMsg>;
 
+/// One-shot request from the UI/CLI/IPC to the wake listener thread to save
+/// its current ring buffer (false-trigger = "wrong", near-miss = "miss").
+#[derive(Clone, Debug)]
+pub struct WakeSaveRequest {
+    /// "wrong" | "miss"
+    pub kind: String,
+    pub note: String,
+    pub at: Instant,
+    /// Optional explicit path to save to (tests); empty = auto path.
+    pub out_path: String,
+}
+
+/// Live state of the overlay/orb process (O1–O13). Kept in `SharedState` so
+/// the tray, CLI and UI can show status without talking to the socket.
+#[derive(Clone, Debug)]
+pub struct OverlayState {
+    /// Overlay process is running and answered `ready`.
+    pub running: bool,
+    /// Overlay process is usable (running, socket ok, QML loaded).
+    pub available: bool,
+    /// A scene is currently shown.
+    pub active: bool,
+    /// "interactive" | "passive" | "mixed"
+    pub mode: String,
+    pub title: String,
+    pub scene_id: u64,
+    pub since: Option<Instant>,
+    /// Orb overlay state.
+    pub orb_visible: bool,
+    pub orb_pinned: bool,
+    /// idle | arriving | listening | thinking | speaking | executing | awaiting | error | offline
+    pub orb_state: String,
+    pub orb_x: Option<f32>,
+    pub orb_y: Option<f32>,
+    pub orb_bubble_open: bool,
+    pub last_error: Option<String>,
+}
+
+impl Default for OverlayState {
+    fn default() -> Self {
+        Self {
+            running: false,
+            available: false,
+            active: false,
+            mode: String::new(),
+            title: String::new(),
+            scene_id: 0,
+            since: None,
+            orb_visible: false,
+            orb_pinned: false,
+            orb_state: "idle".into(),
+            orb_x: None,
+            orb_y: None,
+            orb_bubble_open: false,
+            last_error: None,
+        }
+    }
+}
+
 pub struct SharedState {
     pub config: Config,
     pub state: AssistantState,
@@ -698,6 +789,14 @@ pub struct SharedState {
     pub job_save_result: Option<JobSaveResult>,
     /// In-app wake-word training progress + current custom-model info.
     pub wake_train: WakeTrainState,
+    /// Pending one-shot request for the wake listener ring buffer (CLI/UI).
+    pub wake_save_request: Option<WakeSaveRequest>,
+    /// True while a wake-origin turn is being recorded/verified (W4). The orb
+    /// overlay stays hidden until verification accepts, so false triggers from
+    /// media/ambient audio never flash the orb.
+    pub wake_verifying: bool,
+    /// Overlay/orb live state (O1–O13).
+    pub overlay: OverlayState,
     /// While `Some(t)` with `t > now`, the custom personal wake model is
     /// bypassed (auto falls back to KWS/Whisper) after repeated wake false
     /// triggers (e.g. fan/room noise scoring above the model threshold).
@@ -751,6 +850,9 @@ impl SharedState {
             job_runs: Vec::new(),
             job_save_result: None,
             wake_train: WakeTrainState::default(),
+            wake_save_request: None,
+            wake_verifying: false,
+            overlay: OverlayState::default(),
             wake_custom_suppressed_until: None,
             wake_paused_until: None,
             confirm: None,
@@ -801,12 +903,16 @@ impl SharedState {
         ok: bool,
     ) -> u64 {
         let id = self.next_id();
+        let title = title.into();
+        // Q3: never surface secrets in Activity (tool failures, API errors, …).
+        let summary = crate::redaction::redact_secrets(&summary.into());
+        let detail = detail.map(|d| crate::redaction::redact_secrets(&d));
         self.activity.push(ActivityItem {
             id,
             time: Self::now_time(),
             kind,
-            title: title.into(),
-            summary: summary.into(),
+            title,
+            summary,
             detail,
             ok,
         });

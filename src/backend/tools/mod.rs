@@ -3,8 +3,11 @@
 
 pub mod bash;
 pub mod fs;
+pub mod inbox;
 pub mod input;
 pub mod jobs;
+pub mod layar;
+pub mod overlay;
 pub mod skills_tools;
 pub mod system;
 pub mod web;
@@ -109,6 +112,9 @@ pub(crate) fn is_builtin_name(name: &str) -> bool {
             | "update_skill"
             | "test_skill"
             | "tampilkan"
+            | "layar"
+            | "overlay"
+            | "inbox"
             | "minta_input"
             | "tanya_user"
     )
@@ -583,6 +589,74 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
     ));
 
     v.push(ToolDef::new(
+        "layar",
+        "Lihat layar & jendela secara native. action: `info` (ukuran logis, kursor, output, window fokus, status overlay), `windows` (daftar window niri: app_id/title/workspace/fokus/floating/ukuran), `screenshot` (simpan PNG ke cache & lampirkan ke model bila vision; window=true untuk window fokus; overlay disembunyikan saat capture), `ocr` (OCR layar/window/path → baris teks + bbox logis), `find` (cari teks di layar via OCR → bbox + skor). Koordinat overlay selalu piksel logis (mis. 1536x864).",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["info", "windows", "screenshot", "ocr", "find"], "description": "Aksi layar." },
+                "text": { "type": "string", "description": "Teks yang dicari (wajib untuk action=find; opsional untuk ocr)." },
+                "window": { "type": "boolean", "description": "true = ambil/OCR window fokus saja (screenshot/ocr/find)." },
+                "path": { "type": "string", "description": "Opsional untuk ocr/find: path gambar lokal (default: screenshot layar)." },
+                "lang": { "type": "string", "description": "Bahasa OCR tesseract (default eng)." }
+            },
+            "required": ["action"]
+        }),
+    ));
+
+    v.push(ToolDef::new(
+        "inbox",
+        "Akses native ke Inbox aplikasi (pengingat, hasil job, pertanyaan terjadwal). action: `list` (tampilkan item dengan ID `#n`, status baru/dibaca), `mark_read` (butuh `id`), `mark_all_read`, `clear`. Selalu pakai tool ini untuk membaca/menandai Inbox — JANGAN pakai bash/sqlite3; UI langsung ter-refresh.",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "mark_read", "mark_all_read", "clear"], "description": "Aksi inbox." },
+                "id": { "type": ["integer", "string"], "description": "ID item untuk mark_read (angka atau '#12')." }
+            },
+            "required": ["action"]
+        }),
+    ));
+
+    v.push(ToolDef::new(
+        "overlay",
+        "Tampilkan konten di overlay layar penuh (Quickshell layer-shell, koordinat piksel logis). Pakai untuk gambar/galeri/slide (interactive), menunjuk (pointer), menyorot (highlight), coret-coret/ink (draw), teks/HUD (text/hud), atau membersihkan (clear). `anchor` bisa `{text:'…'}` (dicari via OCR), `{region:[x,y,w,h]}`, `{window:true}`, atau koordinat `x`+`y`. Untuk menunjuk lalu mengklik, set `move_cursor:true` (menggerakkan kursor nyata via absptr). Jangan pakai overlay untuk laporan/tabel panjang/PDF/video — itu tetap `tampilkan` (jendela).",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["image", "gallery", "pointer", "highlight", "draw", "text", "hud", "clear", "status", "scene"], "description": "Aksi overlay." },
+                "path": { "type": "string", "description": "Path/URL gambar (image)." },
+                "paths": { "type": "array", "items": { "type": "string" }, "description": "Daftar path/URL gambar (image/gallery; >1 = galeri)." },
+                "title": { "type": "string", "description": "Judul overlay/gallery." },
+                "caption": { "type": "string", "description": "Keterangan gambar." },
+                "index": { "type": "integer", "description": "Indeks awal galeri (0-based)." },
+                "interval_ms": { "type": "integer", "description": "Auto-advance galeri (ms; 0/omit = manual)." },
+                "actions": { "type": "array", "items": { "type": "object", "properties": {"id": {"type": "string"}, "label": {"type": "string"}, "role": {"type": "string"}}, "required": ["label"] }, "description": "Tombol aksi overlay/gallery (klik → pesan user '[overlay] <label>')." },
+                "anchor": { "type": "object", "description": "Anchor untuk pointer/highlight: {text:'…'} | {region:[x,y,w,h]} | {window:true}." },
+                "x": { "type": "number", "description": "Koordinat X logis (pointer/highlight/text)." },
+                "y": { "type": "number", "description": "Koordinat Y logis." },
+                "w": { "type": "number", "description": "Lebar highlight (opsional)." },
+                "h": { "type": "number", "description": "Tinggi highlight (opsional)." },
+                "label": { "type": "string", "description": "Label pointer/highlight." },
+                "shape": { "type": "string", "description": "Bentuk highlight: rect|ellipse|underline." },
+                "steps": { "type": "array", "items": { "type": "object" }, "description": "Pointer multi-langkah: [{x,y,label?,duration_ms?,anchor?}]." },
+                "move_cursor": { "type": "boolean", "description": "Pointer: gerakkan kursor nyata ke target (absptr) — pakai bila AI perlu mengklik/mengetik di sana." },
+                "strokes": { "type": "array", "items": { "type": "object" }, "description": "Draw: [{points:[[x,y],…], color?, width?, arrow?, close?}]." },
+                "shapes": { "type": "array", "items": { "type": "object" }, "description": "Draw: shapes (line/arrow/rect/ellipse/underline)." },
+                "write": { "type": "array", "items": { "type": "object" }, "description": "Draw: [{x,y,text,size?,color?}]." },
+                "points": { "type": "array", "items": { "type": "array", "items": {"type": "number"} }, "description": "Draw: satu stroke bebas [[x,y],…]." },
+                "text": { "type": "string", "description": "Teks untuk text/hud." },
+                "position": { "type": "string", "description": "Text/HUD: top|center|bottom|at." },
+                "progress": { "type": "number", "description": "HUD: progress 0..1." },
+                "ttl_ms": { "type": "integer", "description": "Auto-hide passive layer (ms; default 8000)." },
+                "style": { "type": "string", "description": "Gaya visual opsional." },
+                "color": { "type": "string", "description": "Warna opsional (#rrggbb)." },
+                "scene": { "type": "object", "description": "Scene JSON kustom (advanced; lihat plan §4.3)." }
+            },
+            "required": ["action"]
+        }),
+    ));
+
+    v.push(ToolDef::new(
         "tampilkan",
         "Tampilkan konten rich atau pratinjau media di jendela tambahan (panel artefak) di samping chat. Mode klasik: laporan Markdown, tabel, blok kode panjang, dokumen, atau diagram mermaid. Mode media: gambar, audio, video, PDF, dokumen Office (docx/xlsx/pptx/odt/ods/odp/doc/xls/ppt/rtf), teks/kode, CSV, JSON, atau galeri beberapa file — berikan path/URL di `content` atau `paths`; jenis dideteksi otomatis dari isi file, bukan ekstensi (mis. file WebP bernama .jpg tetap tampil benar sebagai gambar). `format` default `auto`. Boleh dipanggil beberapa kali untuk beberapa jendela terpisah. Mengembalikan \"Ditampilkan di jendela: <title>\". Path lokal harus absolut atau diawali `~/`; URL harus http(s). Path sensitif (mis. ~/.ssh, ~/.config/xyrion) diblokir. Kategori izin: `system`. Untuk gambar di dalam chat, `![alt](/path/atau/url)` juga dirender inline; `tampilkan` dipakai untuk jendela artefak/galeri. Tidak tersedia di job latar (tidak ada jendela/user). Contoh: gambar `{title:\"Wallpaper\", content:\"/home/user/Pictures/1.jpg\"}`; galeri `{title:\"Galeri\", format:\"gallery\", paths:[\"/tmp/a.jpg\",\"/tmp/b.png\"]}`; PDF `{title:\"Laporan\", content:\"~/Documents/laporan.pdf\"}`; video `{title:\"Demo\", content:\"/tmp/demo.mp4\"}`; audio `{title:\"Lagu\", content:\"/tmp/lagu.mp3\"}`; office `{title:\"Anggaran\", content:\"/tmp/anggaran.xlsx\"}`; CSV `{title:\"Data\", content:\"/tmp/data.csv\"}`; JSON `{title:\"Config\", content:\"/tmp/config.json\"}`; teks `{title:\"Log\", content:\"/tmp/app.log\"}`; Markdown `{title:\"Laporan\", content:\"# Laporan\\n...\", format:\"markdown\"}`; mermaid `{title:\"Alur\", content:\"graph TD; A-->B\", format:\"mermaid\"}`.",
         json!({
@@ -593,7 +667,8 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
                 "format": { "type": "string", "enum": ["auto", "markdown", "mermaid", "image", "audio", "video", "pdf", "office", "document", "text", "csv", "json", "gallery"], "description": "Jenis tampilan. `auto` (default): path/URL yang ada → penampil media (jenis dari isi file); Markdown/teks biasa → jendela Markdown. `markdown`: Markdown literal apa adanya. `mermaid`: diagram mermaid (content = kode diagram). `image`/`audio`/`video`/`pdf`/`office`/`document`/`text`/`csv`/`json`: paksa jenis media dari path/URL (`office`/`document` = dokumen Office; `text` = teks/kode dari file; tanpa path, `text` tetap Markdown). `gallery`: beberapa item (paths array atau content multi-baris) dalam satu jendela galeri/playlist." },
                 "paths": { "type": "array", "items": { "type": "string" }, "description": "Daftar path lokal (absolut atau ~/...) atau URL http(s) untuk galeri/beberapa item sekaligus. `files` diterima sebagai alias. Bila `paths` diisi, `content` boleh kosong atau hanya deskripsi." }
             },
-            "required": ["title"]
+            "target": { "type": "string", "enum": ["auto", "overlay", "window"], "description": "Routing media gambar/galeri: auto (overlay bila aktif), overlay (paksa overlay), window (paksa jendela). Dokumen/audio/video/PDF selalu jendela." },
+                "required": ["title"]
         }),
     ));
 
@@ -688,11 +763,12 @@ pub(crate) fn log_tool_error(paths: &crate::config::AppPaths, kind: &str, detail
         .append(true)
         .open(&path)
     {
+        let safe = crate::redaction::redact_secrets(detail).replace('\n', " ");
         let _ = writeln!(
             file,
             "{} [{kind}] {}",
             chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-            detail.replace('\n', " ")
+            safe
         );
     }
 }
@@ -931,6 +1007,9 @@ impl Worker {
             "update_skill" => self.tool_update_skill(&cfg, &args),
             "test_skill" => self.tool_test_skill(&cfg, &args),
             "tampilkan" => self.tool_tampilkan(&cfg, &args),
+            "layar" => self.tool_layar(&cfg, &args),
+            "overlay" => self.tool_overlay(&cfg, &args),
+            "inbox" => self.tool_inbox(&cfg, &args),
             "minta_input" => self.tool_minta_input(&cfg, &args),
             "tanya_user" => self.tool_tanya_user(&cfg, &args),
             _ if name.starts_with("skill_") => self.tool_run_skill(&cfg, name, &args),

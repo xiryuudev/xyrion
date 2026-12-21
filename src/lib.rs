@@ -1,16 +1,22 @@
 pub mod backend;
+pub mod backup;
 pub mod config;
+pub mod cursor;
 pub mod db;
+pub mod doctor;
 pub mod files;
 pub mod i18n;
 pub mod ipc;
 pub mod media;
+pub mod overlay;
+pub mod redaction;
 pub mod schedule;
 pub mod selftest;
 pub mod state;
 pub mod stt;
 pub mod ui;
 pub mod voice;
+pub mod wake_runtime;
 pub mod wake_train;
 
 /// App version string. CI sets `XYRION_BUILD_VERSION` so nightly builds can

@@ -15,6 +15,34 @@
 
 ---
 
+## Status eksekusi — v0.10 wave 1 (21 Des 23:35, sedang berjalan)
+
+> Ringkas: **kode wave 1 sudah terpasang & tes otomatis hijau**; yang tersisa adalah uji lapangan user (rekam sesi 40 klip + 2 uji lapangan), uji LLM live untuk `layar`/`overlay`, verifikasi visual tray, commit/push/CI/nightly, dan pembaruan evidence/final plan. Detail per item di bawah; bukti utama di `/tmp/xyrion-v010-shots/` + `docs/architecture.md` §13.
+
+| Area | Status | Bukti / catatan |
+|---|---|---|
+| **M0** baseline & O0 spike | ✅ | Quickshell layer-shell + `mask`/`keyboardFocus`/SocketServer + screenshot niri terbukti; `scripts/overlay_smoke.py` 11/11; baseline wake 05:44 tercatat di §2 |
+| **W3** trainer/helper/eval Python | ✅ | `wake-python` report: `--synthetic-neg auto/off/force`, hard-neg dir, 3-distance + 3 neg classes, gate_policy/noise_gate, `wake_eval.py`; mini session 13/13, far 1/1, neg 0/14, fan 0 det; back-compat 36/5/2 |
+| **W1/W2/W4/W5/W6/W8-backend** | ✅ | `wake-rust`: ring 15 s + pre-roll 3 s, strict/lenient/off `decide_verification`, auto-save `false-*`, `wake.jsonl`, breakers, `xyrion wake wrong/miss/log/test/status`, 6-phase recording + trainer args + metrics fields; tests `voice::` 36 + `wake_` 63 |
+| **W7/W8 UI** | ✅ | `wake-ui`: 6-phase chips/progress, health card (far recall/gate/fan/bank/synthetic), tombol Salah deteksi/Tadi aku panggil, verify-mode + synthetic-neg settings, 44 key i18n; `ui::` 80 passed, `wake_train::` 28 |
+| **W9/W10** data 3 jarak + uji lapangan | ⏳ | **Butuh user**: rekam sesi 40 klip (near 16/mid 12/far 12 + talk/media/ambient 4×5 dtk) & 2 uji lapangan (15 mnt YouTube/lofi, 10 mnt obrolan, panggilan jauh/dekat, fan). Model 05:44 lama belum punya `gate_policy`/far recall → wajib retrain untuk health card + `high_conf_bypass` |
+| **Verifikasi live strict** | ✅/⚠️ | Saat tes live, model lama memicu false detection dari audio Discord (skor 0.83–0.97); **strict menolak semua** (`accepted:false`, `phrase_match:false`), auto-save `hard-negatives/false-20261221-2303*/2305*/2306*.wav`, tidak ada pesan ke LLM/TTS. Latensi awal 6–12 dtk saat build berat; verifikasi dipersempit ke pre-roll 3 dtk saja → **ukur ulang saat idle** (target ≤1,5 dtk) |
+| **O0/O2–O6 QML** | ✅ | `overlay-qml`: host layer-shell + mask/focus dinamis, image zoom/pan/close, gallery/slides/actions, pointer/highlight/draw/write/text/toast/HUD (passive transparan), orb states + bubble + menu + drag + act/tether + card-pull + reduced motion + error; smoke 11/11 exit 0; screenshot `/tmp/xyrion-v010-shots/overlay-qml/` |
+| **O1 `layar`** | ✅ (live LLM ⏳) | Tool native `layar info|windows|screenshot|ocr|find` + anchor `{text}/{region}/{window}`; screenshot men-suspend overlay 1,5 dtk; belum diuji lewat panggilan LLM nyata (uji live menyusul) |
+| **O7/O8 tool + routing** | ✅ | `overlay` tool + permission; `tampilkan` images/gallery → overlay (`target` auto/overlay/window, fallback window); prompt diperbarui; test routing + `backend::tests` hijau |
+| **O11–O13 orb + kursor + animasi** | ✅ | `window_mode="orb"` default; orb hidden/summon/state/auto-hide/pin, bubble input, menu, drag persist, fallback compact, prewarm; `orb_glide`/`orb_act` + absptr; card pull; `xyrion orb …` live (show/state/act/hide/bubble + screenshot) |
+| **Q1 `layar`** | ✅ | lihat O1 |
+| **Q2 `xyrion doctor`** | ✅ | 28 cek read-only; live: 24 ok, 2 warn (socket stale saat app mati, target 20,6 GB), 0 fail, 2 skip; `--json/--disk/--clean` wired |
+| **Q3 redaksi rahasia** | ✅ | `redaction` 14 test; hook `tool-errors.log` + Activity; sudah-masked `••••••` dipertahankan; `minta_input` test hijau |
+| **Q4 backup/restore** | ✅/⏳ | `backup now` live → `/mnt/xiryuudrive/xyrion-backup/20261221-225533` (57 file, 566 KB, DB+config+skills+model, MANIFEST sha256); restore belum diuji live (unit 18 test di temp dir; restore menolak saat app hidup; pre-restore backup) |
+| **Q5 disk guard** | ✅ | `doctor --disk` & `--clean` dry-run/`--apply` (hanya cache aman; belum `--apply` di data asli) |
+| **Q6 hotkey/tray/panic** | ✅/⏳ | niri keybinds `Mod+Shift+Space`/`Mod+Shift+O` ditambahkan (backup `keybinds.kdl.bak.xyrion-*`, reload); tray menu diperluas; `xyrion stop` clear+hide. Klik tray belum diuji manual |
+| **Q7 Inbox native + CLI** | ✅/⏳ | Tool `inbox` + `xyrion inbox` + `[#id]` di `inbox_block` + prompt larang sqlite3 + refresh live; `inbox list` live (kosong); uji mark-read dengan item sementara belum |
+| **Tes otomatis** | ✅ | `cargo test --lib`: **477 passed, 0 failed, 7 ignored**; `cargo fmt --all -- --check` bersih; `cargo test --all-targets` dijalankan sebelum commit |
+| **Docs** | ✅ | README v0.10 highlights + CLI/config/hotkeys; `docs/architecture.md` §13; plan ini |
+| **Commit/push/CI/install** | ❕ | commit lokal + push `main` → nightly.35; pasang via updater/artifact; app dijalankan ulang hidden dengan `window_mode="orb"`; DB/model/recording diverifikasi utuh |
+| **Sisa** | | rekam sesi 40 klip + 2 uji lapangan; ukur latensi verifikasi idle; live LLM `layar`/`overlay`/`tampilkan`; restore live di app tertutup; tray click; screenshot Settings wake; final evidence & plan update |
+
 ## 0. Cara pakai & aturan keputusan
 
 - **Audit per-ID:** tiap item punya ID dan rekomendasi. Default: ikuti rekomendasi. Kamu cukup menulis **perubahan** di catatan review, mis. *"A7 setuju; W5 Nanti; tambah: X"*. Item baru (W/O/Q) punya kotak `[ ] Ya [ ] Tidak [ ] Nanti`.

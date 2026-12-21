@@ -8,6 +8,8 @@ Xyrion is a native Rust desktop app: a floating hologram orb that listens with s
 - **Version:** 0.2.0
 
 > **Status in one paragraph.** Xyrion is Linux-first; Windows support is planned for later. Wake-word detection is active and optional. **v0.9 adds in-app personal wake-word training** (Settings → Voice & wake → **Wake word training** / **Latih wake word**): Xyrion records 24×2 s clips of your phrase (default `Hei Xyrion`) plus 25 s of negatives, optionally adds synthetic TTS voices (online Edge + local Piper; text only, never your recordings), trains a small classifier on openWakeWord v0.5.1 feature extractors + pure-numpy logistic regression on CPU, evaluates it on held-out clips and activates `~/.local/share/xyrion/models/wake-custom/model.json` — all local, no account, ~1–2 minutes of training. `audio.wake_engine = "auto"` (default) then prefers that personal model, falls back to a trained **sherpa-onnx keyword-spotting (KWS)** model (`hey xiryuu`/`hei xyrion` variants, ~160 ms, offline, CPU-light), and finally to the VAD-gated local Whisper `tiny` + fuzzy matcher; `kws`, `custom`, and `whisper` pin one path. The mic is released the moment wake fires (and while training runs); when the KWS helper, venv, model files, or a phrase mapping are missing it falls through automatically. The legacy VAD auto-calibrates to your microphone's ambient noise floor (`audio.vad_threshold` is a minimum, not a fixed level), so noisy mics no longer keep it "listening" forever. KWS is **not** Porcupine (its free tier was discontinued on 30 June 2026); the in-app trainer uses openWakeWord's shared mel/embedding feature models (Apache-2.0) with its own classifier — no openWakeWord pretrained models and no cloud training. KWS alone was measured weak on “Hei Xyrion” (3/15 TTS clips; standalone “Hei Xyrion” and “Xyrion” alone 0), which is why the trainer exists; see [Wake word training (in-app)](#wake-word-training-in-app) and [Voice input, wake word, and speech-to-text](#voice-input-wake-word-and-speech-to-text) for measured recall/false-positive numbers, the demo-model caveat, and the one-time setup script. Speech recognition is **cloud-first when keys are configured**: `voice.stt_provider = "auto"` tries **Gemini Transcribe 1** (free Google AI Studio key) → **Groq Whisper** (`whisper-large-v3`, free key) → local Whisper (`whisper-rs`, cached model) and falls back to local on any cloud failure; with no keys it is local Whisper only (`ggml-small-q5_1.bin`, offline, CPU-heavy). **When a cloud provider is used, the recorded utterance audio is sent to that provider**; without keys, recorded audio never leaves the machine. Xyrion starts hidden in the system tray by default when a StatusNotifier tray host is available and window hiding is supported (on Wayland/niri this currently uses XWayland for the window so hide/reveal works; pure Wayland without XWayland opens normally and quits on ×); the wake phrase, `xyrion trigger`, or the tray menu surfaces the window. TTS defaults to the free online **Google Translate TTS** voice (`google:auto`; no API key, chunks streamed so speech starts quickly), falling back automatically to Microsoft Edge TTS (`edge:*`) and then local Piper (`piper:*`); spoken text is sent to Google when the default is used — pick `piper:id_ID-news_tts-medium` for fully offline speech. The assistant can request multi-field user input (username/password/token/choices; passwords are masked and redacted from Activity/logs) via `minta_input`, or multiple-choice + free-text opinions via `tanya_user` (recommended badges, multi-select, "Lainnya"), shown above the composer in dashboard mode and in a separate floating window in compact mode. Working input paths: wake word, push-to-talk via `xyrion trigger` (bind it to a niri keybind), `xyrion toggle`, the **Mic** button in the compact orb and the Chat composer, typed messages, and `xyrion ask "..."`. Recent work adds a **media preview** layer on top of this release: `tampilkan` auto-detects local paths and `http(s)` URLs by file content and opens images, audio, video, PDFs, Office documents, text/CSV/JSON, or galleries in resizable viewer windows; Markdown `![alt](...)` images render inline in chat and Markdown artifacts; and files dropped onto the main or artifact window open a preview (see [Media preview](#media-preview)); it also upgrades voice input with cloud-first STT and the trained KWS wake engine (see [Voice input, wake word, and speech-to-text](#voice-input-wake-word-and-speech-to-text)). The v0.7 work turns `baca_file` into native file ingestion for PDF, modern Office, text/data, images (vision attachments), EPUB, email, subtitles, archives, and audio/video metadata + transcription; attaches those images and scanned PDF pages to the next vision-model request when the active profile has `vision = true` (see [Native file reading and vision](#native-file-reading-and-vision-baca_file)); and **removes the built-in `screenshot` tool and its permission category** (no `grim` dependency, no built-in screen capture — build a skill with `buat_skill` or use your own tools if you need screenshots). Only generic built-in skills ship in the repository; machine-specific skills (niri control, user-built screenshot helpers, media/app shortcuts, …) are intentionally **not** shipped and are created locally by you or the assistant. The **v0.8 work** overhauls scheduled jobs: five modes (`inbox`, `notify` default, `chat`, `ask`, `routine` with `deliver`), full schedules (once, interval, daily, weekly, monthly, weekdays, and 5-field cron) with optional `until`/`count`, per-job alert overrides (`notify`/`sound`/`speak`/`open_window`), startup catch-up (`once`/`skip`), run history, a dedicated **Jobs** tab with a full editor and history, and 24 built-in tools (`ubah_job` and `jalankan_job` join the job tools); scheduled alerts can now use desktop notifications (`notify-send`), sound (`canberra-gtk-play`/`paplay`) and TTS, while `chat`/`ask` jobs run foreground LLM turns (see [Scheduled jobs, modes & Inbox](#scheduled-jobs-modes--inbox)). The **v0.9 work** adds in-app personal wake-word training: a Settings → Voice & wake trainer panel (`src/ui/wake_train.rs` + `src/wake_train.rs`), the `scripts/wake_common.py` / `wake_train.py` / `wake_custom.py` helper stack (openWakeWord feature extractors + pure-numpy logistic regression), `wake_engine = "auto" | "kws" | "custom" | "whisper"`, default phrase `"Hei Xyrion"`, and a `wake_custom` runtime helper plus an updated `scripts/setup-wake-kws.sh` that installs `onnxruntime` and the openWakeWord feature models (see [Wake word training (in-app)](#wake-word-training-in-app)). **v0.9.1 (2026-12-20, same day) hardens the trainer and runtime against false triggers on fan/room noise**, found when a real-voice model woke every few seconds in a silent room with only a fan: user negatives now dominate training (4× synthetic weight) and are augmented with gain/noise/fan mixing; fan/room noise from your own negatives is mixed into synthetic clips; threshold selection keeps a ≥0.12 margin above original + augmented negatives; the helper gates stationary fan/room energy before emitting a detection; a wake-origin transcript is still checked after STT: it is accepted if it fuzzy-matches `audio.wake_phrase` **or** the recorded utterance has real speech-like energy (≥300 ms of 100 ms frames at ≥0.06 RMS); only low-energy recordings (fan/room/silence, where STT hallucinates unrelated phrases) are dropped before any chat/LLM/TTS, with a toast; wake re-arms after a 1.8 s cooldown; and 2 false triggers in 90 s suspend the personal model for 2 min (3 pause all wake for 60 s). The user's real-voice model + recordings and the earlier TTS demo model were removed after their incidents; **no personal model is installed now** (KWS fallback), and users should train with their own voice, talking normally in their own voice during the 25 s negatives (fan/room sound stays on). **v0.9.2 (same day)** fixes the next bug found in real use: a command spoken after the wake phrase was rejected because the phrase had been spoken *before* recording started (e.g. wake → "Tampilkan jadwal besok." → toast "Wake diabaikan…" and, after 2 commands, the personal model suspended for 2 minutes). Wake-origin commands are now accepted when the recorded utterance contains real speech-like energy (≥300 ms of 100 ms frames at ≥0.06 RMS, or the transcript matches the wake phrase); only low-energy fan/room/silence recordings with unrelated transcripts are dropped. Fan captures produce at most 100–200 ms above 0.06, and real commands are longer/louder; manual Mic/trigger turns are unchanged. The user's new real-voice model (trained 13:19, threshold 0.65) triggers reliably and its recordings showed **raw fan score 0.993/0.997** — the helper's energy gate is what blocks fan (0 detections); trainer hardening against quiet-positive/loud-negative level confounding is tracked separately. **v0.9.3 (same day)** addresses the three follow-ups from real use: (1) **wake training is now real-voice-first**: 36 positive clips (24 near the laptop + 12 standing at your usual calling distance) and 25 s of negatives split into 10 s silent room/fan + 15 s normal speech; synthetic samples are **off by default**; the 10 s ambient clip is also used as pure fan/room negatives, the trainer uses a stratified holdout and far-field augmentation, and a new **adaptive gate** disables the helper's energy gate only when the model's (augmented/tiled) fan scores are safely below the threshold — so far/quiet calls can be detected while fan stays blocked. A custom helper that fails transiently is now retried every 30 s instead of leaving KWS active for the rest of the session. (2) **Reasoning effort**: `none` (also `off`/`disabled`) now sends `enable_thinking: false` (the gateway ignored `reasoning_effort: "none"` and kept thinking; verified 0 reasoning tokens, blocking + streaming + tool calls); low/high/max are still sent as `reasoning_effort` but this gateway does not grade them. (3) **Chat overflow hardening**: message rows are pinned to the chat viewport, user bubbles cap at 70%/600 px with an 8 px right margin, markdown breaks long unbroken tokens at finite widths, and the tool-step summary header is truncated.
+>
+> **v0.10 (wave 1) adds:** Wake Word 2.0 (3-distance training, real & synthetic negatives, hard-negative bank, strict STT verification, auto-saved false triggers, gate policy, health card), **Overlay 2.0 + floating orb overlay** (default `window_mode = "orb"`, interactive image/gallery/pointer/highlight/draw/text/HUD, AI-cursor orb with bubble/menu/drag/tether/card-pull animations, `layar`/`overlay` tools, `tampilkan` routing), and quick wins: `xyrion doctor`, secret redaction, backup/restore, disk guard, hotkeys/tray/panic, native Inbox tool + CLI.
 
 ---
 
@@ -63,6 +65,80 @@ What that means in practice:
 | MCP servers | `donsetch` and `bladebro` are configured by default but **not installed by `install.sh`**; they are separate, optional tools. `xyrion selftest` reports each enabled server's binary as `PASS` or `SKIP` (missing ones are a warning, never a failure); web search/fetch still work via the built-in fallback and browser tools are simply absent. |
 | Settings | Everything is editable in-app and saved to `~/.config/xyrion/config.toml` without restarting (tray/window-mode settings apply on the next launch). No onboarding wizard yet. |
 | Approval prompts | Modal with Approve/Reject (Enter/Esc). Voice confirmation is not supported. Background jobs (`inbox`/`notify`/`routine`) cannot prompt and fail confirm-required tool calls; foreground scheduled `chat`/`ask` turns behave like user turns and can show the modal. |
+
+---
+
+### v0.10 — wave 1 (Wake 2.0 · Overlay/Orb 2.0 · Quick wins)
+
+**Wake Word 2.0**
+- Training wizard records **near 16 / mid 12 / far 12** positive clips (40 total) plus **talk / media / ambient** negatives (4×5 s each) and keeps a local **hard-negative bank** (`wake-training/hard-negatives/`) + near-miss clips (`wake-training/near-miss/`).
+- Trainer (`scripts/wake_train.py`) never synthesizes positives; `--synthetic-neg auto|off|force` adds **negative-only** synthetic clips (Edge/Piper voices, e.g. YouTube endings). Old flat `pos/neg/noise` sessions still train.
+- **Two-stage verification** (`audio.wake_verify = "strict"` default, `"lenient"`, `"off"`): after a wake detection, a local Whisper pass over the 3 s pre-roll (model `audio.wake_verify_model`, default `base`) must find the wake phrase; the command transcript comes from the normal STT pass. Rejected detections never reach the LLM/TTS: the clip is auto-saved as `hard-negatives/false-<ts>.wav` (+ `.json`), logged to `logs/wake.jsonl`, and shown as "Bukan panggilan — diabaikan". Pause/suppress breakers trigger after repeated false triggers.
+- **Gate policy** `high_conf_bypass` (in `model.json`): when `noise_gate` is on, a score ≥ `threshold + audio.wake_bypass_margin` (default 0.10) bypasses the energy gate; `noise_gate` is disabled only when conservative fan/media/hard-negative scores stay safely below threshold. Trainer metrics include far recall, media/hard-negative false positives, `fan_raw_max/_aug`, `gate_on`.
+- **Feedback:** `xyrion wake wrong [note]` / `xyrion wake miss [note]`, tray/health-card buttons "Salah deteksi" / "Tadi aku panggil", `xyrion wake status|log [n]|test <wav>`. `xyrion wake test` can replay a WAV through the helper without touching the live listener.
+- Health card (Settings → Voice & wake) shows recall, **far recall**, false positives, threshold, gate + fan score, hard-negative/near-miss counts, synthetic-negative count and warnings for missing/weak far data.
+
+**Overlay 2.0 + Orb overlay**
+- `window_mode = "orb"` is the new default: the 420×420 compact window is replaced by a **floating orb overlay** on a Quickshell layer-shell surface (`overlay/shell.qml`, materialized to `~/.local/share/xyrion/tools/overlay/`); the dashboard/Settings stay a normal window. `compact`/`full` remain fallbacks; if the overlay cannot start or crashes, `orb` falls back to the compact window automatically.
+- Orb lifecycle: hidden when idle → flies in on wake/hotkey/tray/`xyrion trigger`/`ask` → reflects `Listening`/`Thinking`/`Executing`/`Speaking`/`Awaiting`/`Error` → auto-hides after `ui.orb_auto_hide_ms` (default 6000; pin with `ui.orb_pin` or `xyrion orb pin`). Left-click opens a mini input bubble (text + Mic/Stop + send + dashboard); right-click menu (Salah deteksi, Tadi aku panggil, Pin, Tutup overlay, Buka dashboard, Keluar); drag repositions (persisted to `~/.local/share/xyrion/overlay/orb.json`); double-click opens the dashboard.
+- **AI cursor:** orb glides with spring/tether to pointer targets; `overlay pointer move_cursor:true` or `xyrion orb act <x> <y>` also moves the real pointer via `xyrion-absptr` (and the `computer_use` skill can call `xyrion orb act` before click/move). The OS arrow is not hidden or replaced — the orb is an independent AI actor.
+- **Overlay scenes** (tool `overlay`): `image`/`gallery` interactive (zoom 1–5×, pan, arrows/keyboard ←/→, thumbnails, actions, Esc/click-outside/×/watchdog); `pointer` (ring/spotlight/label/steps via OCR `anchor:{text}` or `x,y`), `highlight` (rect/ellipse/underline draw-on), `draw` (freehand strokes, shapes, arrows, write), `text`/`hud`, `toast`; passive layers are click-through with no backdrop.
+- **Card pull:** overlay cards animate orb → anchor → tether → card spring; real artifact windows (Markdown/tables/PDF/video) still use niri's 200 ms open animation + an orb gesture (niri does not expose window positions for a true pixel-perfect drag). `tampilkan` routes image/gallery requests to the overlay automatically (`target: "overlay"|"window"` overrides; docs/audio/video/PDF stay windows); failure falls back to the artifact window.
+- `xyrion overlay ping|status|clear|suspend <ms>|image <path>|gallery <paths…>` for CLI/debug. `overlay reduced_motion = true` (or `XYRION_OVERLAY_REDUCED_MOTION=1`) switches to short fades; animations are "calm holographic" — no confetti/shake.
+
+**Quick wins**
+- `xyrion doctor [--json|--disk|--clean [--apply]]` — 28 read-only checks (config, reasoning_effort, LLM key, audio, TTS, whisper, wake venv/helper/model/threshold/gate, overlay qs/qml/socket/mode, niri, ydotool/absptr, playerctl, disks, cache/target sizes, battery, version). `--clean` only removes safe caches >7 days (dry-run unless `--apply`); never DB/models/wake-training/skills/config/backups.
+- `xyrion backup [now|list]` → `/mnt/xiryuudrive/xyrion-backup/YYYYMMDD-HHMMSS/` (DB via sqlite `.backup` + `quick_check`, config, skills, wake model+metrics, `MANIFEST.txt` sha256; recordings opt-in; rotate `backup.keep` default 14). `xyrion restore <stamp|prefix>` refuses while the app socket is live, verifies the manifest + DB before touching data, keeps a `pre-restore-<ts>` copy in `~/.local/share/xyrion/backups/`, and requires a restart.
+- Secret redaction (`redaction::redact_secrets`) applied before writing `logs/tool-errors.log` and Activity entries; already-masked UI values (`••••••`) are preserved.
+- Hotkeys/tray/panic: `Mod+Shift+Space` → `xyrion trigger`; `Mod+Shift+O` → `xyrion stop` (cancel speech + hide orb/overlay; also works as panic); tray menu adds Salam, Salah deteksi, Tadi aku panggil, Jeda wake 1 jam, Lanjutkan wake, Tampilkan/sembunyikan orb, Pin/unpin orb, Tutup overlay, Buka dashboard. `xyrion stop` always cancels TTS/request and clears overlay/orb.
+- **Inbox native + CLI:** on-device tool `inbox(action=list|mark_read|mark_all_read|clear, id?)` and `xyrion inbox list|read <id>|read-all|clear`; items show `#id` in the prompt block; every mutation refreshes the live UI without restart. The system prompt now forbids using `bash`/`sqlite3` to read or mutate app state (Inbox/memory/jobs/notes) and points to native tools.
+
+**Config additions (all optional, defaults shown in `config.toml`)**
+```toml
+[ui]
+window_mode = "orb"          # "orb" (default) | "compact" | "full"
+orb_auto_hide_ms = 6000      # 0 = never auto-hide
+orb_pin = false
+orb_size = 64
+
+[overlay]
+enabled = true
+orb_enabled = true
+reduced_motion = false
+orb_fps = 60
+prewarm = true
+allow_remote_images = false
+# qml_dir = ""              # optional override
+# max_session_s = 600
+# idle_shutdown_s = 300
+
+[audio]
+wake_verify = "strict"       # "strict" (default) | "lenient" | "off"
+wake_verify_model = "base"   # "base" | "tiny" | "small"
+wake_verify_threshold = 0.5
+wake_bypass_margin = 0.10
+wake_min_window_rms = 0.012
+wake_ring_seconds = 15.0
+wake_pre_roll_ms = 3000
+wake_synthetic_neg = true
+
+[backup]
+dir = "/mnt/xiryuudrive/xyrion-backup"
+keep = 14
+include_recordings = false
+
+[permissions]
+overlay = "auto"
+inbox = "auto"
+```
+
+**Known limits (honest)**
+- Real artifact windows cannot be dragged pixel-perfect by the orb: niri does not expose window positions and animates its own open (200 ms); overlay cards get the full card-pull animation, real windows get an orb gesture + niri open.
+- The OS pointer arrow remains visible; the orb is an AI presence/tether actor, not a replacement cursor.
+- The 21 Dec 05:44 wake model predates v0.10 (`gate_policy` absent → legacy gate, no bypass). Re-train (3-distance + real negatives) to get the health-card far recall and the `high_conf_bypass` policy; recorded field sessions + 2 field tests are still the acceptance step.
+- Strict verification latency is CPU-dependent; on the loaded dev laptop during early tests it took 6–12 s, so verification was reduced to the 3 s pre-roll only (command transcript comes from the normal STT pass). Re-measure on an idle machine against the ≤1.5 s target in the field test.
+- The overlay is loaded from the materialized `~/.local/share/xyrion/tools/overlay/` copy (refreshed from the checkout on start when available); deleting the data copy without the checkout requires re-running the installer/repair.
+- `xyrion restore` requires the app to be closed; restore does not restart it automatically.
 
 ---
 
@@ -717,13 +793,15 @@ Add to `~/.config/niri/config.kdl`:
 
 ```kdl
 binds {
-    // Push-to-talk: start listening in the running Xyrion instance.
-    Mod+Space { spawn "xyrion" "trigger"; }
+    // Push-to-talk: start listening + summon the orb in the running Xyrion instance.
+    Mod+Shift+Space { spawn "xyrion" "trigger"; }
 
-    // Optional: toggle listening/stop with one key.
-    Mod+Shift+Space { spawn "xyrion" "toggle"; }
+    // Stop / panic: cancel speech + request, clear the overlay and hide the orb.
+    Mod+Shift+O { spawn "xyrion" "stop"; }
 }
 ```
+
+(v0.10 ships with these two binds added to this machine's `~/.config/niri/cfg/keybinds.kdl`, with a backup next to it. If you prefer `Mod+Space`, keep only one of the two.)
 
 Pick keys that do not collide with your existing binds. `xyrion trigger` sends a one-line command to the running app over the Unix socket and returns `listening`; if the app is not running it prints `xyrion is not running (...)` and exits non-zero, so you can also wrap it in a launcher/notification rule.
 
@@ -747,7 +825,14 @@ xyrion                 Launch the desktop app
 xyrion trigger         Tell the running app to start listening (bind this to a hotkey)
 xyrion toggle          Start listening when idle, stop when active
 xyrion ask <text>      Send a text request to the running app (reply is spoken if voice mode is on)
-xyrion stop            Stop speaking / cancel the current request
+xyrion stop            Stop speaking / cancel + clear overlay + hide orb (panic)
+xyrion orb <cmd>       show|hide|toggle|pin|unpin|reset|act <x> <y>|bubble|state <s>|status
+xyrion overlay <cmd>   ping|status|clear|suspend <ms>|image <path>|gallery <paths…>|show '<json>'
+xyrion wake <cmd>      status|log [n]|test <wav>|wrong [note]|miss [note]
+xyrion inbox <cmd>     list|read <id>|read-all|clear
+xyrion doctor [opts]   Health checks (--disk, --clean [--apply], --json)
+xyrion backup [now|list]  Backup DB/config/skills/wake model (default /mnt/xiryuudrive/xyrion-backup)
+xyrion restore <id>    Restore a backup (app must be closed; pre-restore copy is kept)
 xyrion selftest        Run non-interactive backend checks
 xyrion --version       Print version
 xyrion --help          Show help
@@ -763,6 +848,13 @@ xyrion ask "remind me to stretch in 10 minutes"
 xyrion ask "what's the weather in Bandung?"   # typed, spoken reply
 xyrion stop                    # barge-in / cancel current request or speech
 xyrion toggle                  # one-key start/stop
+xyrion orb show                # summon the floating orb (window_mode="orb")
+xyrion overlay image ~/Pictures/foto.png   # show an image on the layer-shell overlay
+xyrion wake wrong "bukan aku"  # save the ring buffer as a false-trigger hard negative
+xyrion wake test /tmp/fan.wav  # replay a WAV through the wake helper
+xyrion inbox list               # list Inbox items with #ids
+xyrion doctor --disk           # disk/cache report
+xyrion backup now              # backup to /mnt/xiryuudrive/xyrion-backup
 ```
 
 ### 6. Self-test

@@ -16,6 +16,22 @@ pub enum TrayAction {
     Show,
     NewChat,
     Settings,
+    /// Start listening ("Salam").
+    Trigger,
+    /// Save the ring buffer as a false-trigger clip.
+    Wrong,
+    /// Save the ring buffer as a near-miss clip.
+    Miss,
+    /// Pause wake listening for 1 hour.
+    PauseWake,
+    /// Resume wake listening / clear suppression.
+    ResumeWake,
+    /// Toggle orb overlay visibility.
+    OrbToggle,
+    /// Toggle orb pin (no auto-hide).
+    OrbPin,
+    /// Close overlay scene + hide orb.
+    ClearOverlay,
     Quit,
 }
 
@@ -124,7 +140,18 @@ impl ksni::Tray for XyrionTray {
             .into()
         };
         vec![
-            item("Show Xyrion", TrayAction::Show),
+            item("Salam (mulai dengar)", TrayAction::Trigger),
+            MenuItem::Separator,
+            item("Salah deteksi", TrayAction::Wrong),
+            item("Tadi aku panggil", TrayAction::Miss),
+            item("Jeda wake 1 jam", TrayAction::PauseWake),
+            item("Lanjutkan wake", TrayAction::ResumeWake),
+            MenuItem::Separator,
+            item("Tampilkan / sembunyikan orb", TrayAction::OrbToggle),
+            item("Pin / unpin orb", TrayAction::OrbPin),
+            item("Tutup overlay", TrayAction::ClearOverlay),
+            MenuItem::Separator,
+            item("Buka dashboard", TrayAction::Show),
             item("New Chat", TrayAction::NewChat),
             item("Settings", TrayAction::Settings),
             MenuItem::Separator,

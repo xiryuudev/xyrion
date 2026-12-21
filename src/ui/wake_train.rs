@@ -4,16 +4,25 @@
 //! `DeleteWakeModel`) drives `SharedState::wake_train`; this module only reads
 //! the per-frame [`Ctx::snap`] snapshot and renders:
 //!
-//! 1. the current personal model (phrase, recall/false-positive/threshold/
-//!    trained-at metrics, inline delete confirmation);
-//! 2. the start form (phrase input, optional synthetic samples, short guide);
-//! 3. a live progress panel while `wake_train.active` (stage, big recording
-//!    heading, backend message, progress bar, counters, cancel);
+//! 1. the personal-model health card (recall, far recall, false positives,
+//!    threshold, energy gate + fan score, negative bank, synthetic negatives,
+//!    trained-at, contextual warnings, inline delete confirmation) plus the
+//!    "Salah deteksi" / "Tadi aku panggil" bank buttons, which queue a
+//!    one-shot `SharedState.wake_save_request` for the wake listener;
+//! 2. the full-session start form (phrase input, synthetic-negatives toggle,
+//!    6-phase guide);
+//! 3. a live progress panel while `wake_train.active`: 6 phase chips
+//!    (near/mid/far + talking/media/ambient), big recording heading, backend
+//!    message, progress bar, counters and cancel;
 //! 4. the result / failure / cancelled cards once a run ends.
 //!
-//! All visible strings go through `wake_train_*` i18n keys (EN + ID). Phrase
-//! input / checkbox / delete-confirmation flags live in [`SettingsUi`] so they
-//! survive frame-to-frame and tab switches without being reset while typing.
+//! The v0.10 wizard is driven by `wake_train.{phase, phase_index, phase_total,
+//! pos_done, pos_target, pos_far_from, neg_done_ms, neg_target_ms, message}`;
+//! targets are never hardcoded (the constants here are only fallbacks for old
+//! backends). All visible strings go through `wake_train_*` i18n keys (EN +
+//! ID). Phrase input / checkbox / delete-confirmation flags live in
+//! [`SettingsUi`] so they survive frame-to-frame and tab switches without
+//! being reset while typing.
 
 use std::time::Duration;
 
@@ -30,10 +39,18 @@ use super::{theme, widgets, Ctx};
 
 /// Fallback wake phrase shown when no model / no phrase was provided yet.
 const DEFAULT_PHRASE: &str = "Hei Xyrion";
-/// Positive clip count used for display before the backend reports a target.
-const DEFAULT_POS_TARGET: u32 = 36;
-/// Negative recording length used for display before the backend reports one.
-const DEFAULT_NEG_TARGET_MS: u32 = 25_000;
+/// Positive clip count used for display before the backend reports a target
+/// (v0.10 full wizard: 16 near + 12 mid + 12 far = 40).
+const DEFAULT_POS_TARGET: u32 = 40;
+/// 1-based index of the first far/standing positive clip (29 = 16 near + 12 mid + 1).
+const DEFAULT_POS_FAR_FROM: u32 = 29;
+/// Negative recording length per phase (talk / media / ambient) before the
+/// backend reports one (4 × 5 s = 20 s).
+const DEFAULT_NEG_TARGET_MS: u32 = 20_000;
+/// Recording phases in the v0.10 wizard: 3 positive distances + 3 negative kinds.
+const DEFAULT_PHASE_TOTAL: u32 = 6;
+/// Ordered recording phases of the "full" wizard (3 distances, 3 negatives).
+pub const PHASES: [&str; 6] = ["near", "mid", "far", "neg_talk", "neg_media", "ambient"];
 /// Minimum metric-tile width; tiles wrap into balanced rows below this.
 const TILE_MIN_W: f32 = 132.0;
 /// Horizontal gap between metric tiles.
@@ -167,19 +184,43 @@ pub fn pos_heading(prefix: &str, done: u32, target: u32) -> String {
     format!("{} {done}/{target}", prefix.trim())
 }
 
+/// Drop a leading `Fase 1/6 · ` / `Fase 1/6 — ` prefix from a backend message
+/// (v0.10 multi-phase wizard); other messages pass through untouched.
+fn strip_fase_prefix(m: &str) -> &str {
+    let trimmed = m.trim();
+    if !trimmed.to_ascii_lowercase().starts_with("fase ") {
+        return trimmed;
+    }
+    if let Some(i) = trimmed.find('·') {
+        let rest = trimmed[i + '·'.len_utf8()..].trim();
+        if !rest.is_empty() {
+            return rest;
+        }
+    }
+    if let Some(i) = trimmed.find('—') {
+        let rest = trimmed[i + '—'.len_utf8()..].trim();
+        if !rest.is_empty() {
+            return rest;
+        }
+    }
+    trimmed
+}
+
 /// Remove a redundant leading count/heading from a backend progress message so
-/// it doesn't repeat the big recording heading. E.g. `REKAM 3/24 — ucapkan …`
-/// becomes `ucapkan …`, and `Rekam negatif 0/25000 dtk — bicara biasa …`
-/// becomes `bicara biasa …`. Messages without such a prefix pass through.
+/// it doesn't repeat the big recording heading. Works for both the old
+/// two-phase messages (`REKAM 3/24 — ucapkan …`, `Rekam negatif 0/25000 dtk —
+/// bicara biasa …`) and the v0.10 six-phase ones (`Fase 1/6 · REKAM 1/40 —
+/// ucapkan …`, `Fase 4/6 · Rekam negatif talk 0/20000 dtk — BICARA …`).
+/// Messages without such a prefix pass through unchanged.
 pub fn strip_progress_prefix<'a>(msg: &'a str, heading: &str) -> &'a str {
-    let m = msg.trim();
+    let m = strip_fase_prefix(msg);
     if m.is_empty() {
         return m;
     }
-    // Backend's negative-phase message starts with `Rekam negatif <n>/<ms> dtk —`
-    // (a count + unit prefix that would otherwise survive a naive heading
-    // strip); keep the guidance after the em dash instead.
-    if m.to_ascii_lowercase().starts_with("rekam negatif") {
+    // Count-prefixed instructions (`REKAM 1/40 — …`, `REKAM POSITIF 1/40 — …`,
+    // `Rekam negatif talk 0/20000 dtk — …`): keep the guidance after the dash.
+    let lower = m.to_ascii_lowercase();
+    if (lower.starts_with("rekam ") || lower.starts_with("record ")) && m.contains('—') {
         if let Some((_, rest)) = m.split_once('—') {
             let rest = rest.trim();
             if !rest.is_empty() {
@@ -217,6 +258,171 @@ pub fn stage_key(stage: &str) -> &'static str {
         "idle" | "" => "wake_train_stage_idle",
         _ => "wake_train_stage_generic",
     }
+}
+
+/// Display-name i18n key for a wizard phase (`near`/`mid`/`far`/`neg_talk`/
+/// `neg_media`/`ambient`; unknown/empty → generic "Recording").
+pub fn phase_name_key(phase: &str) -> &'static str {
+    match phase.trim().to_ascii_lowercase().as_str() {
+        "near" => "wake_train_phase_near",
+        "mid" => "wake_train_phase_mid",
+        "far" => "wake_train_phase_far",
+        "neg_talk" => "wake_train_phase_talk",
+        "neg_media" => "wake_train_phase_media",
+        "ambient" => "wake_train_phase_ambient",
+        _ => "wake_train_phase_unknown",
+    }
+}
+
+/// Localized instruction i18n key for a wizard phase. Positive phases contain
+/// the `{phrase}` placeholder; negative phases don't.
+pub fn phase_hint_key(phase: &str) -> &'static str {
+    match phase.trim().to_ascii_lowercase().as_str() {
+        "near" => "wake_train_phase_hint_near",
+        "mid" => "wake_train_phase_hint_mid",
+        "far" => "wake_train_phase_hint_far",
+        "neg_talk" => "wake_train_phase_hint_talk",
+        "neg_media" => "wake_train_phase_hint_media",
+        "ambient" => "wake_train_phase_hint_ambient",
+        _ => "wake_train_neg_instruction",
+    }
+}
+
+/// 1-based index of a phase name within [`PHASES`] (0 when unknown).
+pub fn phase_index_from(phase: &str) -> u32 {
+    let p = phase.trim().to_ascii_lowercase();
+    PHASES
+        .iter()
+        .position(|x| *x == p)
+        .map(|i| i as u32 + 1)
+        .unwrap_or(0)
+}
+
+/// Whether `phase` is one of the three positive recording distances.
+pub fn phase_is_positive(phase: &str) -> bool {
+    matches!(
+        phase.trim().to_ascii_lowercase().as_str(),
+        "near" | "mid" | "far"
+    )
+}
+
+/// Whether `phase` is one of the three negative recording kinds.
+pub fn phase_is_negative(phase: &str) -> bool {
+    matches!(
+        phase.trim().to_ascii_lowercase().as_str(),
+        "neg_talk" | "neg_media" | "ambient"
+    )
+}
+
+/// Replace `{index}` / `{total}` in a translated phase-counter template
+/// (`"Fase {index}/{total}"` → `"Fase 2/6"`).
+pub fn fill_phase_counter(template: &str, index: u32, total: u32) -> String {
+    template
+        .replace("{index}", &index.to_string())
+        .replace("{total}", &total.to_string())
+}
+
+/// Localized instruction for a recording phase: positive phases fill the
+/// phrase into their distance hint, negative phases use their own hint;
+/// unknown phases fall back to the legacy generic instruction for the stage.
+fn phase_hint_text(ctx: &Ctx, phase: &str, stage: &str, phrase: &str) -> String {
+    if phase_is_positive(phase) {
+        fill_phrase(ctx.t(phase_hint_key(phase)), phrase)
+    } else if phase_is_negative(phase) {
+        ctx.t(phase_hint_key(phase)).to_string()
+    } else if stage == "recording_pos" {
+        fill_phrase(ctx.t("wake_train_pos_instruction"), phrase)
+    } else {
+        ctx.t("wake_train_neg_instruction").to_string()
+    }
+}
+
+/// i18n key for the progress heading / stage label. The trainer keeps
+/// `stage = "training"` while the Python progress passes 60% and the backend
+/// flips `phase` to `evaluating`; show "Evaluating" for that sub-phase.
+pub fn progress_stage_key(stage: &str, phase: &str) -> &'static str {
+    let st = stage.trim().to_ascii_lowercase();
+    let ph = phase.trim().to_ascii_lowercase();
+    if st == "training" && ph == "evaluating" {
+        "wake_train_stage_evaluating"
+    } else {
+        stage_key(&st)
+    }
+}
+
+/// Far-call recall line: `hits/total (Z%)`; falls back to the stored
+/// `far_recall` percentage, then to `missing` when the model has no far data.
+pub fn far_recall_text(
+    far_hits: Option<u32>,
+    far_total: Option<u32>,
+    far_recall: Option<f32>,
+    missing: &str,
+) -> String {
+    match (far_hits, far_total) {
+        (Some(h), Some(t)) if t > 0 => recall_text(h, t, far_recall),
+        _ => match far_recall {
+            Some(r) if r.is_finite() => pct(r),
+            _ => missing.to_string(),
+        },
+    }
+}
+
+/// Normalized far recall ratio (0..1) when known, used for the health warning.
+pub fn far_ratio(
+    far_hits: Option<u32>,
+    far_total: Option<u32>,
+    far_recall: Option<f32>,
+) -> Option<f32> {
+    if let Some(r) = far_recall {
+        if r.is_finite() {
+            return Some(r.clamp(0.0, 1.0));
+        }
+    }
+    match (far_hits, far_total) {
+        (Some(h), Some(t)) if t > 0 => Some(h as f32 / t as f32),
+        _ => None,
+    }
+}
+
+/// Gate tile value: `ON · fan 0.50` / `ON` / `OFF` / `—`.
+pub fn gate_text(gate_on: Option<bool>, fan_raw_max_aug: Option<f32>) -> String {
+    match gate_on {
+        Some(true) => match fan_raw_max_aug {
+            Some(f) if f.is_finite() => format!("ON · fan {f:.2}"),
+            _ => "ON".to_string(),
+        },
+        Some(false) => "OFF".to_string(),
+        None => "—".to_string(),
+    }
+}
+
+/// Negative-bank tile value: `3 hard-neg · 1 near-miss`.
+pub fn bank_text(hard_neg_count: u32, near_miss_count: u32) -> String {
+    format!("{hard_neg_count} hard-neg · {near_miss_count} near-miss")
+}
+
+/// Synthetic-negative count for a model: prefer the stored count, else the
+/// matching training result when available (older models don't store it).
+pub fn model_synthetic_neg(model: &WakeModelInfo, result: Option<&WakeTrainMetrics>) -> u32 {
+    if model.synthetic_neg > 0 {
+        return model.synthetic_neg;
+    }
+    model_synthetic_counts(model, result)
+        .map(|(_, n)| n)
+        .unwrap_or(0)
+}
+
+/// Light warning rule: far recall missing or below 85% needs more far data.
+pub fn far_needs_attention(ratio: Option<f32>) -> bool {
+    ratio.map(|r| r < 0.85).unwrap_or(true)
+}
+
+/// Light warning rule: gate ON with a high (augmented) fan/noise raw score.
+pub fn gate_fan_needs_attention(gate_on: Option<bool>, fan_raw_max_aug: Option<f32>) -> bool {
+    gate_on == Some(true)
+        && fan_raw_max_aug
+            .map(|f| f.is_finite() && f > 0.30)
+            .unwrap_or(false)
 }
 
 /// Synthetic sample counts for the current model, when the last training
@@ -284,42 +490,115 @@ fn fp_value(false_positives: Option<u32>, neg_total: Option<u32>) -> String {
     }
 }
 
-/// Metrics shown by the "training complete" card, built either from the fresh
-/// `WakeTrainMetrics` result or from the stored [`WakeModelInfo`] when the
-/// result was not retained.
-struct OutcomeMetrics {
+/// Metrics shown by the model-health card and the "training complete" card,
+/// built either from the stored [`WakeModelInfo`] or a fresh training result.
+#[derive(Clone, Debug)]
+struct ModelHealth {
     phrase: String,
     recall: String,
+    far: String,
+    far_ratio: Option<f32>,
     false_positives: String,
     threshold: String,
     trained_at: String,
-    synthetic: Option<(u32, u32)>,
+    gate: String,
+    gate_on: Option<bool>,
+    fan_raw_max_aug: Option<f32>,
+    bank: String,
+    synthetic_neg: u32,
     train_seconds: Option<f32>,
 }
 
-impl OutcomeMetrics {
-    fn from_metrics(r: &WakeTrainMetrics) -> Self {
+impl ModelHealth {
+    fn from_metrics(r: &WakeTrainMetrics, missing_far: &str) -> Self {
         Self {
             phrase: r.phrase.clone(),
             recall: recall_text(r.pos_hits, r.pos_total, Some(r.recall)),
+            far: far_recall_text(r.far_hits, r.far_total, r.far_recall, missing_far),
+            far_ratio: far_ratio(r.far_hits, r.far_total, r.far_recall),
             false_positives: fp_text(r.false_positives, r.neg_total),
             threshold: threshold_text(r.threshold),
             trained_at: format_trained_at(&r.trained_at),
-            synthetic: Some((r.synthetic_pos, r.synthetic_neg)),
+            gate: gate_text(r.gate_on, r.fan_raw_max_aug),
+            gate_on: r.gate_on,
+            fan_raw_max_aug: r.fan_raw_max_aug,
+            bank: bank_text(r.hard_neg_count, r.near_miss_count),
+            synthetic_neg: r.synthetic_neg,
             train_seconds: Some(r.train_seconds),
         }
     }
 
-    fn from_model(m: &WakeModelInfo, synthetic: Option<(u32, u32)>) -> Self {
+    fn from_model(m: &WakeModelInfo, result: Option<&WakeTrainMetrics>, missing_far: &str) -> Self {
         Self {
             phrase: m.phrase.clone(),
             recall: recall_value(m.recall, m.pos_hits, m.pos_total),
+            far: far_recall_text(m.far_hits, m.far_total, m.far_recall, missing_far),
+            far_ratio: far_ratio(m.far_hits, m.far_total, m.far_recall),
             false_positives: fp_value(m.false_positives, m.neg_total),
             threshold: threshold_text(m.threshold),
             trained_at: format_trained_at(&m.trained_at),
-            synthetic,
+            gate: gate_text(m.gate_on, m.fan_raw_max_aug),
+            gate_on: m.gate_on,
+            fan_raw_max_aug: m.fan_raw_max_aug,
+            bank: bank_text(m.hard_neg_count, m.near_miss_count),
+            synthetic_neg: model_synthetic_neg(m, result),
             train_seconds: None,
         }
+    }
+
+    /// Tiles in display order: recall, far recall, false positives, threshold,
+    /// energy gate, negative bank, synthetic negatives, [training time], trained.
+    fn tiles(&self, ctx: &Ctx, include_train_time: bool) -> Vec<(&'static str, String)> {
+        let mut tiles: Vec<(&'static str, String)> = vec![
+            (ctx.t("wake_train_metric_recall"), self.recall.clone()),
+            (ctx.t("wake_train_metric_far"), self.far.clone()),
+            (ctx.t("wake_train_metric_fp"), self.false_positives.clone()),
+            (ctx.t("wake_train_metric_threshold"), self.threshold.clone()),
+            (ctx.t("wake_train_metric_gate"), self.gate.clone()),
+            (ctx.t("wake_train_metric_bank"), self.bank.clone()),
+            (
+                ctx.t("wake_train_metric_synthetic"),
+                self.synthetic_neg.to_string(),
+            ),
+        ];
+        if include_train_time {
+            if let Some(secs) = self.train_seconds {
+                tiles.push((
+                    ctx.t("wake_train_metric_train_time"),
+                    duration_text(secs, ctx.t("wake_train_seconds")),
+                ));
+            }
+        }
+        tiles.push((ctx.t("wake_train_metric_trained"), self.trained_at.clone()));
+        tiles
+    }
+}
+
+/// Contextual, non-alarmist health warnings for the model card.
+fn health_warnings(ctx: &Ctx, h: &ModelHealth) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if far_needs_attention(h.far_ratio) {
+        match h.far_ratio {
+            Some(r) => out.push(format!("{} ({})", ctx.t("wake_train_warn_far"), pct(r))),
+            None => out.push(ctx.t("wake_train_warn_far_missing").to_string()),
+        }
+    }
+    if gate_fan_needs_attention(h.gate_on, h.fan_raw_max_aug) {
+        let fan = h.fan_raw_max_aug.unwrap_or(0.0);
+        out.push(format!(
+            "{} (fan {fan:.2})",
+            ctx.t("wake_train_warn_gate_fan")
+        ));
+    }
+    out
+}
+
+/// One muted explanatory line for the gate state.
+fn gate_note(ctx: &Ctx, h: &ModelHealth) -> &'static str {
+    match h.gate_on {
+        Some(true) => ctx.t("wake_train_gate_on_note"),
+        Some(false) => ctx.t("wake_train_gate_off_note"),
+        None => ctx.t("wake_train_gate_unknown_note"),
     }
 }
 
@@ -399,7 +678,7 @@ fn seed_phrase(state: &mut SettingsUi, model: Option<&WakeModelInfo>) {
         if state.wake_train_phrase.trim().is_empty() {
             state.wake_train_phrase = default_phrase(model);
         }
-        state.wake_train_synthetic = false;
+        state.wake_train_synthetic = state.draft.audio.wake_synthetic_neg;
         state.wake_train_phrase_init = true;
         return;
     }
@@ -480,6 +759,7 @@ fn model_status(
         .selectable(false),
     );
 
+    let missing_far = ctx.t("wake_train_far_missing");
     let Some(m) = model else {
         state.wake_train_confirm_delete = false;
         Frame::new()
@@ -511,8 +791,13 @@ fn model_status(
                     );
                 }
             });
+        ui.add_space(6.0);
+        // Bank clips are useful even before the first personal model exists.
+        action_buttons(ui, ctx, wt);
         return;
     };
+
+    let health = ModelHealth::from_model(m, wt.result.as_ref(), missing_far);
 
     // Chip + phrase.
     ui.horizontal_wrapped(|ui| {
@@ -548,33 +833,12 @@ fn model_status(
     });
     ui.add_space(4.0);
 
-    // Metric tiles (wrapped in balanced rows so they fit 900 / 1125 widths).
-    let synthetic = model_synthetic_counts(m, wt.result.as_ref());
-    let mut tiles: Vec<(&str, String)> = vec![
-        (
-            ctx.t("wake_train_metric_recall"),
-            recall_value(m.recall, m.pos_hits, m.pos_total),
-        ),
-        (
-            ctx.t("wake_train_metric_fp"),
-            fp_value(m.false_positives, m.neg_total),
-        ),
-        (
-            ctx.t("wake_train_metric_threshold"),
-            threshold_text(m.threshold),
-        ),
-        (
-            ctx.t("wake_train_metric_trained"),
-            format_trained_at(&m.trained_at),
-        ),
-    ];
-    if let Some((sp, sn)) = synthetic {
-        tiles.push((ctx.t("wake_train_metric_synthetic"), format!("{sp} / {sn}")));
-    }
-    metric_tiles(ui, ctx, &tiles);
+    // Health tiles: recall, far recall, FP, threshold, gate, bank, synthetic
+    // negatives, trained-at (wrapped in balanced rows for 900/1125 widths).
+    metric_tiles(ui, ctx, &health.tiles(ctx, false));
+    ui.add_space(1.0);
 
     // Engine note / warning.
-    ui.add_space(1.0);
     if uses_model {
         hint_text(ui, theme, ctx.t("wake_train_model_note"));
     } else {
@@ -586,9 +850,18 @@ fn model_status(
         );
     }
 
+    // Gate explanation + contextual (light) warnings.
+    hint_text(ui, theme, gate_note(ctx, &health));
+    let warnings = health_warnings(ctx, &health);
+    if !warnings.is_empty() {
+        ui.add_space(2.0);
+        warnings_box(ui, ctx, &warnings);
+    }
+
     // Model file path (diagnostic, one compact line).
     let path = m.model_path.trim();
     if !path.is_empty() {
+        ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
             ui.add(
@@ -611,6 +884,11 @@ fn model_status(
             resp.on_hover_text(path);
         });
     }
+
+    // "Salah deteksi" / "Tadi aku panggil" bank buttons (disabled while a
+    // training run is active).
+    ui.add_space(2.0);
+    action_buttons(ui, ctx, wt);
 
     // Inline delete confirmation (disabled while a training run is active so
     // the model cannot disappear mid-run).
@@ -680,15 +958,109 @@ fn model_status(
     }
 }
 
+/// "Salah deteksi" + "Tadi aku panggil" buttons: queue a one-shot
+/// `WakeSaveRequest` for the wake listener thread, which snapshots the last
+/// ~12 s of its ring buffer and shows the final toast. Disabled while a
+/// training run is active (the mic/ring is owned by the trainer then).
+fn action_buttons(ui: &mut Ui, ctx: &Ctx, wt: &WakeTrainState) {
+    let theme = ctx.theme;
+    let enabled = !wt.active;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+        let mut requested: Option<&'static str> = None;
+        let wrong = widgets::ghost_button(ui, theme, ctx.t("wake_train_btn_wrong"), enabled);
+        if wrong
+            .on_hover_text(ctx.t("wake_train_btn_wrong_hint"))
+            .clicked()
+        {
+            requested = Some("wrong");
+        }
+        let miss = widgets::ghost_button(ui, theme, ctx.t("wake_train_btn_miss"), enabled);
+        if miss
+            .on_hover_text(ctx.t("wake_train_btn_miss_hint"))
+            .clicked()
+        {
+            requested = Some("miss");
+        }
+        if let Some(kind) = requested {
+            let toast_key = if kind == "wrong" {
+                "wake_train_toast_wrong"
+            } else {
+                "wake_train_toast_miss"
+            };
+            let toast = ctx.t(toast_key).to_string();
+            crate::state::with_shared(ctx.shared, |s| {
+                s.wake_save_request = Some(crate::state::WakeSaveRequest {
+                    kind: kind.to_string(),
+                    note: String::new(),
+                    at: std::time::Instant::now(),
+                    out_path: String::new(),
+                });
+                // Immediate ack; the wake listener replaces it with the final
+                // "saved" toast once the clip is on disk.
+                s.toast(toast, false);
+            });
+            ui.ctx().request_repaint();
+        }
+    });
+    hint_text(ui, theme, ctx.t("wake_train_bank_hint"));
+}
+
+/// Soft attention-tinted box with one "⚠ …" line per contextual warning.
+fn warnings_box(ui: &mut Ui, ctx: &Ctx, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    let theme = ctx.theme;
+    Frame::new()
+        .fill(theme::mix(theme.warn, theme.bg, 0.90))
+        .stroke(Stroke::new(1.0, theme::mix(theme.warn, theme.border, 0.55)))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for w in warnings {
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!("⚠ {w}"))
+                                .size(10.5)
+                                .color(theme::lighten(theme.warn, 0.18)),
+                        )
+                        .wrap_mode(TextWrapMode::Wrap)
+                        .selectable(false),
+                    );
+                }
+            });
+        });
+}
+
 // ─────────────────────────────── progress ──────────────────────────────────
 
 fn progress_panel(ui: &mut Ui, ctx: &Ctx, state: &SettingsUi, wt: &WakeTrainState) {
     let theme = ctx.theme;
     let stage = wt.stage.trim().to_ascii_lowercase();
+    let phase = wt.phase.trim().to_ascii_lowercase();
     let is_pos = stage == "recording_pos";
     let is_neg = stage == "recording_neg";
     let is_rec = is_pos || is_neg;
-    let stage_label = ctx.t(stage_key(&stage));
+    let phase_total = if wt.phase_total > 0 {
+        wt.phase_total
+    } else {
+        DEFAULT_PHASE_TOTAL
+    };
+    // After recording, every phase counts as completed (chips show ✓).
+    let all_phases_done = matches!(stage.as_str(), "training" | "evaluating" | "done")
+        || matches!(phase.as_str(), "training" | "evaluating" | "done");
+    let phase_index = if wt.phase_index > 0 {
+        wt.phase_index
+    } else if is_rec {
+        phase_index_from(&phase)
+    } else {
+        0
+    };
+    let stage_label = ctx.t(progress_stage_key(&stage, &phase));
     let phrase = if wt.phrase.trim().is_empty() {
         state.wake_train_phrase.trim()
     } else {
@@ -700,9 +1072,22 @@ fn progress_panel(ui: &mut Ui, ctx: &Ctx, state: &SettingsUi, wt: &WakeTrainStat
     } else {
         DEFAULT_POS_TARGET
     };
-    let pos_far_from = wt.pos_far_from;
+    let pos_far_from = if wt.pos_far_from > 0 {
+        wt.pos_far_from
+    } else {
+        DEFAULT_POS_FAR_FROM
+    };
     let current_pos = (pos_done + 1).min(pos_target);
-    let pos_is_far = pos_far_from > 0 && current_pos >= pos_far_from;
+    // Fallback when an older backend doesn't send `phase` during recording_pos.
+    let effective_phase: &str = if phase.is_empty() && is_pos {
+        if current_pos >= pos_far_from {
+            "far"
+        } else {
+            "near"
+        }
+    } else {
+        phase.as_str()
+    };
     let neg_done_ms = wt.neg_done_ms;
     let neg_target_ms = if wt.neg_target_ms > 0 {
         wt.neg_target_ms
@@ -715,6 +1100,8 @@ fn progress_panel(ui: &mut Ui, ctx: &Ctx, state: &SettingsUi, wt: &WakeTrainStat
         0.0
     };
     let now = ui.input(|i| i.time) as f32;
+    let sec_unit = ctx.t("wake_train_seconds");
+    let msg = wt.message.trim();
 
     Frame::new()
         .fill(theme::soften(theme.accent, 0.92))
@@ -755,16 +1142,22 @@ fn progress_panel(ui: &mut Ui, ctx: &Ctx, state: &SettingsUi, wt: &WakeTrainStat
                     });
                 });
 
-                // Big heading: RECORD 3/24 / RECORD NEGATIVES / stage title.
-                // While a positive clip is being recorded the backend reports
-                // `pos_done` = completed clips (0-based), so the live clip is
-                // `pos_done + 1`; the counter chip below keeps showing
-                // done/target.
-                let msg = wt.message.trim();
+                // 6 phase chips with done / active / pending state.
+                phase_chips(ui, ctx, phase_index, phase_total, all_phases_done);
+
+                // Big heading:
+                //   positive: REKAM POSITIF 7/40 (live clip = pos_done + 1)
+                //   negative: REKAM NEGATIF 5.0/20.0 dtk
+                //   training/evaluating/preparing: localized stage label.
                 let heading = if is_pos {
                     pos_heading(ctx.t("wake_train_big_pos_prefix"), current_pos, pos_target)
                 } else if is_neg {
-                    ctx.t("wake_train_big_neg").to_string()
+                    format!(
+                        "{} {:.1}/{:.1} {sec_unit}",
+                        ctx.t("wake_train_big_neg"),
+                        neg_done_ms as f32 / 1000.0,
+                        neg_target_ms as f32 / 1000.0
+                    )
                 } else {
                     stage_label.to_string()
                 };
@@ -780,39 +1173,42 @@ fn progress_panel(ui: &mut Ui, ctx: &Ctx, state: &SettingsUi, wt: &WakeTrainStat
                 );
 
                 if is_rec {
-                    // Stage label + live instruction. The backend message is
-                    // the primary instruction (it knows the current clip /
-                    // countdown); drop the redundant count it repeats from the
-                    // big heading. Fall back to the localized instruction when
-                    // the backend hasn't sent a message.
+                    // Phase label (`Fase 2/6 · Sedang`) + distance/kind hint.
+                    let phase_name = ctx.t(phase_name_key(effective_phase));
+                    let phase_line = if phase_index > 0 {
+                        format!(
+                            "{} · {phase_name}",
+                            fill_phase_counter(
+                                ctx.t("wake_train_phase_of"),
+                                phase_index,
+                                phase_total
+                            )
+                        )
+                    } else {
+                        phase_name.to_string()
+                    };
                     ui.add(
                         Label::new(
-                            RichText::new(stage_label)
-                                .size(11.0)
+                            RichText::new(phase_line)
+                                .size(11.5)
                                 .strong()
                                 .color(theme.accent_bright),
                         )
                         .wrap_mode(TextWrapMode::Wrap)
                         .selectable(false),
                     );
-                    let fallback = if is_pos {
-                        if pos_is_far {
-                            fill_phrase(ctx.t("wake_train_pos_instruction_far"), phrase)
-                        } else {
-                            fill_phrase(ctx.t("wake_train_pos_instruction"), phrase)
-                        }
-                    } else {
-                        ctx.t("wake_train_neg_instruction").to_string()
-                    };
+                    let fallback = phase_hint_text(ctx, effective_phase, &stage, phrase);
                     let body = if msg.is_empty() {
                         String::new()
                     } else {
                         strip_progress_prefix(msg, &heading).to_string()
                     };
-                    let has_body = !body.is_empty() && !body.eq_ignore_ascii_case(&heading);
+                    let has_body = !body.is_empty()
+                        && !body.eq_ignore_ascii_case(&heading)
+                        && !body.eq_ignore_ascii_case(&fallback);
                     // The backend message is Indonesian; use it as the primary
                     // live instruction in the Indonesian UI, and the localized
-                    // instruction in English (with the backend line as muted
+                    // phase hint in English (with the backend line as muted
                     // detail so the live message is never lost).
                     let primary = if has_body && ctx.lang == Lang::Id {
                         body.clone()
@@ -832,8 +1228,8 @@ fn progress_panel(ui: &mut Ui, ctx: &Ctx, state: &SettingsUi, wt: &WakeTrainStat
                         );
                     }
                 } else {
-                    // Preparing / synthetic / training / evaluating: backend
-                    // message + spinner.
+                    // Preparing / training / evaluating: backend message +
+                    // spinner + "please wait".
                     if !msg.is_empty() {
                         ui.add(
                             Label::new(RichText::new(msg).size(11.5).color(theme.muted))
@@ -861,7 +1257,7 @@ fn progress_panel(ui: &mut Ui, ctx: &Ctx, state: &SettingsUi, wt: &WakeTrainStat
 
                 // Counters: positive clips + negative timer (when known).
                 let show_pos = is_pos || pos_done > 0 || wt.pos_target > 0;
-                let show_neg = is_neg || neg_done_ms > 0 || wt.neg_target_ms > 0;
+                let show_neg = is_neg || neg_done_ms > 0 || wt.neg_target_ms > 0 || all_phases_done;
                 if show_pos || show_neg {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
@@ -878,11 +1274,7 @@ fn progress_panel(ui: &mut Ui, ctx: &Ctx, state: &SettingsUi, wt: &WakeTrainStat
                                 ui,
                                 theme,
                                 ctx.t("wake_train_counter_neg"),
-                                &timer_text(
-                                    neg_done_ms,
-                                    neg_target_ms,
-                                    ctx.t("wake_train_seconds"),
-                                ),
+                                &timer_text(neg_done_ms, neg_target_ms, sec_unit),
                             );
                         }
                     });
@@ -899,6 +1291,52 @@ fn progress_panel(ui: &mut Ui, ctx: &Ctx, state: &SettingsUi, wt: &WakeTrainStat
                 });
             });
         });
+}
+
+/// Row of 6 phase chips (`1 Near`, `2 Mid`, …): done chips get a `✓` and
+/// success tint, the active phase gets the accent fill, pending phases stay
+/// muted. Works for any `phase_total` the backend sends (labels fall back to a
+/// generic "Recording" for phases beyond the known six).
+fn phase_chips(ui: &mut Ui, ctx: &Ctx, phase_index: u32, phase_total: u32, all_done: bool) {
+    let theme = ctx.theme;
+    let total = phase_total.max(1);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+        for i in 1..=total {
+            let phase = PHASES.get((i - 1) as usize).copied().unwrap_or("");
+            let name = ctx.t(phase_name_key(phase));
+            let done = all_done || i < phase_index;
+            let active = !all_done && i == phase_index;
+            let (fill, border, fg, text) = if done {
+                (
+                    theme::mix(theme.success, theme.bg, 0.88),
+                    theme::mix(theme.success, theme.border, 0.55),
+                    theme::lighten(theme.success, 0.15),
+                    format!("✓ {i} {name}"),
+                )
+            } else if active {
+                (
+                    theme::soften(theme.accent, 0.82),
+                    theme.accent_border,
+                    theme.accent_bright,
+                    format!("{i} {name}"),
+                )
+            } else {
+                (theme.bg, theme.border, theme.muted, format!("{i} {name}"))
+            };
+            Frame::new()
+                .fill(fill)
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(7, 3))
+                .show(ui, |ui| {
+                    ui.add(
+                        Label::new(RichText::new(text).size(10.0).strong().color(fg))
+                            .selectable(false),
+                    );
+                });
+        }
+    });
 }
 
 /// Pulsing red recording dot (alpha follows time).
@@ -985,11 +1423,13 @@ fn outcome_cards(
             // Only show the "complete" card when the freshly trained model is
             // still the one on disk (a delete clears `model`).
             if model.is_some() {
+                let missing_far = ctx.t("wake_train_far_missing");
                 if let Some(r) = wt.result.as_ref() {
-                    result_card(ui, ctx, &OutcomeMetrics::from_metrics(r), uses_model);
+                    let h = ModelHealth::from_metrics(r, missing_far);
+                    result_card(ui, ctx, &h, uses_model);
                 } else if let Some(m) = model {
-                    let synth = model_synthetic_counts(m, None);
-                    result_card(ui, ctx, &OutcomeMetrics::from_model(m, synth), uses_model);
+                    let h = ModelHealth::from_model(m, None, missing_far);
+                    result_card(ui, ctx, &h, uses_model);
                 }
             }
         }
@@ -1082,24 +1522,10 @@ fn failed_card(ui: &mut Ui, ctx: &Ctx, wt: &WakeTrainState) {
         });
 }
 
-fn result_card(ui: &mut Ui, ctx: &Ctx, m: &OutcomeMetrics, uses_model: bool) {
+fn result_card(ui: &mut Ui, ctx: &Ctx, h: &ModelHealth, uses_model: bool) {
     let theme = ctx.theme;
-    let sec_unit = ctx.t("wake_train_seconds");
-    let mut tiles: Vec<(&str, String)> = vec![
-        (ctx.t("wake_train_metric_recall"), m.recall.clone()),
-        (ctx.t("wake_train_metric_fp"), m.false_positives.clone()),
-        (ctx.t("wake_train_metric_threshold"), m.threshold.clone()),
-        (ctx.t("wake_train_metric_trained"), m.trained_at.clone()),
-    ];
-    if let Some((sp, sn)) = m.synthetic {
-        tiles.push((ctx.t("wake_train_metric_synthetic"), format!("{sp} / {sn}")));
-    }
-    if let Some(secs) = m.train_seconds {
-        tiles.push((
-            ctx.t("wake_train_metric_train_time"),
-            duration_text(secs, sec_unit),
-        ));
-    }
+    let tiles = h.tiles(ctx, true);
+    let warnings = health_warnings(ctx, h);
 
     Frame::new()
         .fill(theme::mix(theme.success, theme.bg, 0.92))
@@ -1144,7 +1570,7 @@ fn result_card(ui: &mut Ui, ctx: &Ctx, m: &OutcomeMetrics, uses_model: bool) {
                             theme::mix(theme.success, theme.bg, 0.82),
                         );
                     }
-                    let phrase = m.phrase.trim();
+                    let phrase = h.phrase.trim();
                     if !phrase.is_empty() {
                         ui.add(
                             Label::new(
@@ -1158,6 +1584,9 @@ fn result_card(ui: &mut Ui, ctx: &Ctx, m: &OutcomeMetrics, uses_model: bool) {
                     }
                 });
                 metric_tiles(ui, ctx, &tiles);
+                if !warnings.is_empty() {
+                    warnings_box(ui, ctx, &warnings);
+                }
                 let note = if uses_model {
                     ctx.t("wake_train_done_note_active")
                 } else {
@@ -1230,13 +1659,18 @@ fn form_panel(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi, has_model: bool) {
     }
     ui.add_space(5.0);
 
-    // Optional synthetic samples.
-    ui.checkbox(
+    // Synthetic negatives (other voices): the only synthetic data v0.10
+    // generates. Toggling it also updates the saved trainer default
+    // (`audio.wake_synthetic_neg`, true out of the box).
+    let synth_resp = ui.checkbox(
         &mut state.wake_train_synthetic,
         RichText::new(ctx.t("wake_train_synthetic"))
             .size(12.5)
             .color(theme.text),
     );
+    if synth_resp.changed() {
+        state.draft.audio.wake_synthetic_neg = state.wake_train_synthetic;
+    }
     ui.add(
         Label::new(
             RichText::new(ctx.t("wake_train_synthetic_hint"))
@@ -1280,10 +1714,12 @@ fn form_panel(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi, has_model: bool) {
         state.wake_train_phrase.trim()
     };
     let steps = [
-        fill_phrase(ctx.t("wake_train_step_pos"), phrase),
-        ctx.t("wake_train_step_neg").to_string(),
-        ctx.t("wake_train_step_train").to_string(),
-        ctx.t("wake_train_step_eval").to_string(),
+        fill_phrase(ctx.t("wake_train_step_near"), phrase),
+        fill_phrase(ctx.t("wake_train_step_mid"), phrase),
+        fill_phrase(ctx.t("wake_train_step_far"), phrase),
+        ctx.t("wake_train_step_talk").to_string(),
+        ctx.t("wake_train_step_media").to_string(),
+        ctx.t("wake_train_step_ambient").to_string(),
     ];
     Frame::new()
         .fill(theme.bg)
@@ -1324,6 +1760,30 @@ fn form_panel(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi, has_model: bool) {
                                 .selectable(false),
                         );
                     });
+                }
+                ui.add_space(3.0);
+                ui.add(
+                    Label::new(
+                        RichText::new(ctx.t("wake_train_steps_after"))
+                            .size(10.0)
+                            .strong()
+                            .color(theme.muted),
+                    )
+                    .selectable(false),
+                );
+                for step in [
+                    ctx.t("wake_train_step_train"),
+                    ctx.t("wake_train_step_eval"),
+                ] {
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!("→ {step}"))
+                                .size(10.5)
+                                .color(theme.muted),
+                        )
+                        .wrap_mode(TextWrapMode::Wrap)
+                        .selectable(false),
+                    );
                 }
             });
         });
@@ -1401,71 +1861,109 @@ mod tests {
 
     /// Every i18n key owned by this panel (EN + ID must both define it).
     const WAKE_TRAIN_KEYS: &[&str] = &[
-        "wake_train_title",
-        "wake_train_subtitle",
-        "wake_train_model_title",
-        "wake_train_no_model",
-        "wake_train_custom_no_model_hint",
-        "wake_train_model_chip_active",
-        "wake_train_model_chip_saved",
-        "wake_train_metric_recall",
-        "wake_train_metric_fp",
-        "wake_train_metric_threshold",
-        "wake_train_metric_trained",
-        "wake_train_metric_synthetic",
-        "wake_train_metric_train_time",
-        "wake_train_metric_model_file",
-        "wake_train_model_note",
-        "wake_train_engine_not_using",
-        "wake_train_delete",
-        "wake_train_delete_confirm",
-        "wake_train_delete_yes",
-        "wake_train_delete_cancel",
-        "wake_train_delete_note",
-        "wake_train_form_title",
-        "wake_train_phrase_input",
-        "wake_train_phrase_hint",
-        "wake_train_phrase_placeholder",
-        "wake_train_phrase_required",
-        "wake_train_start",
-        "wake_train_retrain",
-        "wake_train_synthetic",
-        "wake_train_synthetic_hint",
-        "wake_train_steps_title",
-        "wake_train_step_pos",
-        "wake_train_step_neg",
-        "wake_train_step_train",
-        "wake_train_step_eval",
-        "wake_train_stay_hint",
-        "wake_train_progress_title",
-        "wake_train_cancel",
-        "wake_train_stage_idle",
-        "wake_train_stage_generic",
-        "wake_train_stage_preparing",
-        "wake_train_stage_recording_pos",
-        "wake_train_stage_recording_neg",
-        "wake_train_stage_synthetic",
-        "wake_train_stage_training",
-        "wake_train_stage_evaluating",
-        "wake_train_stage_done",
-        "wake_train_stage_failed",
-        "wake_train_stage_cancelled",
-        "wake_train_big_pos_prefix",
+        "wake_train_bank_hint",
         "wake_train_big_neg",
-        "wake_train_pos_instruction",
-        "wake_train_pos_instruction_far",
-        "wake_train_neg_instruction",
-        "wake_train_counter_pos",
+        "wake_train_big_pos_prefix",
+        "wake_train_btn_miss",
+        "wake_train_btn_miss_hint",
+        "wake_train_btn_wrong",
+        "wake_train_btn_wrong_hint",
+        "wake_train_cancel",
+        "wake_train_cancelled",
         "wake_train_counter_neg",
-        "wake_train_seconds",
-        "wake_train_please_wait",
-        "wake_train_done_title",
+        "wake_train_counter_pos",
+        "wake_train_custom_no_model_hint",
+        "wake_train_delete",
+        "wake_train_delete_cancel",
+        "wake_train_delete_confirm",
+        "wake_train_delete_note",
+        "wake_train_delete_yes",
         "wake_train_done_note_active",
         "wake_train_done_note_engine",
-        "wake_train_failed_title",
+        "wake_train_done_title",
+        "wake_train_engine_not_using",
         "wake_train_failed_hint",
+        "wake_train_failed_title",
         "wake_train_failed_unknown",
-        "wake_train_cancelled",
+        "wake_train_far_missing",
+        "wake_train_form_title",
+        "wake_train_gate_off_note",
+        "wake_train_gate_on_note",
+        "wake_train_gate_unknown_note",
+        "wake_train_metric_bank",
+        "wake_train_metric_far",
+        "wake_train_metric_fp",
+        "wake_train_metric_gate",
+        "wake_train_metric_model_file",
+        "wake_train_metric_recall",
+        "wake_train_metric_synthetic",
+        "wake_train_metric_threshold",
+        "wake_train_metric_train_time",
+        "wake_train_metric_trained",
+        "wake_train_model_chip_active",
+        "wake_train_model_chip_saved",
+        "wake_train_model_note",
+        "wake_train_model_title",
+        "wake_train_neg_instruction",
+        "wake_train_no_model",
+        "wake_train_phase_ambient",
+        "wake_train_phase_far",
+        "wake_train_phase_hint_ambient",
+        "wake_train_phase_hint_far",
+        "wake_train_phase_hint_media",
+        "wake_train_phase_hint_mid",
+        "wake_train_phase_hint_near",
+        "wake_train_phase_hint_talk",
+        "wake_train_phase_media",
+        "wake_train_phase_mid",
+        "wake_train_phase_near",
+        "wake_train_phase_of",
+        "wake_train_phase_talk",
+        "wake_train_phase_unknown",
+        "wake_train_phrase_hint",
+        "wake_train_phrase_input",
+        "wake_train_phrase_placeholder",
+        "wake_train_phrase_required",
+        "wake_train_please_wait",
+        "wake_train_pos_instruction",
+        "wake_train_pos_instruction_far",
+        "wake_train_progress_title",
+        "wake_train_retrain",
+        "wake_train_seconds",
+        "wake_train_stage_cancelled",
+        "wake_train_stage_done",
+        "wake_train_stage_evaluating",
+        "wake_train_stage_failed",
+        "wake_train_stage_generic",
+        "wake_train_stage_idle",
+        "wake_train_stage_preparing",
+        "wake_train_stage_recording_neg",
+        "wake_train_stage_recording_pos",
+        "wake_train_stage_synthetic",
+        "wake_train_stage_training",
+        "wake_train_start",
+        "wake_train_stay_hint",
+        "wake_train_step_ambient",
+        "wake_train_step_eval",
+        "wake_train_step_far",
+        "wake_train_step_media",
+        "wake_train_step_mid",
+        "wake_train_step_near",
+        "wake_train_step_neg",
+        "wake_train_step_pos",
+        "wake_train_step_talk",
+        "wake_train_step_train",
+        "wake_train_steps_after",
+        "wake_train_steps_title",
+        "wake_train_subtitle",
+        "wake_train_synthetic",
+        "wake_train_synthetic_hint",
+        "wake_train_title",
+        "wake_train_toast_miss",
+        "wake_train_toast_wrong",
+        "wake_train_warn_far",
+        "wake_train_warn_far_missing",
+        "wake_train_warn_gate_fan",
     ];
 
     fn assert_both_langs(key: &str) {
@@ -1582,6 +2080,18 @@ mod tests {
             "Say \"Hei Xyrion\" clearly"
         );
         assert_eq!(fill_phrase("no placeholder", "X"), "no placeholder");
+        assert_eq!(
+            fill_phrase(t(Lang::Id, phase_hint_key("far")), "Hei Xyrion"),
+            "Dari jauh/berdiri (2,5–3,5 m, volume biasa). Ucapkan \"Hei Xyrion\" dengan jelas."
+        );
+        assert_eq!(
+            fill_phase_counter(t(Lang::En, "wake_train_phase_of"), 2, 6),
+            "Phase 2/6"
+        );
+        assert_eq!(
+            fill_phase_counter(t(Lang::Id, "wake_train_phase_of"), 5, 6),
+            "Fase 5/6"
+        );
     }
 
     #[test]
@@ -1617,11 +2127,13 @@ mod tests {
 
         assert_eq!(timer_text(12_300, 25_000, "dtk"), "12.3/25.0 dtk");
         assert_eq!(timer_text(0, 25_000, "s"), "0.0/25.0 s");
+        assert_eq!(timer_text(5_000, 20_000, "dtk"), "5.0/20.0 dtk");
 
         assert_eq!(pos_heading("REKAM", 3, 24), "REKAM 3/24");
         assert_eq!(pos_heading(" RECORD ", 24, 24), "RECORD 24/24");
+        assert_eq!(pos_heading("REKAM POSITIF", 7, 40), "REKAM POSITIF 7/40");
 
-        // Backend messages: drop the redundant count prefix, keep guidance.
+        // Old two-phase backend messages: drop the count prefix, keep guidance.
         assert_eq!(
             strip_progress_prefix("REKAM 3/24 — ucapkan \"Hei Xyrion\" sekarang", "REKAM 3/24"),
             "ucapkan \"Hei Xyrion\" sekarang"
@@ -1644,6 +2156,64 @@ mod tests {
         assert_eq!(
             strip_progress_prefix("REKAM 1/24", "REKAM 1/24"),
             "REKAM 1/24"
+        );
+    }
+
+    #[test]
+    fn strip_prefix_handles_v010_phase_messages() {
+        // Positive phase start: `Fase 1/6 — 16 klip: ucapkan … Bersiap…`
+        assert_eq!(
+            strip_progress_prefix(
+                "Fase 1/6 — 16 klip: ucapkan \"Hei Xyrion\" dekat laptop (duduk normal, ~0,3–0,6 m). Bersiap…",
+                "REKAM POSITIF 1/40"
+            ),
+            "16 klip: ucapkan \"Hei Xyrion\" dekat laptop (duduk normal, ~0,3–0,6 m). Bersiap…"
+        );
+        // Positive clip: `Fase 1/6 · REKAM 1/40 — ucapkan …`
+        assert_eq!(
+            strip_progress_prefix(
+                "Fase 1/6 · REKAM 1/40 — ucapkan \"Hei Xyrion\" dekat laptop (duduk normal, ~0,3–0,6 m)",
+                "REKAM POSITIF 1/40"
+            ),
+            "ucapkan \"Hei Xyrion\" dekat laptop (duduk normal, ~0,3–0,6 m)"
+        );
+        // Mid phase uses the same shape with its own hint.
+        assert_eq!(
+            strip_progress_prefix(
+                "Fase 2/6 · REKAM 17/40 — ucapkan \"Hei Xyrion\" jarak sedang (~1,2–1,8 m dari laptop)",
+                "REKAM POSITIF 17/40"
+            ),
+            "ucapkan \"Hei Xyrion\" jarak sedang (~1,2–1,8 m dari laptop)"
+        );
+        // Negative phases: `Fase 4/6 · Rekam negatif talk 0/20000 dtk — …`
+        assert_eq!(
+            strip_progress_prefix(
+                "Fase 4/6 · Rekam negatif talk 0/20000 dtk — BICARA biasa dengan suaramu (hitung 1–10 / baca kalimat / telepon) — TANPA frasa wake",
+                "REKAM NEGATIF 0.0/20.0 dtk"
+            ),
+            "BICARA biasa dengan suaramu (hitung 1–10 / baca kalimat / telepon) — TANPA frasa wake"
+        );
+        assert_eq!(
+            strip_progress_prefix(
+                "Fase 5/6 · Rekam negatif media 5000/20000 dtk — PUTAR YouTube/lofi/video yang biasa kamu tonton (volume normal), rekam lewat mic — jangan bicara",
+                "REKAM NEGATIF 5.0/20.0 dtk"
+            ),
+            "PUTAR YouTube/lofi/video yang biasa kamu tonton (volume normal), rekam lewat mic — jangan bicara"
+        );
+        assert_eq!(
+            strip_progress_prefix(
+                "Fase 6/6 · Rekam negatif ambient 20000/20000 dtk — DIAM — biarkan suara ruangan/kipas terdengar seperti biasa (jangan ucapkan apa pun)",
+                "REKAM NEGATIF 20.0/20.0 dtk"
+            ),
+            "DIAM — biarkan suara ruangan/kipas terdengar seperti biasa (jangan ucapkan apa pun)"
+        );
+        // Non-phase messages pass through untouched.
+        assert_eq!(
+            strip_progress_prefix(
+                "Membuat sampel sintetis negatif & melatih model…",
+                "Melatih model"
+            ),
+            "Membuat sampel sintetis negatif & melatih model…"
         );
     }
 
@@ -1687,6 +2257,132 @@ mod tests {
         );
         assert_eq!(stage_key(""), "wake_train_stage_idle");
         assert_eq!(stage_key("something-new"), "wake_train_stage_generic");
+
+        // Evaluating is a sub-phase of stage=training in the v0.10 backend.
+        assert_eq!(
+            progress_stage_key("training", "evaluating"),
+            "wake_train_stage_evaluating"
+        );
+        assert_eq!(
+            progress_stage_key("training", "training"),
+            "wake_train_stage_training"
+        );
+        assert_eq!(
+            progress_stage_key(" Training ", " Evaluating "),
+            "wake_train_stage_evaluating"
+        );
+        assert_eq!(
+            progress_stage_key("preparing", ""),
+            "wake_train_stage_preparing"
+        );
+        assert_eq!(
+            progress_stage_key("recording_pos", "near"),
+            "wake_train_stage_recording_pos"
+        );
+        assert_eq!(
+            progress_stage_key("evaluating", "evaluating"),
+            "wake_train_stage_evaluating"
+        );
+        assert_both_langs(progress_stage_key("training", "evaluating"));
+    }
+
+    #[test]
+    fn phase_helpers_cover_all_six_phases() {
+        assert_eq!(
+            PHASES,
+            ["near", "mid", "far", "neg_talk", "neg_media", "ambient"]
+        );
+        assert_eq!(DEFAULT_PHASE_TOTAL, 6);
+        for (i, phase) in PHASES.iter().enumerate() {
+            assert_eq!(phase_index_from(phase), i as u32 + 1);
+            assert_eq!(phase_index_from(&format!(" {phase} ")), i as u32 + 1);
+            let nk = phase_name_key(phase);
+            let hk = phase_hint_key(phase);
+            assert_both_langs(nk);
+            assert_both_langs(hk);
+            if i < 3 {
+                assert!(phase_is_positive(phase), "{phase}");
+                assert!(!phase_is_negative(phase), "{phase}");
+                // Positive hints always include the wake phrase placeholder.
+                assert!(t(Lang::En, hk).contains("{phrase}"), "{hk}");
+                assert!(t(Lang::Id, hk).contains("{phrase}"), "{hk}");
+            } else {
+                assert!(!phase_is_positive(phase), "{phase}");
+                assert!(phase_is_negative(phase), "{phase}");
+                assert!(!t(Lang::En, hk).contains("{phrase}"), "{hk}");
+                assert!(!t(Lang::Id, hk).contains("{phrase}"), "{hk}");
+            }
+        }
+        assert_eq!(phase_name_key(""), "wake_train_phase_unknown");
+        assert_eq!(phase_name_key("nope"), "wake_train_phase_unknown");
+        assert_eq!(phase_index_from("nope"), 0);
+        assert!(!phase_is_positive("neg_talk"));
+        assert!(!phase_is_negative("far"));
+        assert_both_langs(phase_name_key("nope"));
+        assert_both_langs(phase_hint_key("nope"));
+        // Each phase has a distinct display name (no accidental alias).
+        let names: std::collections::BTreeSet<&str> = PHASES
+            .iter()
+            .map(|p| t(Lang::Id, phase_name_key(p)))
+            .collect();
+        assert_eq!(names.len(), 6);
+    }
+
+    #[test]
+    fn far_and_gate_helpers() {
+        let missing = "— (needs far data)";
+        assert_eq!(
+            far_recall_text(Some(4), Some(5), Some(0.8), missing),
+            "4/5 (80%)"
+        );
+        assert_eq!(
+            far_recall_text(Some(4), Some(5), None, missing),
+            "4/5 (80%)"
+        );
+        assert_eq!(far_recall_text(None, None, Some(0.9), missing), "90%");
+        assert_eq!(far_recall_text(None, None, None, missing), missing);
+        assert_eq!(far_recall_text(Some(0), Some(0), None, missing), missing);
+        assert_eq!(
+            far_recall_text(Some(4), Some(0), Some(f32::NAN), missing),
+            missing
+        );
+
+        assert!((far_ratio(Some(4), Some(5), None).unwrap() - 0.8).abs() < 1e-6);
+        assert_eq!(far_ratio(None, None, Some(0.9)), Some(0.9));
+        assert_eq!(far_ratio(None, None, None), None);
+        assert_eq!(far_ratio(None, None, Some(f32::NAN)), None);
+        assert_eq!(far_ratio(Some(1), Some(0), None), None);
+
+        assert_eq!(gate_text(Some(true), Some(0.50)), "ON · fan 0.50");
+        assert_eq!(gate_text(Some(true), Some(0.3)), "ON · fan 0.30");
+        assert_eq!(gate_text(Some(true), None), "ON");
+        assert_eq!(gate_text(Some(false), Some(0.50)), "OFF");
+        assert_eq!(gate_text(None, Some(0.50)), "—");
+        assert_eq!(gate_text(None, None), "—");
+
+        assert_eq!(bank_text(3, 1), "3 hard-neg · 1 near-miss");
+        assert_eq!(bank_text(0, 0), "0 hard-neg · 0 near-miss");
+        assert_eq!(bank_text(12, 4), "12 hard-neg · 4 near-miss");
+    }
+
+    #[test]
+    fn health_warning_rules_are_light() {
+        // Far data missing or below 85% → attention; 85%+ is fine.
+        assert!(far_needs_attention(None));
+        assert!(far_needs_attention(Some(0.0)));
+        assert!(far_needs_attention(Some(0.84)));
+        assert!(!far_needs_attention(Some(0.85)));
+        assert!(!far_needs_attention(Some(1.0)));
+
+        // Gate warning only when gate is ON and fan_raw_max_aug > 0.30.
+        assert!(gate_fan_needs_attention(Some(true), Some(0.31)));
+        assert!(gate_fan_needs_attention(Some(true), Some(0.501)));
+        assert!(!gate_fan_needs_attention(Some(true), Some(0.30)));
+        assert!(!gate_fan_needs_attention(Some(true), Some(0.253)));
+        assert!(!gate_fan_needs_attention(Some(true), None));
+        assert!(!gate_fan_needs_attention(Some(false), Some(0.50)));
+        assert!(!gate_fan_needs_attention(None, Some(0.50)));
+        assert!(!gate_fan_needs_attention(Some(true), Some(f32::NAN)));
     }
 
     fn sample_model() -> WakeModelInfo {
@@ -1701,6 +2397,16 @@ mod tests {
             neg_total: Some(25),
             threshold: 0.42,
             model_path: "/home/u/.local/share/xyrion/models/wake-custom/model.json".into(),
+            far_hits: Some(4),
+            far_total: Some(5),
+            far_recall: Some(0.8),
+            gate_on: Some(true),
+            fan_raw_max: Some(0.25),
+            fan_raw_max_aug: Some(0.50),
+            hard_neg_count: 3,
+            near_miss_count: 1,
+            synthetic_neg: 12,
+            ..Default::default()
         }
     }
 
@@ -1714,10 +2420,19 @@ mod tests {
             false_positives: 1,
             neg_total: 25,
             threshold: 0.42,
-            synthetic_pos: 24,
-            synthetic_neg: 12,
+            synthetic_pos: 0,
+            synthetic_neg: 37,
             train_seconds: 8.42,
             model_path: "/home/u/.local/share/xyrion/models/wake-custom/model.json".into(),
+            far_hits: Some(4),
+            far_total: Some(5),
+            far_recall: Some(0.8),
+            gate_on: Some(true),
+            fan_raw_max: Some(0.25),
+            fan_raw_max_aug: Some(0.50),
+            hard_neg_count: 3,
+            near_miss_count: 1,
+            ..Default::default()
         }
     }
 
@@ -1725,7 +2440,7 @@ mod tests {
     fn synthetic_counts_only_apply_to_matching_model() {
         let m = sample_model();
         let r = sample_result();
-        assert_eq!(model_synthetic_counts(&m, Some(&r)), Some((24, 12)));
+        assert_eq!(model_synthetic_counts(&m, Some(&r)), Some((0, 37)));
 
         let mut other = r.clone();
         other.trained_at = "2026-12-21 10:00:00".into();
@@ -1739,42 +2454,101 @@ mod tests {
         let mut blank = r.clone();
         blank.trained_at.clear();
         blank.model_path.clear();
-        assert_eq!(model_synthetic_counts(&m, Some(&blank)), Some((24, 12)));
+        assert_eq!(model_synthetic_counts(&m, Some(&blank)), Some((0, 37)));
         assert_eq!(model_synthetic_counts(&m, None), None);
+
+        // Stored synthetic_neg wins; fall back to the matching result, else 0.
+        assert_eq!(model_synthetic_neg(&m, None), 12);
+        assert_eq!(model_synthetic_neg(&m, Some(&r)), 12);
+        let mut no_store = m.clone();
+        no_store.synthetic_neg = 0;
+        assert_eq!(model_synthetic_neg(&no_store, Some(&r)), 37);
+        assert_eq!(model_synthetic_neg(&no_store, None), 0);
     }
 
     #[test]
-    fn outcome_metrics_from_result_and_model() {
+    fn model_health_from_result_and_model() {
+        let missing = "— (needs far data)";
         let r = sample_result();
-        let out = OutcomeMetrics::from_metrics(&r);
-        assert_eq!(out.recall, "21/24 (88%)");
-        assert_eq!(out.false_positives, "1/25");
-        assert_eq!(out.threshold, "0.42");
-        assert_eq!(out.trained_at, "2026-12-20 09:10");
-        assert_eq!(out.synthetic, Some((24, 12)));
-        assert_eq!(out.train_seconds, Some(8.42));
-        assert_eq!(out.phrase, "Hei Xyrion");
+        let h = ModelHealth::from_metrics(&r, missing);
+        assert_eq!(h.phrase, "Hei Xyrion");
+        assert_eq!(h.recall, "21/24 (88%)");
+        assert_eq!(h.far, "4/5 (80%)");
+        assert_eq!(h.false_positives, "1/25");
+        assert_eq!(h.threshold, "0.42");
+        assert_eq!(h.trained_at, "2026-12-20 09:10");
+        assert_eq!(h.gate, "ON · fan 0.50");
+        assert_eq!(h.gate_on, Some(true));
+        assert_eq!(h.fan_raw_max_aug, Some(0.50));
+        assert_eq!(h.bank, "3 hard-neg · 1 near-miss");
+        assert_eq!(h.synthetic_neg, 37);
+        assert_eq!(h.train_seconds, Some(8.42));
+        // 80% far recall + gate ON with fan_aug 0.50 → both light warnings apply.
+        assert!(far_needs_attention(h.far_ratio));
+        assert!(gate_fan_needs_attention(h.gate_on, h.fan_raw_max_aug));
 
         let m = sample_model();
-        let out = OutcomeMetrics::from_model(&m, Some((24, 12)));
-        assert_eq!(out.recall, "21/24 (88%)");
-        assert_eq!(out.false_positives, "1/25");
-        assert_eq!(out.threshold, "0.42");
-        assert_eq!(out.synthetic, Some((24, 12)));
-        assert_eq!(out.train_seconds, None);
+        let h = ModelHealth::from_model(&m, None, missing);
+        assert_eq!(h.recall, "21/24 (88%)");
+        assert_eq!(h.far, "4/5 (80%)");
+        assert_eq!(h.false_positives, "1/25");
+        assert_eq!(h.threshold, "0.42");
+        assert_eq!(h.trained_at, "2026-12-20 09:10");
+        assert_eq!(h.gate, "ON · fan 0.50");
+        assert_eq!(h.bank, "3 hard-neg · 1 near-miss");
+        assert_eq!(h.synthetic_neg, 12);
+        assert_eq!(h.train_seconds, None);
 
-        // Older models without stored metrics render em-dashes, not zeros.
+        // Older models without stored metrics / far / gate data render dashes
+        // and trigger only the "needs far data" attention rule.
         let bare = WakeModelInfo {
             exists: true,
             phrase: "Halo".into(),
             ..Default::default()
         };
-        let out = OutcomeMetrics::from_model(&bare, None);
-        assert_eq!(out.recall, "—");
-        assert_eq!(out.false_positives, "—");
-        assert_eq!(out.threshold, "—");
-        assert_eq!(out.trained_at, "—");
-        assert_eq!(out.synthetic, None);
+        let h = ModelHealth::from_model(&bare, None, missing);
+        assert_eq!(h.recall, "—");
+        assert_eq!(h.far, missing);
+        assert_eq!(h.false_positives, "—");
+        assert_eq!(h.threshold, "—");
+        assert_eq!(h.trained_at, "—");
+        assert_eq!(h.gate, "—");
+        assert_eq!(h.bank, "0 hard-neg · 0 near-miss");
+        assert_eq!(h.synthetic_neg, 0);
+        assert!(h.far_ratio.is_none());
+        assert!(far_needs_attention(h.far_ratio));
+        assert!(!gate_fan_needs_attention(h.gate_on, h.fan_raw_max_aug));
+    }
+
+    #[test]
+    fn health_warning_copy_exists_in_both_languages() {
+        for key in [
+            "wake_train_metric_far",
+            "wake_train_far_missing",
+            "wake_train_metric_gate",
+            "wake_train_metric_bank",
+            "wake_train_gate_on_note",
+            "wake_train_gate_off_note",
+            "wake_train_gate_unknown_note",
+            "wake_train_warn_far",
+            "wake_train_warn_far_missing",
+            "wake_train_warn_gate_fan",
+            "wake_train_bank_hint",
+            "wake_train_btn_wrong",
+            "wake_train_btn_miss",
+            "wake_train_btn_wrong_hint",
+            "wake_train_btn_miss_hint",
+            "wake_train_toast_wrong",
+            "wake_train_toast_miss",
+        ] {
+            assert_both_langs(key);
+        }
+        assert_eq!(t(Lang::Id, "wake_train_btn_wrong"), "Salah deteksi");
+        assert_eq!(t(Lang::Id, "wake_train_btn_miss"), "Tadi aku panggil");
+        assert_eq!(
+            t(Lang::Id, "wake_train_synthetic"),
+            "Negatif sintetis (suara lain)"
+        );
     }
 
     #[test]
@@ -1783,6 +2557,7 @@ mod tests {
         assert_eq!(tile_cols(564.0, 4), 4);
         assert_eq!(tile_cols(564.0, 5), 3);
         assert_eq!(tile_cols(564.0, 6), 3);
+        assert_eq!(tile_cols(564.0, 8), 4);
         assert_eq!(tile_cols(789.0, 4), 4);
         assert_eq!(tile_cols(789.0, 5), 5);
         assert_eq!(tile_cols(789.0, 6), 3);
@@ -1791,7 +2566,7 @@ mod tests {
         assert_eq!(tile_cols(0.0, 0), 1);
         // Never returns zero columns for finite positive input.
         for avail in [120.0, 240.0, 360.0, 480.0, 564.0, 789.0, 1200.0] {
-            for count in 1..=6 {
+            for count in 1..=9 {
                 let cols = tile_cols(avail, count);
                 assert!(cols >= 1 && cols <= count, "avail={avail} count={count}");
             }
@@ -1811,7 +2586,10 @@ mod tests {
     #[test]
     fn default_phrase_constant_is_used_by_form_steps() {
         assert_eq!(DEFAULT_PHRASE, "Hei Xyrion");
-        assert_eq!(DEFAULT_POS_TARGET, 36);
-        assert_eq!(DEFAULT_NEG_TARGET_MS, 25_000);
+        assert_eq!(DEFAULT_POS_TARGET, 40);
+        assert_eq!(DEFAULT_POS_FAR_FROM, 29);
+        assert_eq!(DEFAULT_NEG_TARGET_MS, 20_000);
+        assert_eq!(DEFAULT_PHASE_TOTAL, 6);
+        assert_eq!(PHASES.len(), 6);
     }
 }

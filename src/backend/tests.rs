@@ -65,6 +65,10 @@ fn test_config(port: u16) -> Config {
     cfg.jobs.ask_timeout_s = 900;
     // Keep tests offline: no GitHub update check on worker startup.
     cfg.updates.auto_check = false;
+    // Deterministic tests: `tampilkan` media goes to egui artifact windows
+    // instead of spawning the real Quickshell overlay (overlay routing is
+    // covered by unit tests in src/overlay.rs + scripts/overlay_smoke.py).
+    cfg.overlay.enabled = false;
     cfg
 }
 

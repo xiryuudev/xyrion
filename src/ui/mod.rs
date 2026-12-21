@@ -111,7 +111,8 @@ pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String>
     let saved_wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
     let saved_wayland_socket = std::env::var("WAYLAND_SOCKET").ok();
     let wayland_present = saved_wayland_display.is_some() || saved_wayland_socket.is_some();
-    let force_x11 = cfg.ui.tray_enabled
+    let orb_mode_start = cfg.ui.window_mode == "orb";
+    let force_x11 = (cfg.ui.tray_enabled || orb_mode_start)
         && shot_path.is_none()
         && wayland_present
         && std::env::var_os("DISPLAY").is_some();
@@ -162,7 +163,9 @@ pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String>
 
     let tray = tray::TrayState::spawn(cfg.ui.tray_enabled && shot_path.is_none());
     let hide_supported = !wayland_present || force_x11;
-    let start_hidden = tray.active && cfg.ui.start_hidden && shot_path.is_none() && hide_supported;
+    let start_hidden = ((tray.active && cfg.ui.start_hidden) || orb_mode_start)
+        && shot_path.is_none()
+        && hide_supported;
     if start_hidden {
         viewport = viewport.with_visible(false);
     }
@@ -455,6 +458,8 @@ pub struct App {
     quitting: bool,
     last_show_request: u64,
     last_focus_chat_request: u64,
+    /// `window_mode="orb"` fell back to the compact window (overlay unavailable).
+    orb_fallback: bool,
     minimized_prev: bool,
     artifacts: artifacts::ArtifactWindows,
     input_ui: input::InputUi,
@@ -540,11 +545,183 @@ impl App {
             quitting: false,
             last_show_request: 0,
             last_focus_chat_request: 0,
+            orb_fallback: false,
             minimized_prev: false,
             artifacts: artifacts::ArtifactWindows::default(),
             input_ui: input::InputUi::default(),
             media_ui: media::MediaUi::new(),
             last_input_request: 0,
+        }
+    }
+
+    /// Open the full dashboard window (from orb double-click, bubble, menu or tray).
+    fn open_dashboard(&mut self, ctx: &egui::Context, ui: &UiConfig) {
+        self.tab = Tab::Chat;
+        set_expanded(ctx, &mut self.expanded, true, ui);
+        self.reveal_window(ctx, false, ui);
+        ctx.request_repaint();
+    }
+
+    /// Turn overlay/orb events from the QML process into app actions.
+    fn handle_overlay_events(
+        &mut self,
+        ctx: &egui::Context,
+        events: Vec<serde_json::Value>,
+        ui: &UiConfig,
+    ) {
+        use serde_json::Value;
+        for ev in events {
+            let name = ev.get("event").and_then(|v| v.as_str()).unwrap_or("");
+            match name {
+                "closed" => {
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.overlay.active = false;
+                        s.overlay.mode.clear();
+                        s.overlay.title.clear();
+                        s.overlay.since = None;
+                        s.overlay.orb_bubble_open = false;
+                    });
+                }
+                "action" => {
+                    let label = ev
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if !label.is_empty() {
+                        let _ = self.tx.send(BackendMsg::UserText {
+                            text: format!("[overlay] {label}"),
+                            speak: true,
+                        });
+                    }
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.overlay.active = false;
+                        s.overlay.mode.clear();
+                        s.overlay.title.clear();
+                        s.overlay.since = None;
+                    });
+                    ctx.request_repaint();
+                }
+                "orb_click" => {
+                    let open = self
+                        .shared
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .overlay
+                        .orb_bubble_open;
+                    let cmd = if open { "bubble-close" } else { "bubble" };
+                    let _ = crate::overlay::orb_cli(cmd, &self.shared, &self.tx);
+                    ctx.request_repaint();
+                }
+                "orb_double_click" | "orb_bubble_dashboard" => {
+                    let _ = crate::overlay::orb_cli("bubble-close", &self.shared, &self.tx);
+                    self.open_dashboard(ctx, ui);
+                }
+                "orb_menu" => {
+                    let item = ev.get("item").and_then(|v| v.as_str()).unwrap_or("");
+                    match item {
+                        "wrong" | "miss" => {
+                            crate::state::with_shared(&self.shared, |s| {
+                                s.wake_save_request = Some(crate::state::WakeSaveRequest {
+                                    kind: item.to_string(),
+                                    note: String::new(),
+                                    at: std::time::Instant::now(),
+                                    out_path: String::new(),
+                                });
+                            });
+                            ctx.request_repaint();
+                        }
+                        "pin" => {
+                            let pinned = self
+                                .shared
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .config
+                                .ui
+                                .orb_pin;
+                            let cmd = if pinned { "unpin" } else { "pin" };
+                            let _ = crate::overlay::orb_cli(cmd, &self.shared, &self.tx);
+                            ctx.request_repaint();
+                        }
+                        "clear" => {
+                            crate::overlay::clear_and_hide(&self.shared);
+                            ctx.request_repaint();
+                        }
+                        "dashboard" => self.open_dashboard(ctx, ui),
+                        "quit" => self.quit(ctx),
+                        _ => {}
+                    }
+                }
+                "orb_moved" => {
+                    let x = ev.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    let y = ev.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    if x > 0.0 || y > 0.0 {
+                        crate::overlay::record_orb_moved(&self.shared, x, y);
+                    }
+                }
+                "orb_bubble_send" => {
+                    let text = ev
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.overlay.orb_bubble_open = false;
+                    });
+                    if !text.is_empty() {
+                        let _ = self.tx.send(BackendMsg::UserText { text, speak: true });
+                    }
+                    ctx.request_repaint();
+                }
+                "orb_bubble_mic" => {
+                    let listening = ev
+                        .get("listening")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if listening {
+                        let _ = self.tx.send(BackendMsg::StartListening);
+                    } else {
+                        let _ = self.tx.send(BackendMsg::Stop);
+                    }
+                    ctx.request_repaint();
+                }
+                "orb_bubble_close" => {
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.overlay.orb_bubble_open = false;
+                    });
+                    ctx.request_repaint();
+                }
+                "orb_right_click" | "orb_bubble_open" => {
+                    if name == "orb_bubble_open" {
+                        crate::state::with_shared(&self.shared, |s| {
+                            s.overlay.orb_bubble_open = true;
+                        });
+                    }
+                }
+                "orb_hidden" => {
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.overlay.orb_visible = false;
+                        s.overlay.orb_bubble_open = false;
+                    });
+                }
+                "error" => {
+                    let msg = ev
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("overlay error")
+                        .to_string();
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.overlay.last_error = Some(msg.clone());
+                    });
+                    eprintln!("xyrion overlay error: {msg}");
+                }
+                "ready" | "disconnected" | "orb_action" => {}
+                _ => {
+                    let _ = Value::Null;
+                }
+            }
         }
     }
 
@@ -572,6 +749,7 @@ impl App {
     fn quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
         let _ = self.tx.send(BackendMsg::Shutdown);
+        crate::overlay::shutdown();
         self.tray.shutdown();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -660,6 +838,16 @@ impl eframe::App for App {
             theme.apply(&ctx);
             self.applied_accent = snap.config.ui.accent.clone();
         }
+        let orb_mode = snap.config.ui.window_mode == "orb";
+        // Overlay/orb: keep the QML process in sync with app state; in orb mode
+        // `fallback=true` means the overlay is unavailable and the compact
+        // window should take over.
+        let mut orb_fallback = false;
+        if self.shot.is_none() {
+            orb_fallback = crate::overlay::sync_orb(&self.shared);
+        }
+        let orb_events = crate::overlay::drain_events();
+        self.handle_overlay_events(&ctx, orb_events, &snap.config.ui);
 
         // Drag & drop anywhere on the main window: open a media preview for
         // the dropped files (multiple files become a gallery). Drops on an
@@ -699,16 +887,107 @@ impl eframe::App for App {
                     // all come from a frame captured with the new tab.
                     ctx.request_repaint();
                 }
+                tray::TrayAction::Trigger => {
+                    let _ = self.tx.send(BackendMsg::StartListening);
+                    ctx.request_repaint();
+                }
+                tray::TrayAction::Wrong | tray::TrayAction::Miss => {
+                    let kind = if matches!(action, tray::TrayAction::Wrong) {
+                        "wrong"
+                    } else {
+                        "miss"
+                    };
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.wake_save_request = Some(crate::state::WakeSaveRequest {
+                            kind: kind.to_string(),
+                            note: String::new(),
+                            at: std::time::Instant::now(),
+                            out_path: String::new(),
+                        });
+                    });
+                    ctx.request_repaint();
+                }
+                tray::TrayAction::PauseWake => {
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.wake_paused_until =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+                        s.toast("Wake dijeda 1 jam".to_string(), false);
+                    });
+                    ctx.request_repaint();
+                }
+                tray::TrayAction::ResumeWake => {
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.wake_paused_until = None;
+                        s.wake_custom_suppressed_until = None;
+                        s.toast("Wake dilanjutkan".to_string(), false);
+                    });
+                    ctx.request_repaint();
+                }
+                tray::TrayAction::OrbToggle => {
+                    if let Err(e) = crate::overlay::orb_cli("toggle", &self.shared, &self.tx) {
+                        crate::state::with_shared(&self.shared, |s| {
+                            s.toast(format!("Orb: {e}"), true)
+                        });
+                    }
+                    ctx.request_repaint();
+                }
+                tray::TrayAction::OrbPin => {
+                    let pinned = self
+                        .shared
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .config
+                        .ui
+                        .orb_pin;
+                    let cmd = if pinned { "unpin" } else { "pin" };
+                    if let Err(e) = crate::overlay::orb_cli(cmd, &self.shared, &self.tx) {
+                        crate::state::with_shared(&self.shared, |s| {
+                            s.toast(format!("Orb: {e}"), true)
+                        });
+                    }
+                    ctx.request_repaint();
+                }
+                tray::TrayAction::ClearOverlay => {
+                    crate::overlay::clear_and_hide(&self.shared);
+                    ctx.request_repaint();
+                }
                 tray::TrayAction::Quit => self.quit(&ctx),
             }
         }
         if snap.window_show_request != self.last_show_request {
             self.last_show_request = snap.window_show_request;
-            if self.hidden {
+            if orb_mode {
+                // Orb mode: the orb (or compact fallback) surfaces instead of
+                // opening a window. Fallback is handled below.
+                ctx.request_repaint();
+            } else if self.hidden {
                 self.reveal_window(&ctx, true, &snap.config.ui);
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
+        }
+        // Orb-mode fallback: overlay unavailable → compact 420×420 window for
+        // active turns; hide it again if the overlay recovers.
+        let prev_fallback = self.orb_fallback;
+        self.orb_fallback = orb_mode && orb_fallback;
+        if self.orb_fallback {
+            let active_turn = matches!(
+                snap.state,
+                crate::state::AssistantState::Listening
+                    | crate::state::AssistantState::Thinking
+                    | crate::state::AssistantState::Executing
+                    | crate::state::AssistantState::Speaking
+                    | crate::state::AssistantState::AwaitingConfirm
+                    | crate::state::AssistantState::AwaitingInput
+                    | crate::state::AssistantState::Error
+            );
+            if active_turn && self.hidden {
+                self.reveal_window(&ctx, true, &snap.config.ui);
+            }
+        } else if orb_mode && prev_fallback && !self.expanded && !self.hidden && self.shot.is_none()
+        {
+            // Overlay recovered; don't leave the compact fallback window around.
+            self.hide_to_tray(&ctx);
         }
         // A scheduled chat/ask/notify delivery asked the UI to come forward:
         // switch to Chat, expand the dashboard from compact mode and reveal /

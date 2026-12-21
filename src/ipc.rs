@@ -53,6 +53,15 @@ fn handle_connection(stream: UnixStream, shared: &Shared, tx: &BackendTx) {
         Ok(r) => r,
         Err(e) => format!("error: {e}"),
     };
+    // The IPC wire format is one reply line: flatten multi-line status/log/
+    // JSON payloads so `ipc::send` (read_line) never truncates at the first
+    // newline. Tabs/pretty JSON are preserved as single-line " | " segments.
+    let reply = reply
+        .lines()
+        .map(|l| l.trim_end())
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
     let _ = writeln!(writer, "{reply}");
     let _ = writer.flush();
 }
@@ -99,7 +108,23 @@ fn dispatch(line: &str, shared: &Shared, tx: &BackendTx) -> Result<String, Strin
         s.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         drop(s);
         let _ = tx.send(BackendMsg::Stop);
+        crate::overlay::clear_and_hide(shared);
         return Ok("stopped".into());
+    }
+    if line == "wake" || line.starts_with("wake ") {
+        return crate::wake_runtime::ipc_command(line, shared, tx);
+    }
+    if line == "orb" || line.starts_with("orb ") {
+        let arg = line.strip_prefix("orb").unwrap_or("").trim();
+        return crate::overlay::orb_cli(arg, shared, tx);
+    }
+    if line == "overlay" || line.starts_with("overlay ") {
+        let arg = line.strip_prefix("overlay").unwrap_or("").trim();
+        return crate::overlay::cli(arg, shared, tx);
+    }
+    if line == "inbox" || line.starts_with("inbox ") {
+        let arg = line.strip_prefix("inbox").unwrap_or("").trim();
+        return crate::ipc::inbox_cli(arg, shared);
     }
     if let Some(text) = line.strip_prefix("ask ") {
         let text = text.trim().to_string();
@@ -112,6 +137,97 @@ fn dispatch(line: &str, shared: &Shared, tx: &BackendTx) -> Result<String, Strin
     Err(format!("unknown command: {line}"))
 }
 
+/// Inbox CLI (Q7): direct SQLite + SharedState refresh so the UI updates
+/// immediately without restarting the app. Output mirrors the `inbox` tool.
+fn inbox_cli(arg: &str, shared: &Shared) -> Result<String, String> {
+    use crate::config::AppPaths;
+    use crate::db::Database;
+    let paths = AppPaths::discover();
+    let db = Database::open(&paths.db_file())?;
+    let limit = {
+        let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        s.config.jobs.inbox_limit.clamp(20, 2000)
+    };
+    let mut parts = arg.split_whitespace();
+    let cmd = parts.next().unwrap_or("list");
+    let refresh = |shared: &Shared| -> Result<Vec<crate::state::InboxItem>, String> {
+        let list = db.list_inbox(limit)?;
+        crate::state::with_shared(shared, |s| s.inbox = list.clone());
+        Ok(list)
+    };
+    let fmt = |items: &[crate::state::InboxItem]| -> String {
+        if items.is_empty() {
+            return "Inbox kosong.".into();
+        }
+        let unread = items.iter().filter(|i| !i.read).count();
+        let mut out = format!("Inbox ({} item, {} belum dibaca):\n", items.len(), unread);
+        for it in items.iter().take(40) {
+            let body: String = it.body.replace('\n', " ").chars().take(240).collect();
+            out.push_str(&format!(
+                "#{} [{}] {} · {}: {}\n",
+                it.id,
+                if it.read { "dibaca" } else { "baru" },
+                it.created_at,
+                crate::backend::truncate_exact(it.title.trim(), 80),
+                body
+            ));
+        }
+        out
+    };
+    match cmd {
+        "list" | "ls" => {
+            let items = refresh(shared)?;
+            Ok(fmt(&items))
+        }
+        "read" | "mark_read" => {
+            let Some(raw) = parts.next() else {
+                return Err("usage: xyrion inbox read <id>".into());
+            };
+            let id: i64 = raw
+                .trim_start_matches('#')
+                .parse()
+                .map_err(|_| format!("id tidak valid: {raw}"))?;
+            db.mark_inbox_read(id)?;
+            let items = refresh(shared)?;
+            let read = items
+                .iter()
+                .find(|i| i.id == id)
+                .map(|i| i.read)
+                .unwrap_or(true);
+            Ok(format!(
+                "Item #{id} ditandai sudah dibaca ({}). {} item, {} belum dibaca.",
+                if read { "dibaca" } else { "masih baru" },
+                items.len(),
+                items.iter().filter(|i| !i.read).count()
+            ))
+        }
+        "read-all" | "mark_all_read" | "read_all" => {
+            let items = db.list_inbox(limit)?;
+            let unread: Vec<i64> = items.iter().filter(|i| !i.read).map(|i| i.id).collect();
+            let mut n = 0usize;
+            for id in &unread {
+                if db.mark_inbox_read(*id).is_ok() {
+                    n += 1;
+                }
+            }
+            let items = refresh(shared)?;
+            Ok(format!(
+                "{} item ditandai sudah dibaca; {} item tersisa.",
+                n,
+                items.len()
+            ))
+        }
+        "clear" => {
+            db.clear_inbox()?;
+            let _ = refresh(shared);
+            Ok("Inbox dibersihkan (0 item).".into())
+        }
+        other => Err(format!(
+            "inbox: perintah tidak dikenal '{other}' (list|read <id>|read-all|clear)"
+        )),
+    }
+}
+
 /// Send a command to the running app and return its reply.
 pub fn send(paths: &AppPaths, command: &str) -> Result<String, String> {
     let path = &paths.socket_path;
@@ -119,7 +235,10 @@ pub fn send(paths: &AppPaths, command: &str) -> Result<String, String> {
         return Err(format!("socket {} not found", path.display()));
     }
     let mut stream = UnixStream::connect(path).map_err(|e| format!("connect: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    // `wake test` can take up to ~20 s (helper transcription of a WAV); other
+    // commands answer immediately. Keep one generous read deadline so the CLI
+    // never returns an empty reply on a slow diagnostic.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(40)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     writeln!(stream, "{command}").map_err(|e| format!("write: {e}"))?;
     stream.flush().map_err(|e| format!("flush: {e}"))?;

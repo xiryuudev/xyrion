@@ -18,6 +18,8 @@ pub struct Config {
     pub jobs: JobsConfig,
     pub mcp: McpConfig,
     pub updates: UpdatesConfig,
+    pub overlay: OverlayConfig,
+    pub backup: BackupConfig,
 }
 
 impl Default for Config {
@@ -34,6 +36,8 @@ impl Default for Config {
             jobs: JobsConfig::default(),
             mcp: McpConfig::default(),
             updates: UpdatesConfig::default(),
+            overlay: OverlayConfig::default(),
+            backup: BackupConfig::default(),
         }
     }
 }
@@ -99,7 +103,8 @@ pub struct UiConfig {
     pub orb_preset: String,
     pub accent: String,
     pub intensity: f32,
-    /// "compact" | "full"
+    /// "compact" | "full" | "orb" (orb = overlay orb, default for this laptop;
+    /// compact/full stay as fallback options).
     pub window_mode: String,
     pub always_on_top: bool,
     pub compact_size: f32,
@@ -111,6 +116,12 @@ pub struct UiConfig {
     pub minimize_to_tray: bool,
     /// Start the app hidden in the tray; wake word / `xyrion trigger` opens it.
     pub start_hidden: bool,
+    /// Orb overlay: auto-hide after this many ms of idle (0 = never auto-hide).
+    pub orb_auto_hide_ms: u64,
+    /// Orb overlay: keep the orb visible (no auto-hide).
+    pub orb_pin: bool,
+    /// Orb overlay base size in logical px (idle; active scales up in QML).
+    pub orb_size: f32,
 }
 
 impl Default for UiConfig {
@@ -127,6 +138,9 @@ impl Default for UiConfig {
             close_to_tray: true,
             minimize_to_tray: true,
             start_hidden: true,
+            orb_auto_hide_ms: 6000,
+            orb_pin: false,
+            orb_size: 64.0,
         }
     }
 }
@@ -277,6 +291,25 @@ pub struct AudioConfig {
     /// `<data>/models/kws`.
     pub wake_kws_model_dir: String,
     pub barge_in: bool,
+    /// Post-wake STT verification of the pre-roll + command: "strict"
+    /// (default), "lenient", or "off".
+    pub wake_verify: String,
+    /// Whisper model for verification: "base" (default), "tiny", or "small".
+    pub wake_verify_model: String,
+    /// Minimum wake-phrase fuzzy score to accept a verified command (0–1).
+    pub wake_verify_threshold: f32,
+    /// High-confidence bypass margin: score >= threshold + margin skips the
+    /// energy gate when gate_policy.mode == "high_conf_bypass".
+    pub wake_bypass_margin: f32,
+    /// Minimum window RMS (energy) for the gate; below this a detection is
+    /// treated as ambient noise unless high-confidence bypass applies.
+    pub wake_min_window_rms: f32,
+    /// Ring buffer length kept for pre-roll / false-trigger clips (seconds).
+    pub wake_ring_seconds: f32,
+    /// Pre-roll included before the command recording for STT verification.
+    pub wake_pre_roll_ms: u64,
+    /// Trainer default: synthesize negative clips only (no synthetic positives).
+    pub wake_synthetic_neg: bool,
 }
 
 impl Default for AudioConfig {
@@ -296,6 +329,14 @@ impl Default for AudioConfig {
             wake_kws_threshold: 0.20,
             wake_kws_model_dir: String::new(),
             barge_in: true,
+            wake_verify: "strict".into(),
+            wake_verify_model: "base".into(),
+            wake_verify_threshold: 0.5,
+            wake_bypass_margin: 0.10,
+            wake_min_window_rms: 0.012,
+            wake_ring_seconds: 15.0,
+            wake_pre_roll_ms: 3000,
+            wake_synthetic_neg: true,
         }
     }
 }
@@ -399,6 +440,10 @@ pub struct PermissionsConfig {
     pub skill_manage: PermissionMode,
     pub system: PermissionMode,
     pub jobs: PermissionMode,
+    /// Overlay tool (`overlay`) / `xyrion overlay` - default Auto.
+    pub overlay: PermissionMode,
+    /// Inbox tool (`inbox`) - default Auto (reads/marks app inbox).
+    pub inbox: PermissionMode,
 }
 
 impl Default for PermissionsConfig {
@@ -413,6 +458,8 @@ impl Default for PermissionsConfig {
             skill_manage: PermissionMode::Auto,
             system: PermissionMode::Auto,
             jobs: PermissionMode::Auto,
+            overlay: PermissionMode::Auto,
+            inbox: PermissionMode::Auto,
         }
     }
 }
@@ -629,6 +676,83 @@ impl Default for UpdatesConfig {
             channel: "stable".into(),
             auto_check: true,
             check_interval_hours: 6,
+        }
+    }
+}
+
+/// Overlay 2.0 + orb overlay settings (see plan §4). All optional; defaults
+/// keep the feature safe to disable (`enabled=false` falls back to windows).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayConfig {
+    /// Master switch for the Quickshell overlay (false = `tampilkan` images
+    /// open in egui windows again; orb mode falls back to compact).
+    pub enabled: bool,
+    /// Orb overlay enabled in `window_mode="orb"` (false = compact fallback).
+    pub orb_enabled: bool,
+    /// Default interactive scene mode: "interactive" | "passive" | "mixed".
+    pub default_mode: String,
+    /// Hard watchdog for interactive scenes (ms); 0 disables.
+    pub max_session_s: u64,
+    /// Idle shutdown for the overlay process when no scene/orb is visible (ms).
+    pub idle_shutdown_s: u64,
+    /// Optional override for the materialized QML directory (empty = data dir
+    /// `tools/overlay`).
+    pub qml_dir: String,
+    /// Optional override for the image cache directory.
+    pub image_cache_dir: String,
+    /// Allow http(s) image URLs in overlay scenes (default: local paths only).
+    pub allow_remote_images: bool,
+    /// Global overlay dim override (0–80; None = scene default).
+    pub dim: Option<f32>,
+    /// Reduce motion: short fades only, no spring/trail/draw-on.
+    pub reduced_motion: bool,
+    /// Remember orb position in `overlay/orb.json`.
+    pub orb_persist_position: bool,
+    /// Frame budget hint for the orb (30 or 60).
+    pub orb_fps: u32,
+    /// Prewarm the overlay process on startup in `window_mode="orb"`.
+    pub prewarm: bool,
+}
+
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            orb_enabled: true,
+            default_mode: "interactive".into(),
+            max_session_s: 600,
+            idle_shutdown_s: 300,
+            qml_dir: String::new(),
+            image_cache_dir: String::new(),
+            allow_remote_images: false,
+            dim: None,
+            reduced_motion: false,
+            orb_persist_position: true,
+            orb_fps: 60,
+            prewarm: true,
+        }
+    }
+}
+
+/// Daily backup settings (Q4).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackupConfig {
+    /// Target root on the external drive; one `YYYYMMDD-HHMMSS` folder per run.
+    pub dir: String,
+    /// Number of newest backup folders to keep.
+    pub keep: u32,
+    /// Include wake-training recordings (large; default false).
+    pub include_recordings: bool,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            dir: "/mnt/xiryuudrive/xyrion-backup".into(),
+            keep: 14,
+            include_recordings: false,
         }
     }
 }

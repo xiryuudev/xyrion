@@ -10,7 +10,14 @@ USAGE:
   xyrion trigger         Tell the running app to start listening (bind this to a hotkey)
   xyrion toggle          Start listening when idle, stop when active
   xyrion ask <text>      Send a text request to the running app
-  xyrion stop            Stop speaking / cancel the current request
+  xyrion stop            Stop speaking / cancel the current request + hide orb/overlay
+  xyrion orb <cmd>       Orb overlay: show|hide|toggle|pin|unpin|reset|act <x> <y>|bubble|state <s>
+  xyrion overlay <cmd>   Overlay: ping|status|clear|suspend <ms>|image <path>|gallery <paths…>
+  xyrion wake <cmd>      Wake diagnostics: status|log [n]|test <wav>|wrong [note]|miss [note]
+  xyrion inbox <cmd>     Inbox: list|read <id>|read-all|clear
+  xyrion doctor [opts]   Health checks (--disk, --clean [--apply], --json)
+  xyrion backup [now|list]  Backup DB/config/skills/wake model to /mnt/xiryuudrive/xyrion-backup
+  xyrion restore <id>    Restore a backup (pre-restore backup is made first; app must be closed)
   xyrion selftest        Run non-interactive backend checks
   xyrion --version       Print version
   xyrion --help          Show this help
@@ -35,6 +42,38 @@ fn main() -> ExitCode {
         Some("trigger") => cli_ipc(&paths, "trigger"),
         Some("toggle") => cli_ipc(&paths, "toggle"),
         Some("stop") => cli_ipc(&paths, "stop"),
+        Some("orb") => {
+            let cmd = if args.len() > 1 {
+                args[1..].join(" ")
+            } else {
+                "status".into()
+            };
+            cli_ipc(&paths, &format!("orb {cmd}"))
+        }
+        Some("overlay") => {
+            let cmd = if args.len() > 1 {
+                args[1..].join(" ")
+            } else {
+                "ping".into()
+            };
+            cli_ipc(&paths, &format!("overlay {cmd}"))
+        }
+        Some("wake") => {
+            let cmd = if args.len() > 1 {
+                args[1..].join(" ")
+            } else {
+                "status".into()
+            };
+            cli_ipc(&paths, &format!("wake {cmd}"))
+        }
+        Some("inbox") => {
+            let cmd = if args.len() > 1 {
+                args[1..].join(" ")
+            } else {
+                "list".into()
+            };
+            cli_ipc(&paths, &format!("inbox {cmd}"))
+        }
         Some("ask") => {
             let text = args[1..].join(" ");
             if text.trim().is_empty() {
@@ -42,6 +81,15 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
             cli_ipc(&paths, &format!("ask {text}"))
+        }
+        Some("doctor") => run_doctor(&paths, &args[1..]),
+        Some("backup") => run_backup(&paths, &args[1..]),
+        Some("restore") => {
+            if args.len() < 2 {
+                eprintln!("usage: xyrion restore <stamp|prefix>");
+                return ExitCode::from(2);
+            }
+            run_restore(&paths, &args[1])
         }
         Some("selftest") => match xyrion::selftest::run(&paths) {
             Ok(()) => ExitCode::SUCCESS,
@@ -55,6 +103,131 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
         None => run_gui(&paths),
+    }
+}
+
+fn run_doctor(paths: &AppPaths, args: &[String]) -> ExitCode {
+    let json = args.iter().any(|a| a == "--json");
+    let clean = args.iter().any(|a| a == "--clean");
+    let apply = args.iter().any(|a| a == "--apply" || a == "--yes");
+    let disk = args.iter().any(|a| a == "--disk");
+    // Load leniently: a broken config should be reported by doctor, not crash it.
+    let cfg = Config::load(paths).unwrap_or_default();
+    if clean {
+        let removed = xyrion::doctor::clean_safe(paths, !apply);
+        if removed.is_empty() {
+            println!("Tidak ada cache/temp aman yang perlu dibersihkan.");
+        } else if apply {
+            println!("Dihapus ({}):", removed.len());
+            for p in &removed {
+                println!("  {p}");
+            }
+        } else {
+            println!(
+                "Dry-run — akan dihapus ({}); tambahkan --apply untuk menghapus:",
+                removed.len()
+            );
+            for p in &removed {
+                println!("  {p}");
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    let items = if disk {
+        xyrion::doctor::disk_report(paths)
+    } else {
+        xyrion::doctor::run(paths, &cfg)
+    };
+    if json {
+        println!("{}", xyrion::doctor::to_json(&items));
+    } else {
+        print!("{}", xyrion::doctor::format_text(&items));
+    }
+    let code = xyrion::doctor::exit_code(&items);
+    ExitCode::from(code)
+}
+
+fn run_backup(paths: &AppPaths, args: &[String]) -> ExitCode {
+    let cfg = match Config::load(paths) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("config tidak valid: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let sub = args.first().map(String::as_str).unwrap_or("now");
+    match sub {
+        "list" | "ls" => {
+            let root = xyrion::backup::target_for_config(&cfg);
+            let list = xyrion::backup::list_backups_in(&root);
+            if list.is_empty() {
+                println!("Belum ada backup di {}", root.display());
+                return ExitCode::SUCCESS;
+            }
+            for b in &list {
+                println!(
+                    "{}  {}  {} file  {}  model={} recordings={}",
+                    b.stamp,
+                    xyrion::doctor::human_bytes(b.bytes),
+                    b.files,
+                    if b.has_db { "db" } else { "no-db" },
+                    b.has_model,
+                    b.include_recordings
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        "now" | "run" => match xyrion::backup::backup_now_with_config(paths, &cfg) {
+            Ok(rep) => {
+                println!(
+                    "Backup OK: {} ({} file, {})",
+                    rep.dir,
+                    rep.files.len(),
+                    xyrion::doctor::human_bytes(rep.bytes)
+                );
+                if let Some(pre) = rep.pre_restore {
+                    println!("Pre-restore backup: {pre}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("backup gagal: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        other => {
+            eprintln!("usage: xyrion backup [now|list] (tidak dikenal: {other})");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_restore(paths: &AppPaths, id: &str) -> ExitCode {
+    let cfg = match Config::load(paths) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("config tidak valid: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match xyrion::backup::restore_backup_with_config(id, paths, &cfg) {
+        Ok(rep) => {
+            println!(
+                "Restore OK dari {} ({} file, {})",
+                rep.dir,
+                rep.files.len(),
+                xyrion::doctor::human_bytes(rep.bytes)
+            );
+            if let Some(pre) = rep.pre_restore {
+                println!("Pre-restore backup: {pre}");
+            }
+            println!("Jalankan ulang Xyrion untuk memakai data hasil restore.");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("restore gagal: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -87,6 +260,9 @@ fn run_gui(paths: &AppPaths) -> ExitCode {
     // Wake-word listener (VAD-gated Whisper tiny). It watches shared.config so
     // toggling wake_enabled in Settings applies immediately.
     xyrion::voice::spawn_wake_listener(shared.clone(), paths.clone(), tx.clone());
+    // Orb overlay: prewarm the Quickshell process in `window_mode="orb"` so the
+    // first summon is fast (no-op in compact/full or when disabled).
+    xyrion::overlay::prewarm(&shared);
     // Warm the persistent edge-tts helper so the first spoken answer starts fast.
     {
         let voice = shared
