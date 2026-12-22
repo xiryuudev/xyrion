@@ -89,7 +89,7 @@ What that means in practice:
 - "Salah deteksi" (`wrong`) stays a hard negative, used by the next Retrain (`--hard-neg-dir`).
 - "Tadi aku panggil" (`miss`) is now batch-verified with local Whisper at Retrain (`verify_near_miss_bank`); `wake_train.py --near-miss-dir` adds only `verified=true` clips as extra near positives (metrics `near_miss.verified_positives`); already-verified skipped; never cloud. Retrain remains manual; UI copy updated. Real-model test verified a positive wake clip; no live Retrain was run because the near-miss bank was empty.
 
-**Evidence:** `/tmp/xyrion-v012-evidence/EVIDENCE.md` (screenshots, state poll, wake before/after, document conversions, fallback), `plan-v0.12.md`; tests 495 lib passed / 0 failed / 7 ignored, fmt clean, smoke 11/11, doctor 29 ok / 1 warn / 0 fail / 1 skip.
+**Evidence:** `/tmp/xyrion-v012-evidence/EVIDENCE.md` (screenshots, state poll, wake before/after, document conversions, fallback), `plan-v0.12.md`; tests 495 lib passed / 0 failed / 7 ignored, fmt clean, smoke 11/11, doctor 29 ok / 1 warn / 0 fail / 1 skip. CI run `51194482783` success; nightly published `2026-12-22T23:15:11Z`; SHA-verified nightly artifact installed and document overlay re-verified from it.
 
 ---
 

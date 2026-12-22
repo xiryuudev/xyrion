@@ -2,7 +2,9 @@
 
 **Status: IMPLEMENTED — v0.12 (2026-12-23).** Dieksekusi setelah user bilang "kerjakan"; hasil & bukti ada di `/tmp/xyrion-v012-evidence/EVIDENCE.md`, ringkasan di README §v0.12 dan `docs/architecture.md` §15. Basis: v0.11 (`ab6aea0`). Repo `xyrion`, branch `main`.
 
-Ringkasan status: P0–P5 selesai; semua bug (orb, permission Auto, wake false-reject), feedback near-miss (verifikasi batch saat Retrain + `--near-miss-dir`), dan overlay dokumen non-gambar (PDF/Office via LibreOffice, Markdown/teks via Chromium; lazy ±1, cap 64, cache 7d/512MB) terimplementasi dan teruji live. `cargo test --all-targets`: 495 lib + 2 core passed, 0 failed, 7 ignored; fmt clean; overlay smoke 11/11; doctor 29 ok/1 warn/0 fail/1 skip. CI/nightly status menyusul di commit rilis.
+Ringkasan status: P0–P5 selesai; semua bug (orb, permission Auto, wake false-reject), feedback near-miss (verifikasi batch saat Retrain + `--near-miss-dir`), dan overlay dokumen non-gambar (PDF/Office via LibreOffice, Markdown/teks via Chromium; lazy ±1, cap 64, cache 7d/512MB) terimplementasi dan teruji live. `cargo test --all-targets`: 495 lib + 2 core passed, 0 failed, 7 ignored; fmt clean; overlay smoke 11/11; doctor 29 ok/1 warn/0 fail/1 skip.
+
+**Rilis:** commit `dbff8f2`; CI run `51194482783` **success** (2026-12-22T23:10:20Z → 23:15:14Z); nightly release published `2026-12-22T23:15:11Z`; artifact `xyrion-linux-x86_64.tar.gz` SHA-256 verified (`b9e8c6a2716ef3840af1071c…`), installed to `~/.local/bin/xyrion`, app PID `246527` (qs `246591`), hidden orb; documents overlay + lazy pages re-verified from the nightly artifact (screenshots `21-nightly-md.png`, `22-nightly-page3.png`). Backups: `xyrion-pre-v012-20261223-050144`, `xyrion-local-v012-20261223-061605`.
 
 ---
 
