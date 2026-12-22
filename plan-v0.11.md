@@ -1,6 +1,6 @@
 # Xyrion v0.11 — Plan: to-the-point, thinking off, wake feedback, screen context
 
-**Status: IMPLEMENTED (22 Des 2026) — menunggu release/CI/install + live acceptance.** User menyetujui plan dan berkata "kerjakan"; implementasi kode selesai, test otomatis hijau, rilis v0.11 belum di-push.
+**Status: SHIPPED v0.11 (22 Des 2026) — implemented, tested, CI green, nightly installed; sisa uji lapangan user (chat WhatsApp/false-trigger toast).** User menyetujui plan dan berkata "kerjakan".
 
 Dasar: keluhan user 22 Des 2026 + jawaban grilling (semua keputusan di bawah). Repo: `xyrion`, branch `main`, melanjutkan v0.10 (commit `20c51a9` + fix `13f41ef` + docs `75d8c53`).
 
@@ -16,7 +16,7 @@ Dasar: keluhan user 22 Des 2026 + jawaban grilling (semua keputusan di bawah). R
 | P2 wake feedback | ✅ | `wake_listening_active` menampilkan orb listening selama verifikasi; reject memanggil `hide_orb` + overlay toast 1.2 dtk; test mapping; toast hanya orb mode, tidak mengganggu scene aktif. |
 | P3 screen context | ✅ | Modul `screen_context`, capture full screen + pointer (niri), suspend overlay 400 ms, JPEG 1280×720 q80, prompt prefix, attach request pertama saja, OCR fallback vision=false, temp delete, config `[screen]`, Settings UI + i18n; test JPEG/prompt/log/config + live temp-app mock LLM (image + prefix terkirim, turn log `screen_attached:true`, file temp terhapus). |
 | P4 prompt discipline | ✅ | Section "DISIPLIN AKSI" + `layar` description; cap 999/1000 tidak diubah; test prompt memuat aturan. |
-| P5 release | ⏳ | `cargo test --all-targets`: **486 lib passed, 0 failed, 7 ignored + 2 bin passed**; `cargo fmt --all -- --check` bersih; release build selesai. Masih: commit/push, CI/nightly v0.11, install final, live wake + chat acceptance user. |
+| P5 release | ✅ | `cargo test --all-targets`: **486 lib passed, 0 failed, 7 ignored + 2 bin passed**; `cargo fmt` bersih; `xyrion selftest` PASS (27 tool); commit `c237330` + docs `76a68bd`; CI run `51052858641` **success**; nightly published `2026-12-22T12:09:31Z`, artifact SHA-256 OK, installed ke `~/.local/bin/xyrion` (backup local v0.11); app running hidden orb mode; `doctor` 26 ok / 1 warn / 0 fail / 1 skip; DB 279 messages max 300 integrity ok; wake model 16:50 preserved. |
 
 **Live evidence (22 Des):**
 - Screen context + real provider (temp app/data, voice off, real API): turn log `screen_attached:true`, `screen_capture_ms:1492`, `thinking_off:true`, `reasoning_tokens:0`; assistant menjawab **"Window aktif saat ini berjudul Xyrion"** dengan benar. Request berisi `data:image/jpeg;base64` + prefix window/kursor; file screenshot temp terhapus; `enable_thinking:false` di request utama & memory extraction.
@@ -25,7 +25,8 @@ Dasar: keluhan user 22 Des 2026 + jawaban grilling (semua keputusan di bawah). R
 - Model wake user sudah **retrained 22 Des 16:50**: threshold 0.90, recall 0.8, far recall 1.0, FP 0, gate ON + high_conf_bypass; 134 klip sesi 3-jarak (40 positif + negatif). Ini menggantikan model lama 05:44.
 - OCR fallback live (`vision=false`, temp app): `screen_attached:false`, `screen_ocr:true`, answer **"Teks besar yang terlihat di layar adalah XYRION"**; capture+OCR 7,3 dtk (fallback jarang; profil normal vision=true).
 - Settings screenshot: `/tmp/xyrion-v011-shots/settings-screen-crop2.png` (Screen context: auto every foreground turn, max width 1280, JPEG 80, pointer, OCR fallback; AI/LLM limits tetap 999/1000).
-- Test live belum: toast false-trigger rejection (butuh deteksi hard-negative yang lolos skor, tidak deterministik) dan "Buka chat Hafiz Simpati" pada WhatsApp (user-specific).
+- Test live belum: toast false-trigger rejection (butuh deteksi hard-negative yang lolos skor, tidak deterministik) dan "Buka chat Hafiz Simpati" pada WhatsApp (user-specific); keduanya diserahkan ke user setelah nightly terpasang.
+- **Release:** CI `51052858641` success (dependensi sempat macet di run pertama, lalu sukses di run kedua); nightly `2026-12-22T12:09:31Z` terpasang.
 
 
 ---
