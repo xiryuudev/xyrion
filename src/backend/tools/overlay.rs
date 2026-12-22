@@ -417,6 +417,104 @@ impl Worker {
                     format!("overlay {action}"),
                 )
             }
+            "document" | "doc" | "pdf" => {
+                let title = s_arg(args, "title");
+                // Inline Markdown (or text) is accepted too, mirroring `tampilkan`.
+                let inline = args
+                    .get("content")
+                    .or_else(|| args.get("markdown"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let raw = args
+                    .get("path")
+                    .or_else(|| args.get("file"))
+                    .or_else(|| args.get("src"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if raw.is_empty() && inline.is_empty() {
+                    return ToolOutcome::err(
+                        kind,
+                        "overlay document butuh 'path' (PDF/Office/Markdown/teks) atau 'content' Markdown.",
+                    );
+                }
+                if let Err(e) = overlay_permission(
+                    self,
+                    cfg,
+                    &format!(
+                        "Tampilkan dokumen di overlay: {}",
+                        if title.is_empty() {
+                            if raw.is_empty() {
+                                "Markdown".to_string()
+                            } else {
+                                truncate_exact(&raw, 60)
+                            }
+                        } else {
+                            truncate_exact(&title, 60)
+                        }
+                    ),
+                    "Dokumen dirender menjadi slide overlay (PDF/Office/Markdown/teks).",
+                ) {
+                    return ToolOutcome::err(kind, e);
+                }
+                if raw.is_empty() {
+                    if inline.is_empty() {
+                        return ToolOutcome::err(kind, "overlay document: konten kosong.");
+                    }
+                    if let Err(e) = crate::media::document::show_markdown_overlay(
+                        &self.shared,
+                        &cfg.documents,
+                        &title,
+                        &inline,
+                    ) {
+                        return ToolOutcome::err(kind, format!("overlay document gagal: {e}"));
+                    }
+                    return ToolOutcome::ok(
+                        kind,
+                        "Dokumen Markdown ditampilkan di overlay (geser kiri/kanan, Esc/klik luar menutup).",
+                        "overlay document: markdown",
+                    );
+                }
+                let resolved = match crate::overlay::resolve_local_path(&raw, &workspace) {
+                    Ok(p) => p,
+                    Err(e) => return ToolOutcome::err(kind, format!("overlay document: {e}")),
+                };
+                let path = std::path::Path::new(&resolved);
+                if !crate::media::document::is_document_path(path) {
+                    return ToolOutcome::err(
+                        kind,
+                        format!(
+                            "overlay document: '{}' bukan dokumen yang didukung (PDF/Office/Markdown/teks/CSV/JSON/HTML).",
+                            truncate_exact(&raw, 80)
+                        ),
+                    );
+                }
+                match crate::media::document::show_path_overlay(
+                    &self.shared,
+                    &cfg.documents,
+                    path,
+                    &title,
+                ) {
+                    Ok(()) => ToolOutcome::ok(
+                        kind,
+                        format!(
+                            "Dokumen ditampilkan di overlay: {} (geser kiri/kanan, Esc/klik luar menutup).",
+                            if title.is_empty() {
+                                path.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("dokumen")
+                            } else {
+                                title.as_str()
+                            }
+                        ),
+                        "overlay document",
+                    ),
+                    Err(e) => ToolOutcome::err(kind, format!("overlay document gagal: {e}")),
+                }
+            }
             "clear" => {
                 if let Err(e) = crate::overlay::clear_scene(&self.shared) {
                     return ToolOutcome::err(kind, format!("overlay clear gagal: {e}"));
@@ -438,7 +536,7 @@ impl Worker {
             }
             other => ToolOutcome::err(
                 kind,
-                format!("overlay: action tidak dikenal '{other}' (image|gallery|pointer|highlight|draw|text|hud|clear|status|scene)."),
+                format!("overlay: action tidak dikenal '{other}' (image|gallery|document|pointer|highlight|draw|text|hud|clear|status|scene)."),
             ),
         }
     }

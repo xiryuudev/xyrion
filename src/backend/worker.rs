@@ -160,8 +160,15 @@ struct WakeVerifyOutcome {
     mode: String,
     decision: VerificationDecision,
     phrase_match: bool,
-    /// Local Whisper transcript of pre-roll + command (`""` in `off` mode).
+    /// Effective verification transcript (pre-roll, or full pre-roll+command
+    /// when the v0.12 fallback found the phrase there; `""` in `off` mode).
     verify_text: String,
+    /// Transcript of the 3 s pre-roll pass only (kept for logs/debug).
+    pre_text: String,
+    /// Transcript of the full pre-roll+command fallback (empty if not run).
+    full_text: String,
+    /// "pre" | "full" | "off".
+    verify_scope: String,
     /// Model actually used (`base` / `tiny` / `small`; `""` in `off` mode).
     verify_model: String,
     verify_ms: u64,
@@ -215,6 +222,9 @@ fn verify_wake_turn(
             decision,
             phrase_match,
             verify_text: String::new(),
+            pre_text: String::new(),
+            full_text: String::new(),
+            verify_scope: "off".into(),
             verify_model: String::new(),
             verify_ms: 0,
             verify_error: None,
@@ -233,6 +243,9 @@ fn verify_wake_turn(
     let mut verify_model = String::new();
     let mut verify_error: Option<String> = None;
     let mut verify_ok = false;
+    let mut verify_scope = "pre".to_string();
+    let mut pre_text = String::new();
+    let mut full_text = String::new();
     // Latency: verify the 3 s pre-roll only when it is available (the wake
     // phrase must be in the audio right before the helper trigger); the
     // command transcript comes from the main STT pass that already ran. This
@@ -246,6 +259,7 @@ fn verify_wake_turn(
     if verify_audio.len() >= 1_600 {
         match crate::voice::verify_wake_local(paths, audio, &verify_audio) {
             Ok((text, model)) => {
+                pre_text = text.clone();
                 verify_text = text;
                 verify_model = model;
                 verify_ok = true;
@@ -264,11 +278,41 @@ fn verify_wake_turn(
         });
         verify_ok = false;
     }
-    let verify_ms = t0.elapsed().as_millis() as u64;
-    let phrase_match = (!verify_text.trim().is_empty()
+    let mut phrase_match = (!verify_text.trim().is_empty()
         && crate::voice::matches_wake_phrase(&verify_text, phrase, verify_threshold))
         || (!cmd_text.trim().is_empty()
             && crate::voice::matches_wake_phrase(cmd_text, phrase, verify_threshold));
+    // v0.12 fallback: when a real command was spoken but Whisper's pre-roll
+    // pass failed to find the phrase (short/noisy pre-roll, phonetic variants),
+    // retry local verification on pre-roll + command once. Strict still needs
+    // the phrase to be found in that transcript; media/silence (speech_ms <
+    // 300) never triggers this extra pass.
+    if !phrase_match
+        && has_preroll
+        && speech_ms >= crate::voice::WAKE_MIN_SPEECH_MS
+        && !samples.is_empty()
+        && combined.len() > verify_audio.len()
+    {
+        match crate::voice::verify_wake_local(paths, audio, &combined) {
+            Ok((text, model)) => {
+                full_text = text.clone();
+                if crate::voice::matches_wake_phrase(&text, phrase, verify_threshold) {
+                    phrase_match = true;
+                    verify_scope = "full".into();
+                    verify_text = text;
+                    verify_model = model;
+                    verify_ok = true;
+                    verify_error = None;
+                }
+            }
+            Err(e) => {
+                if verify_error.is_none() {
+                    verify_error = Some(format!("fallback audio lengkap: {e}"));
+                }
+            }
+        }
+    }
+    let verify_ms = t0.elapsed().as_millis() as u64;
     let decision = decide_verification(
         &mode,
         phrase_match,
@@ -282,6 +326,9 @@ fn verify_wake_turn(
         decision,
         phrase_match,
         verify_text,
+        pre_text,
+        full_text,
+        verify_scope,
         verify_model,
         verify_ms,
         verify_error,
@@ -1466,7 +1513,11 @@ impl Worker {
         ev.insert("accepted".into(), json!(verify.decision.accepted()));
         ev.insert("mode".into(), json!(verify.mode));
         ev.insert("cmd".into(), json!(cmd_text));
-        ev.insert("pre".into(), json!(verify.verify_text));
+        ev.insert("pre".into(), json!(verify.pre_text));
+        ev.insert("verify_scope".into(), json!(verify.verify_scope));
+        if !verify.full_text.is_empty() {
+            ev.insert("full".into(), json!(verify.full_text));
+        }
         ev.insert("ms".into(), json!(verify.verify_ms));
         ev.insert("model".into(), json!(verify.verify_model));
         ev.insert("reason".into(), json!(verify.decision.label()));
@@ -1521,7 +1572,11 @@ impl Worker {
         meta.insert("source".into(), json!("auto"));
         meta.insert("reason".into(), json!(reason));
         meta.insert("cmd".into(), json!(cmd_text));
-        meta.insert("pre".into(), json!(verify.verify_text));
+        meta.insert("pre".into(), json!(verify.pre_text));
+        meta.insert("verify_scope".into(), json!(verify.verify_scope));
+        if !verify.full_text.is_empty() {
+            meta.insert("full".into(), json!(verify.full_text));
+        }
         meta.insert("phrase".into(), json!(phrase));
         meta.insert("at".into(), json!(at));
         meta.insert("verify_ms".into(), json!(verify.verify_ms));

@@ -189,6 +189,10 @@ impl SettingsUi {
         d.screen.max_width = d.screen.max_width.clamp(640, 2560);
         d.screen.jpeg_quality = d.screen.jpeg_quality.clamp(40, 95);
         d.screen.hide_overlay_ms = d.screen.hide_overlay_ms.clamp(150, 1500);
+        d.documents.max_pages = d.documents.max_pages.clamp(1, 256);
+        d.documents.render_width = d.documents.render_width.clamp(640, 2560);
+        d.documents.cache_ttl_days = d.documents.cache_ttl_days.clamp(1, 365);
+        d.documents.cache_max_mb = d.documents.cache_max_mb.clamp(16, 8192);
         if d.ui.language != "auto" && d.ui.language != "en" && d.ui.language != "id" {
             d.ui.language = "auto".into();
         }
@@ -1615,6 +1619,54 @@ fn ai_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             ctx.t("set_screen_ocr"),
         );
         hint_text(ui, theme, ctx.t("set_screen_hint"));
+
+        ui.add_space(10.0);
+        subhead(ui, theme, ctx.t("set_docs_title"));
+        ui.add_space(2.0);
+        check(
+            ui,
+            theme,
+            &mut state.draft.documents.overlay,
+            ctx.t("set_docs_overlay"),
+        );
+        hint_text(ui, theme, ctx.t("set_docs_overlay_hint"));
+        grid("set_docs_grid").show(ui, |ui| {
+            widgets::form_label(ui, theme, ctx.t("set_docs_max_pages"), "");
+            ui.add(
+                egui::DragValue::new(&mut state.draft.documents.max_pages)
+                    .range(1..=256)
+                    .speed(1.0),
+            );
+            ui.end_row();
+
+            widgets::form_label(ui, theme, ctx.t("set_docs_render_width"), "");
+            ui.add(
+                egui::DragValue::new(&mut state.draft.documents.render_width)
+                    .range(640..=2560)
+                    .speed(20.0)
+                    .suffix(" px"),
+            );
+            ui.end_row();
+
+            widgets::form_label(ui, theme, ctx.t("set_docs_cache_ttl"), "");
+            ui.add(
+                egui::DragValue::new(&mut state.draft.documents.cache_ttl_days)
+                    .range(1..=365)
+                    .speed(1.0)
+                    .suffix(" d"),
+            );
+            ui.end_row();
+
+            widgets::form_label(ui, theme, ctx.t("set_docs_cache_max"), "");
+            ui.add(
+                egui::DragValue::new(&mut state.draft.documents.cache_max_mb)
+                    .range(16..=8192)
+                    .speed(16.0)
+                    .suffix(" MB"),
+            );
+            ui.end_row();
+        });
+        hint_text(ui, theme, ctx.t("set_docs_hint"));
     });
 }
 

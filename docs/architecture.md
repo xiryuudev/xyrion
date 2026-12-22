@@ -995,7 +995,7 @@ Details:
 
 ### 14.2 Wake feedback (orb from tray)
 
-- `src/overlay.rs::sync_orb`: `wake_listening_active(wake_verifying, state)` returns true for `Listening/Thinking/Executing` while a wake-origin verification is in progress; the orb is shown/mapped to `"listening"` ("Mendengarkan…") instead of being suppressed. Once verification clears `wake_verifying`, the normal `map_state` shows `"thinking"` ("Mikir…").
+- `src/overlay.rs::sync_orb`: `wake_listening_active(wake_verifying, state)` returned true for `Listening/Thinking/Executing` while a wake-origin verification was in progress (**v0.12 narrows this to `Listening` only — see §15.1**); the orb is shown/mapped to `"listening"` ("Mendengarkan…") instead of being suppressed. Once verification clears `wake_verifying`, the normal `map_state` shows `"thinking"` ("Mikir…").
 - Rejection (`handle_verified_wake_reject`): after the state returns Idle, the worker calls `overlay::hide_orb()` (immediate, bypassing the 6 s auto-hide) and `overlay::toast(...,1200)`; the app toast/Activity remain for the dashboard. `toast` sends a passive one-layer scene (bottom-right) only when the overlay is connected, orb mode is active and no other scene is open; it resets `OverlayState.active` via the normal `closed` event.
 - No LLM/TTS is invoked on rejection; wake after a full Quit is out of scope (listener lives in the running app).
 
@@ -1015,3 +1015,41 @@ Details:
 
 - Unit/integration: `screen_context` JPEG resize/prompt/log tests; `build_turn_user_message` first-request image/follow-up no-image/no-context tests; worker reasoning-off (enable_thinking false on every request, UI/history empty, turn log flags) and reasoning-on control; prompt discipline presence; screen config defaults + old-config serde default; `wake_listening_active` mapping; `turn_log` write/rotation.
 - Live temp-app test with a local mock LLM: first request contained a JPEG image (`data:image/jpeg;base64…`, ~115 KB raw from a 1920×1080 screenshot) plus `[Konteks layar otomatis …]` (window title, cursor, screen sizes), `enable_thinking=false`; the memory-extraction request also had `enable_thinking=false`; `logs/turn.jsonl` had `screen_attached:true`, `screen_ocr:false`, `thinking_off:true`; the temporary screenshot file was deleted. Debug-build capture took ~8.5 s (debug image decode/encode); the release build measured **~1.49 s** (`screen_capture_ms`) and the real-provider turn completed in 5.8 s with a correct window-title answer.
+
+
+---
+
+## 15. v0.12 — orb state, permission Auto, wake verification, document overlay, feedback training
+
+### 15.1 Orb state after speech
+
+- `src/overlay.rs::wake_listening_active(wake_verifying, state)` now returns true only for `AssistantState::Listening` (microphone recording). `Thinking` (STT/verification) maps to `"thinking"` ("Mikir…"), `Executing` to `"executing"`; the dashboard and orb follow the same state.
+- False trigger/rejection unchanged: `wake_verifying=false`, Idle, immediate `hide_orb()` + 1.2 s toast; no LLM/TTS. Unit: `overlay::wake_orb_tests::wake_listening_only_while_recording`. Live poll: idle → listening → thinking → speaking.
+
+### 15.2 Permission Auto for overlay/inbox
+
+- `src/backend/tools/mod.rs::permission_mode()`: added `"overlay" => cfg.permissions.overlay` and `"inbox" => cfg.permissions.inbox`; previously both fell through `_ => Confirm`, which made the Settings Auto rows ineffective for overlay and ignored inbox entirely.
+- `src/backend/tools/inbox.rs::tool_inbox` now calls `require_permission(cfg, "inbox", …)` before actions. Audit of `require_permission` categories matches `PermissionsConfig`.
+- Tests: `mcp_name_mapping_and_permission_defaults` covers defaults, per-category overrides (Confirm/Block), and unknown fallback.
+
+### 15.3 Wake verification: phonetic/name-only + full-audio fallback
+
+- `src/voice.rs`: `wake_fold_char`/`wake_fold_text` fold Latin accents; `wake_phonetic_skeleton` maps x/z/s→s, j→y, c/q/k→k, v/ph→f, drops vowels/y/w/h; `wake_name_fuzzy_match` (greeting+name window, name length ≥5, skeleton ≥0.6); `wake_name_only_match` (greeting dropped: skeleton ≥0.8 or folded raw ≥0.6, length ≥5); `wake_greeting_fuzzy_match` (raw folded ≥0.4). `matches_wake_phrase` keeps the legacy fuzzy path first, then greeting+name, then name-only (two-word phrases only).
+- Rejections preserved: "Hey, gentlemen", "Hey Jarvis", "Hey Siri", "serious", "This is serious", "Halo semuanya", media/hallucination lines. Historical scan: among 73 rejected `pre`/`full` transcripts only `Hei, Seryjan!` (user command), `¿Hay serian?` and `¡Qué serían!` would now match.
+- `src/backend/worker.rs::verify_wake_turn`: pre-roll pass first; if no phrase (pre or command transcript) and `speech_ms >= WAKE_MIN_SPEECH_MS` and command audio exists, one fallback pass on `pre-roll + command`; accept only if the phrase is found there; `verify_scope` (`pre`/`full`), `pre_text`, `full_text`, `verify_ms` added to `WakeVerifyOutcome` and `wake.jsonl` (`verify_scope`, `pre`, `full`). Still strict; no auto-retry/no score-only accept.
+
+### 15.4 Feedback clips → Retrain
+
+- `wrong` → `hard-negatives/wrong-*.wav`; `--hard-neg-dir` trains/evaluates them (unchanged).
+- `miss` → `near-miss/miss-*.wav`; at Retrain `wake_train.rs::verify_near_miss_bank` runs local Whisper on unverified clips, writes `verified`/`verify_text`/`verify_model`/`verify_ms`/`verified_at`/`verified_by:"retrain"` (skips clips whose JSON already has a boolean `verified`; no cloud), then `trainer_args` passes `--near-miss-dir <data>/wake-training/near-miss`.
+- `scripts/wake_train.py`: `--near-miss-dir`; `load_dataset` reads session `near-miss` + bank, dedupes, only `verified=true` joins `pos_classes["near"]`; metrics `near_miss.count`/`verified_positives`. Unverified remain diagnostic. Retrain manual; UI copy updated.
+- Tests: batch error/skip path; real-model verified positive; trainer args; Python `load_dataset` verified/unverified merge.
+
+### 15.5 Native document overlay
+
+- `src/media/document.rs`: `classify` (PDF, Office, Markdown, HTML, text/code/CSV/JSON), `prepare_path`/`prepare_markdown` build a `DocMeta` under `~/.cache/xyrion/doc-cache/<id>/` (FNV id from kind/path/mtime/size/render width or content); PDF source or `source.pdf` (LibreOffice for Office, Chromium `--print-to-pdf` for Markdown/text/HTML); `render_page` runs `pdftoppm -png -scale-to-x <width> -scale-to-y -1` atomically to `page-NNNN.png`; `build_layer` yields a `gallery` layer with `doc_id`, `items[{src}]` (empty for unrendered), `index`, `loop:false`, `thumbnails:false`; `show_prepared` renders pages 1–2 before scene; `handle_page_event` renders requested page + ±1 and patches the layer; `cleanup_cache` TTL/size. Cap 64 (`documents.max_pages`); >cap/conversion failure returns a clear error for window fallback.
+- `overlay/components/GalleryViewer.qml`: `isDoc`/`docId`; lazy items; `requestDocPage` reads `items[cur]` directly (curItem binding lags inside `onCurChanged`); emits via `app.emitDocPage` → `{event:"doc_page", doc_id, index}`; placeholder "Memuat halaman…"/"Halaman tidak bisa dimuat"; dots hidden for docs (counter `n / total` remains); arrows/swipe/wheel/keyboard use existing gallery nav. `src/overlay.rs::update_layer` sends `{"layer_id":…, "patch":{"layer":…}}` (QML `handleUpdate` reads `patch.layer`); `update_layer` added.
+- `src/ui/mod.rs::handle_overlay_events`: `doc_page` → `document::handle_page_event`; UI thread renders the current page synchronously (plus neighbours best-effort) then patches.
+- Routing: `src/backend/tools/system.rs::tool_tampilkan`: `TampilkanPlan::Markdown` and single non-image `MediaSpec` (Pdf/Office/Text/Csv/Json/Markdown) route to overlay when `overlay.enabled && documents.overlay && target != "window"`, after `require_permission(cfg,"overlay",…)`; failures fall back to artifact window for `auto` and error for `target:"overlay"`; mixed docs or >1 docs + audio/video fall back; images/gallery unchanged. `overlay` tool action `document`/`doc`/`pdf`; CLI `xyrion overlay document <path> [title]`. QML bug fix: defined missing `dispW`/`dispH` in GalleryViewer (were undefined → right arrow NaN, any page click treated as outside).
+- Config: `[documents]` (`overlay=true`, `max_pages=64`, `render_width=1280`, `cache_dir=""`, `cache_ttl_days=7`, `cache_max_mb=512`, `chromium_bin=""`); `DocumentsConfig` clamps; Settings section + i18n; `doctor` checks `documents pdf/markdown/office`; prompt/schema updated.
+- Tests: `media::document` (classification, Markdown HTML/escape, layer missing pages, cache TTL/size, real Chromium Markdown→PDF + lazy page 2, PDF 2-page lazy). Live: PDF/DOCX/XLSX/PPTX/TXT/MD conversions; 70-page fallback; `tampilkan` Markdown→overlay; `overlay_smoke` 11/11.

@@ -664,6 +664,12 @@ impl Worker {
         } else {
             format
         };
+        let target = value_as_string(args.get("target")).to_ascii_lowercase();
+        let target = if target.is_empty() {
+            "auto".to_string()
+        } else {
+            target
+        };
 
         // `paths` (array of local paths / http(s) URLs) for media previews,
         // galleries, or when `content` is empty. `files` is a forgiving alias;
@@ -758,6 +764,53 @@ impl Worker {
                     truncate_exact(&title, 120)
                 };
                 let chars = body.chars().count();
+                // v0.12: Markdown/teks is a non-image document -> native overlay
+                // slides (Chromium HTML->PDF). `target:"window"` keeps the old
+                // egui artifact window; failures fall back for `auto`.
+                if cfg.overlay.enabled && cfg.documents.overlay && target != "window" {
+                    let perm = self.require_permission(
+                        cfg,
+                        "overlay",
+                        &format!(
+                            "Tampilkan dokumen di overlay: {}",
+                            truncate_exact(&title, 60)
+                        ),
+                        "Markdown dirender menjadi slide overlay (geser kiri/kanan).",
+                    );
+                    if let Err(e) = perm {
+                        if target == "overlay" {
+                            return ToolOutcome::err(kind, e);
+                        }
+                        eprintln!("xyrion: overlay dokumen dilewati (izin): {e}");
+                    } else {
+                        match crate::media::document::show_markdown_overlay(
+                            &self.shared,
+                            &cfg.documents,
+                            &title,
+                            &body,
+                        ) {
+                            Ok(()) => {
+                                return ToolOutcome::ok(
+                                    kind,
+                                    format!(
+                                        "Dokumen ditampilkan di overlay: {} ({} karakter; geser kiri/kanan, Esc/klik luar menutup).",
+                                        title, chars
+                                    ),
+                                    format!("overlay dokumen: {} ({} karakter)", title, chars),
+                                );
+                            }
+                            Err(e) => {
+                                if target == "overlay" {
+                                    return ToolOutcome::err(
+                                        kind,
+                                        format!("Tampilkan gagal di overlay: {e}"),
+                                    );
+                                }
+                                eprintln!("xyrion: overlay dokumen fallback ke jendela: {e}");
+                            }
+                        }
+                    }
+                }
                 {
                     let title_clone = title.clone();
                     let body_clone = body.clone();
@@ -786,17 +839,86 @@ impl Worker {
                 // `target` (auto|overlay|window) overrides; overlay failure
                 // falls back to the window for `auto` and errors for explicit
                 // `overlay` (unless the overlay is simply disabled).
-                let target = value_as_string(args.get("target")).to_ascii_lowercase();
-                let target = if target.is_empty() {
-                    "auto".to_string()
-                } else {
-                    target
-                };
                 let all_images = !spec.items.is_empty()
                     && spec
                         .items
                         .iter()
                         .all(|i| i.kind == crate::media::MediaKind::Image);
+                let is_doc_kind = |k: crate::media::MediaKind| {
+                    matches!(
+                        k,
+                        crate::media::MediaKind::Pdf
+                            | crate::media::MediaKind::Office
+                            | crate::media::MediaKind::Markdown
+                            | crate::media::MediaKind::Text
+                            | crate::media::MediaKind::Csv
+                            | crate::media::MediaKind::Json
+                    )
+                };
+                let all_docs =
+                    !spec.items.is_empty() && spec.items.iter().all(|i| is_doc_kind(i.kind));
+                // v0.12: a single non-image document opens in the native overlay
+                // slide viewer (PDF / Office via LibreOffice / Markdown/text via
+                // Chromium). Mixed sets or audio/video keep the artifact window.
+                if cfg.overlay.enabled && cfg.documents.overlay && target != "window" && all_docs {
+                    if spec.len() != 1 {
+                        if target == "overlay" {
+                            return ToolOutcome::err(
+                                kind,
+                                "Tampilkan: beberapa dokumen sekaligus belum didukung di overlay; tampilkan satu per satu atau pakai target:'window'.",
+                            );
+                        }
+                    } else {
+                        let item = &spec.items[0];
+                        let perm = self.require_permission(
+                            cfg,
+                            "overlay",
+                            &format!(
+                                "Tampilkan dokumen di overlay: {}",
+                                truncate_exact(&title, 60)
+                            ),
+                            "Dokumen dirender menjadi slide overlay (PDF/Office/Markdown/teks).",
+                        );
+                        if let Err(e) = perm {
+                            if target == "overlay" {
+                                return ToolOutcome::err(kind, e);
+                            }
+                            eprintln!("xyrion: overlay dokumen dilewati (izin): {e}");
+                        } else {
+                            let path = std::path::Path::new(&item.source);
+                            match crate::media::document::show_path_overlay(
+                                &self.shared,
+                                &cfg.documents,
+                                path,
+                                &title,
+                            ) {
+                                Ok(()) => {
+                                    return ToolOutcome::ok(
+                                        kind,
+                                        format!(
+                                            "Dokumen ditampilkan di overlay: {} (geser kiri/kanan, Esc/klik luar menutup).",
+                                            title
+                                        ),
+                                        format!(
+                                            "overlay dokumen: {} ({})",
+                                            title,
+                                            item.kind.label()
+                                        ),
+                                    );
+                                }
+                                Err(e) => {
+                                    if target == "overlay" {
+                                        return ToolOutcome::err(
+                                            kind,
+                                            format!("Tampilkan gagal di overlay: {e}"),
+                                        );
+                                    }
+                                    eprintln!("xyrion: overlay dokumen fallback ke jendela: {e}");
+                                }
+                            }
+                        }
+                    }
+                }
                 if cfg.overlay.enabled && target != "window" && all_images {
                     let mut resolved: Vec<String> = Vec::new();
                     let mut overlay_err: Option<String> = None;

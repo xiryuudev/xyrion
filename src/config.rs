@@ -21,6 +21,8 @@ pub struct Config {
     pub mcp: McpConfig,
     pub updates: UpdatesConfig,
     pub overlay: OverlayConfig,
+    /// v0.12 native document overlay (PDF/Office/Markdown/text pages).
+    pub documents: DocumentsConfig,
     pub backup: BackupConfig,
 }
 
@@ -40,6 +42,7 @@ impl Default for Config {
             mcp: McpConfig::default(),
             updates: UpdatesConfig::default(),
             overlay: OverlayConfig::default(),
+            documents: DocumentsConfig::default(),
             backup: BackupConfig::default(),
         }
     }
@@ -735,6 +738,57 @@ impl Default for OverlayConfig {
             orb_fps: 60,
             prewarm: true,
         }
+    }
+}
+
+/// v0.12 native document overlay: PDF / Office / Markdown / text / code / CSV
+/// pages rendered lazily into a Quickshell overlay gallery. Configured under
+/// `[documents]`; all fields are optional and clamped at use.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DocumentsConfig {
+    /// Route non-image documents to the overlay gallery (false = artifact windows).
+    pub overlay: bool,
+    /// Maximum pages shown in the overlay; longer docs fall back to the window.
+    pub max_pages: u32,
+    /// Target width for page PNGs (640–2560; default 1280).
+    pub render_width: u32,
+    /// Cache directory (empty = `~/.cache/xyrion/doc-cache`).
+    pub cache_dir: String,
+    /// Delete cached docs older than this many days (default 7).
+    pub cache_ttl_days: u32,
+    /// Maximum total cache size in MB; oldest docs evicted above this (default 512).
+    pub cache_max_mb: u32,
+    /// Optional path to Chromium/Chrome for Markdown/text -> PDF (empty = PATH).
+    pub chromium_bin: String,
+}
+
+impl Default for DocumentsConfig {
+    fn default() -> Self {
+        Self {
+            overlay: true,
+            max_pages: 64,
+            render_width: 1280,
+            cache_dir: String::new(),
+            cache_ttl_days: 7,
+            cache_max_mb: 512,
+            chromium_bin: String::new(),
+        }
+    }
+}
+
+impl DocumentsConfig {
+    pub fn max_pages(&self) -> u32 {
+        self.max_pages.clamp(1, 256)
+    }
+    pub fn render_width(&self) -> u32 {
+        self.render_width.clamp(640, 2560)
+    }
+    pub fn cache_ttl_days(&self) -> u32 {
+        self.cache_ttl_days.clamp(1, 365)
+    }
+    pub fn cache_max_mb(&self) -> u32 {
+        self.cache_max_mb.clamp(16, 8192)
     }
 }
 

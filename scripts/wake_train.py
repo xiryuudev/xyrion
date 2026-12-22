@@ -531,6 +531,14 @@ def build_parser() -> argparse.ArgumentParser:
         "trained and evaluated for false positives",
     )
     parser.add_argument(
+        "--near-miss-dir",
+        default=None,
+        metavar="DIR",
+        help="near-miss feedback bank directory (*.wav + *.json; default "
+        "~/.local/share/xyrion/wake-training/near-miss). Clips whose JSON is "
+        "marked verified=true are added as extra near positives (v0.12).",
+    )
+    parser.add_argument(
         "--eval-only",
         action="store_true",
         help="evaluate the existing model.json in --out-dir on the dataset "
@@ -1922,11 +1930,16 @@ def _default_hard_neg_dir() -> Path:
     return Path.home() / ".local/share/xyrion/wake-training/hard-negatives"
 
 
+def _default_near_miss_dir() -> Path:
+    return Path.home() / ".local/share/xyrion/wake-training/near-miss"
+
+
 def load_dataset(
     session_dir: Path,
     hard_neg_dir: Optional[str],
     noise_wav_args: Sequence[str],
     debug: bool = False,
+    near_miss_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Load a v0.10 session with backward compatibility for flat sessions.
 
@@ -1950,22 +1963,41 @@ def load_dataset(
         for base, pcm in load_clip_list(pos_dir, debug):
             pos_classes["near"].append((base, pcm, base))
     near_miss: List[Tuple[str, bool]] = []
-    nm_dir = session_dir / "near-miss"
-    for base, pcm in load_clip_list(nm_dir, debug):
-        verified = False
-        meta = nm_dir / (Path(base).stem + ".json")
-        if meta.is_file():
-            try:
-                md = json.loads(meta.read_text(encoding="utf-8"))
-                verified = bool(
-                    md.get("verified") or md.get("include_positive") or md.get("phrase_found")
-                )
-            except (OSError, ValueError):
-                verified = False
-        near_miss.append((base, verified))
-        if verified:
-            cls = "near"
-            pos_classes[cls].append((f"near/{base}" if pos_multi else base, pcm, base))
+    # v0.12: read near-miss from the session AND from the runtime feedback bank
+    # (--near-miss-dir / <data>/wake-training/near-miss). Only clips whose JSON
+    # was verified by local Whisper during Retrain (verified=true) join the
+    # positives; unverified clips are counted for diagnostics only.
+    nm_dirs: List[Any] = []
+    for cand in [session_dir / "near-miss", Path(near_miss_dir).expanduser() if near_miss_dir else _default_near_miss_dir()]:
+        try:
+            key = cand.resolve()
+        except OSError:
+            key = cand
+        if key in [d[0] for d in nm_dirs]:
+            continue
+        if cand.is_dir():
+            nm_dirs.append((key, cand))  # type: ignore[arg-type]
+    seen_miss: set[str] = set()
+    for nm_i, (_key, nm_dir) in enumerate(nm_dirs):
+        for base, pcm in load_clip_list(nm_dir, debug):
+            label = base if nm_i == 0 else f"bank_{base}"
+            if label in seen_miss:
+                continue
+            seen_miss.add(label)
+            verified = False
+            meta = nm_dir / (Path(base).stem + ".json")
+            if meta.is_file():
+                try:
+                    md = json.loads(meta.read_text(encoding="utf-8"))
+                    verified = bool(
+                        md.get("verified") or md.get("include_positive") or md.get("phrase_found")
+                    )
+                except (OSError, ValueError):
+                    verified = False
+            near_miss.append((label, verified))
+            if verified:
+                cls = "near"
+                pos_classes[cls].append((f"near/{label}" if pos_multi else label, pcm, base))
 
     neg_multi = any((neg_dir / c).is_dir() for c in NEG_CLASSES)
     neg_classes: Dict[str, List[Tuple[str, np.ndarray, str]]] = {c: [] for c in NEG_CLASSES}
@@ -2441,7 +2473,13 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
 
     # ── 1. Read v0.10 dataset (multi-class; flat sessions map to near/talk) ──
     progress(4, "Membaca sesi latih…")
-    ds = load_dataset(session_dir, getattr(args, "hard_neg_dir", None), getattr(args, "noise_wav", []) or [], debug=debug)
+    ds = load_dataset(
+        session_dir,
+        getattr(args, "hard_neg_dir", None),
+        getattr(args, "noise_wav", []) or [],
+        debug=debug,
+        near_miss_dir=getattr(args, "near_miss_dir", None),
+    )
     sp = split_dataset_v2(ds, debug=debug)
     train_pos_clips = sp["train_pos"]
     eval_pos_clips = sp["eval_pos"]
@@ -2947,7 +2985,13 @@ def run_eval_only(args: argparse.Namespace, progress: Progress, t_start: float) 
     progress(2, "Menyiapkan model fitur openWakeWord…")
     models = wc.FeatureModels(feature_dir, ncpu=max(1, min(8, os.cpu_count() or 1)), debug=debug)
     progress(4, "Membaca sesi latih…")
-    ds = load_dataset(session_dir, getattr(args, "hard_neg_dir", None), getattr(args, "noise_wav", []) or [], debug=debug)
+    ds = load_dataset(
+        session_dir,
+        getattr(args, "hard_neg_dir", None),
+        getattr(args, "noise_wav", []) or [],
+        debug=debug,
+        near_miss_dir=getattr(args, "near_miss_dir", None),
+    )
     sp = split_dataset_v2(ds, debug=debug)
     pos_all = sp["pos_all"]
     pos_class = sp["pos_class"]

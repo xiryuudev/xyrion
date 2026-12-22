@@ -3449,14 +3449,20 @@ Final paragraph.\par
 
     #[test]
     fn public_load_works_for_supported_documents() {
-        // Uses the real environment: Markdown on this machine (no LibreOffice)
-        // or Pdf if LibreOffice is installed in CI. Either way: no error and a
-        // sensible note/path.
+        // Uses the real environment: Markdown when LibreOffice is absent, Pdf
+        // when LibreOffice is installed and converts the fixture, or the
+        // conversion-failed Markdown fallback when the minimal fixture is not
+        // accepted by a real LibreOffice. Either way: no error and a sensible
+        // note/path.
         let dir = TestDir::new("public-load");
         let path = dir.write("report.docx", &docx_fixture());
         match load(&path, &dir.cache()).unwrap() {
             OfficePreview::Markdown { text, note } => {
-                assert!(note.contains("LibreOffice is not installed"), "{note}");
+                assert!(
+                    note.contains("LibreOffice is not installed")
+                        || note.contains("LibreOffice conversion failed"),
+                    "{note}"
+                );
                 assert!(
                     text.contains("Quarterly Report"),
                     "{}",

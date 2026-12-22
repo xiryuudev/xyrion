@@ -147,6 +147,7 @@ pub fn run(paths: &AppPaths, cfg: &Config) -> Vec<CheckItem> {
     items.push(check_whisper(paths, cfg));
     items.extend(check_wake(paths, cfg));
     items.extend(check_overlay(paths, cfg));
+    items.extend(check_documents(cfg));
     items.push(check_niri());
     items.push(check_ydotool());
     items.push(check_absptr());
@@ -1395,6 +1396,56 @@ fn count_qml_files(dir: &Path, depth: usize) -> usize {
 }
 
 // ───────────────────────────── desktop tools ─────────────────────────────────
+
+/// v0.12 native document overlay tooling: PDF pages need poppler-utils;
+/// Markdown/text need Chromium; Office needs LibreOffice. Missing optional
+/// tools are warnings because the feature falls back to artifact windows.
+fn check_documents(cfg: &Config) -> Vec<CheckItem> {
+    let mut items = Vec::new();
+    let pdftoppm = find_binary("pdftoppm");
+    let pdfinfo = find_binary("pdfinfo");
+    match (&pdftoppm, &pdfinfo) {
+        (Some(_), Some(_)) => items.push(ok("documents pdf", "poppler-utils (pdftoppm + pdfinfo) available")),
+        _ => items.push(warn(
+            "documents pdf",
+            "poppler-utils missing (pdftoppm/pdfinfo) — PDF overlay falls back to the artifact window",
+        )),
+    }
+    let chrome = if !cfg.documents.chromium_bin.trim().is_empty() {
+        find_binary(cfg.documents.chromium_bin.trim())
+    } else {
+        [
+            "chromium",
+            "chromium-browser",
+            "google-chrome",
+            "google-chrome-stable",
+        ]
+        .iter()
+        .find_map(|n| find_binary(n))
+    };
+    match chrome {
+        Some(p) => items.push(ok(
+            "documents markdown",
+            format!("Chromium available ({})", p.display()),
+        )),
+        None => items.push(warn(
+            "documents markdown",
+            "Chromium not found — Markdown/text overlay falls back to the artifact window (set [documents] chromium_bin)",
+        )),
+    }
+    let soffice = find_binary("soffice").or_else(|| find_binary("libreoffice"));
+    match soffice {
+        Some(p) => items.push(ok(
+            "documents office",
+            format!("LibreOffice available ({})", p.display()),
+        )),
+        None => items.push(warn(
+            "documents office",
+            "LibreOffice not installed — DOCX/XLSX/PPTX overlay falls back to the artifact window (install libreoffice-fresh)",
+        )),
+    }
+    items
+}
 
 fn check_niri() -> CheckItem {
     if let Ok(sock) = std::env::var("NIRI_SOCKET") {

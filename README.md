@@ -64,8 +64,32 @@ What that means in practice:
 | Web tools | `web_search` and `web_fetch` work through `donsetch` when present, with built-in fallbacks: search tries DuckDuckGo (HTML, then Lite) and Bing RSS, fetch does a direct GET + HTML strip. `web_crawl` needs `donsetch`. |
 | MCP servers | `donsetch` and `bladebro` are configured by default but **not installed by `install.sh`**; they are separate, optional tools. `xyrion selftest` reports each enabled server's binary as `PASS` or `SKIP` (missing ones are a warning, never a failure); web search/fetch still work via the built-in fallback and browser tools are simply absent. |
 | Screen context | v0.11: automatic screenshot before every foreground turn (full screen, pointer, 1280×720 JPEG q80, sent to the active provider, never stored in DB/history); OCR fallback when the model has no vision; toggle in Settings → AI/LLM. |
+| Documents overlay | **v0.12**: non-image documents open as **slides in the overlay** (not separate windows): PDF, Office (DOCX/XLSX/PPTX/ODT/ODS/ODP/RTF via **LibreOffice**), Markdown/text/code/CSV/JSON/HTML (via **Chromium** HTML→PDF). Lazy ±1 page rendering, 64-page cap (>64/conversion failure falls back to the artifact window), cache `~/.cache/xyrion/doc-cache` TTL 7 days / 512 MB, `target:"window"` override. Audio/video/images keep their existing viewers. |
+| Wake & feedback training | **v0.12**: "Mendengarkan…" only while recording, then "Mikir…" during STT/verification; phonetic/name-only wake matching accepts real Whisper variants ("Hei, Seryjan!", "¡Qué serían!") and full-audio fallback, still strict; "Salah deteksi" clips are hard negatives; "Tadi aku panggil" clips are batch-verified at **Retrain** and verified ones become extra positives. Retrain stays manual. `overlay`/`inbox` now honor their permission mode (Auto no longer prompts). |
 | Settings | Everything is editable in-app and saved to `~/.config/xyrion/config.toml` without restarting (tray/window-mode settings apply on the next launch). No onboarding wizard yet. |
 | Approval prompts | Modal with Approve/Reject (Enter/Esc). Voice confirmation is not supported. Background jobs (`inbox`/`notify`/`routine`) cannot prompt and fail confirm-required tool calls; foreground scheduled `chat`/`ask` turns behave like user turns and can show the modal. |
+
+---
+
+### v0.12 — orb state, permission Auto, wake verification, native document overlay, feedback training
+
+**Bugs fixed**
+- **Orb state:** `wake_listening_active()` now shows "Mendengarkan…" only while the mic is recording; once STT/verification starts the orb follows the real state ("Mikir…") instead of staying on "Mendengarkan…". Live poll: `idle → listening (recording) → thinking (STT/verify) → speaking`.
+- **Permission Auto:** `permission_mode()` was missing `overlay`/`inbox`, so both fell through to `Confirm` regardless of config; added mappings + `inbox` enforcement + tests. With all-Auto, `overlay` and `tampilkan` show without an approval modal.
+- **Wake false rejection:** `matches_wake_phrase` now folds accents and compares a phonetic consonant skeleton for "Xyrion" (greeting+name, and name-only when Whisper drops the greeting), while keeping negatives like "Hey, gentlemen", "Hey Jarvis", "Hey Siri", "serious", and media lines rejected. If the 3 s pre-roll misses the phrase but a real command was spoken (≥300 ms), verification retries once on pre-roll+command (still strict: the phrase must be found). No auto-retry, no score-only accept. Same pre-roll `¡Qué serían!` went from rejected (`verify_no_phrase`) to accepted (`phrase+command`).
+
+**Native document overlay**
+- New `src/media/document.rs`: PDF pages rendered lazily with `pdftoppm` (1280 px wide); Office converted by LibreOffice (`media::office`) to PDF; Markdown/text/code/CSV/JSON/HTML rendered via Chromium `--print-to-pdf`. Cache `~/.cache/xyrion/doc-cache/<id>/` with 7-day TTL + 512 MB cap; lazy ±1; 64-page cap; automatic fallback to the artifact window with a clear reason.
+- `tampilkan` routes single non-image documents and Markdown content to overlay by default; `target:"window"` keeps the old window; `overlay(action:"document", path|content)` and `xyrion overlay document <path>` added. Images/gallery and audio/video unchanged.
+- QML reuses the existing gallery slide viewer with a `doc_id`; lazy items emit `doc_page`, Rust renders the page + neighbours and patches the layer. Fixed latent GalleryViewer bugs found live: undefined `dispW`/`dispH` (page click closed overlay; right arrow NaN) and `curItem` lag on page change.
+- New `[documents]` config + Settings → AI/LLM "Dokumen di overlay"; `xyrion doctor` checks poppler/Chromium/LibreOffice; prompt/tool descriptions updated. Install `libreoffice-fresh` for Office fidelity; Chromium + poppler-utils for PDF/Markdown.
+- Live: Markdown 4 pages (lazy page 3/4), PDF 2, DOCX 2, XLSX 1, PPTX 3, TXT 2, inline Markdown 1, all as overlay slides; 70-page PDF falls back to the artifact window. `overlay_smoke.py` 11/11.
+
+**Feedback clips & training**
+- "Salah deteksi" (`wrong`) stays a hard negative, used by the next Retrain (`--hard-neg-dir`).
+- "Tadi aku panggil" (`miss`) is now batch-verified with local Whisper at Retrain (`verify_near_miss_bank`); `wake_train.py --near-miss-dir` adds only `verified=true` clips as extra near positives (metrics `near_miss.verified_positives`); already-verified skipped; never cloud. Retrain remains manual; UI copy updated. Real-model test verified a positive wake clip; no live Retrain was run because the near-miss bank was empty.
+
+**Evidence:** `/tmp/xyrion-v012-evidence/EVIDENCE.md` (screenshots, state poll, wake before/after, document conversions, fallback), `plan-v0.12.md`; tests 495 lib passed / 0 failed / 7 ignored, fmt clean, smoke 11/11, doctor 29 ok / 1 warn / 0 fail / 1 skip.
 
 ---
 
@@ -132,7 +156,7 @@ ocr_fallback = true
 - **AI cursor:** orb glides with spring/tether to pointer targets; `overlay pointer move_cursor:true` or `xyrion orb act <x> <y>` also moves the real pointer via `xyrion-absptr` (and the `computer_use` skill can call `xyrion orb act` before click/move). The OS arrow is not hidden or replaced — the orb is an independent AI actor.
 - **Overlay scenes** (tool `overlay`): `image`/`gallery` interactive (zoom 1–5×, pan, arrows/keyboard ←/→, thumbnails, actions, Esc/click-outside/×/watchdog); `pointer` (ring/spotlight/label/steps via OCR `anchor:{text}` or `x,y`), `highlight` (rect/ellipse/underline draw-on), `draw` (freehand strokes, shapes, arrows, write), `text`/`hud`, `toast`; passive layers are click-through with no backdrop.
 - **Card pull:** overlay cards animate orb → anchor → tether → card spring; real artifact windows (Markdown/tables/PDF/video) still use niri's 200 ms open animation + an orb gesture (niri does not expose window positions for a true pixel-perfect drag). `tampilkan` routes image/gallery requests to the overlay automatically (`target: "overlay"|"window"` overrides; docs/audio/video/PDF stay windows); failure falls back to the artifact window.
-- `xyrion overlay ping|status|clear|suspend <ms>|image <path>|gallery <paths…>` for CLI/debug. `overlay reduced_motion = true` (or `XYRION_OVERLAY_REDUCED_MOTION=1`) switches to short fades; animations are "calm holographic" — no confetti/shake.
+- `xyrion overlay ping|status|clear|suspend <ms>|image <path>|gallery <paths…>|document <path> [title]` for CLI/debug. `overlay reduced_motion = true` (or `XYRION_OVERLAY_REDUCED_MOTION=1`) switches to short fades; animations are "calm holographic" — no confetti/shake.
 
 **Quick wins**
 - `xyrion doctor [--json|--disk|--clean [--apply]]` — 28 read-only checks (config, reasoning_effort, LLM key, audio, TTS, whisper, wake venv/helper/model/threshold/gate, overlay qs/qml/socket/mode, niri, ydotool/absptr, playerctl, disks, cache/target sizes, battery, version). `--clean` only removes safe caches >7 days (dry-run unless `--apply`); never DB/models/wake-training/skills/config/backups.
@@ -875,7 +899,7 @@ xyrion toggle          Start listening when idle, stop when active
 xyrion ask <text>      Send a text request to the running app (reply is spoken if voice mode is on)
 xyrion stop            Stop speaking / cancel + clear overlay + hide orb (panic)
 xyrion orb <cmd>       show|hide|toggle|pin|unpin|reset|act <x> <y>|bubble|state <s>|status
-xyrion overlay <cmd>   ping|status|clear|suspend <ms>|image <path>|gallery <paths…>|show '<json>'
+xyrion overlay <cmd>   ping|status|clear|suspend <ms>|image <path>|gallery <paths…>|document <path> [title]|show '<json>'
 xyrion wake <cmd>      status|log [n]|test <wav>|wrong [note]|miss [note]
 xyrion inbox <cmd>     list|read <id>|read-all|clear
 xyrion doctor [opts]   Health checks (--disk, --clean [--apply], --json)

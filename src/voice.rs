@@ -5505,6 +5505,103 @@ fn word_similarity(a: &str, b: &str) -> f32 {
     1.0 - (dist as f32 / max_len as f32)
 }
 
+/// Rough phonetic consonant skeleton for wake-name matching (v0.12).
+/// Whisper transcribes the invented name "Xyrion" very differently across
+/// languages ("Seryjan", "Sirions", "Zedion", "Sepion", "Serion"); raw
+/// Levenshtein rejects those because vowels/transpositions dominate.
+/// Mapping keeps only consonant sounds: x/z -> s, j -> y (then y is dropped as
+/// a vowel), c/q -> k, v -> f, ph -> f; vowels + y are removed. Examples:
+/// xyrion -> srn, seryjan -> srn, sirions -> srns, zedion -> sdn, sepion -> spn,
+/// jarvis -> rvs (rejected), gentlemen -> gntlmn (rejected).
+fn wake_fold_char(c: char) -> char {
+    // Fold common Latin diacritics so Spanish/Portuguese Whisper output such
+    // as "serían" matches the same phonetic skeleton as "serian".
+    match c {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+        'é' | 'è' | 'ê' | 'ë' => 'e',
+        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' => 'u',
+        'ñ' => 'n',
+        'ç' => 's',
+        other => other,
+    }
+}
+
+fn wake_fold_text(s: &str) -> String {
+    s.to_lowercase().chars().map(wake_fold_char).collect()
+}
+
+fn wake_phonetic_skeleton(word: &str) -> String {
+    let mut out = String::new();
+    let lower = wake_fold_text(word);
+    let chars: Vec<char> = lower.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == 'p' && i + 1 < chars.len() && chars[i + 1] == 'h' {
+            out.push('f');
+            i += 2;
+            continue;
+        }
+        let mapped = match c {
+            'x' | 'z' | 's' => 's',
+            'j' => 'y',
+            'c' | 'q' | 'k' => 'k',
+            'v' => 'f',
+            other => other,
+        };
+        if !matches!(mapped, 'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'w' | 'h') {
+            out.push(mapped);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Name token acceptance for the v0.12 fuzzy wake-phrase fallback. Requires a
+/// reasonably long token (so "Siri"/"hey siri" cannot match "Xyrion") whose
+/// consonant skeleton is close to the expected wake name. Greeting matching is
+/// handled separately and must also pass.
+fn wake_name_fuzzy_match(candidate: &str, expected: &str) -> bool {
+    if candidate.chars().count() < 5 {
+        return false;
+    }
+    let cs = wake_phonetic_skeleton(candidate);
+    let es = wake_phonetic_skeleton(expected);
+    if cs.len() >= 2 && es.len() >= 2 && word_similarity(&cs, &es) >= 0.6 {
+        return true;
+    }
+    // Fallback for names where the skeleton is too short/degenerate: require
+    // a genuinely close raw spelling, not a vague similarity.
+    candidate.chars().count() >= 5 && word_similarity(candidate, expected) >= 0.6
+}
+
+/// Name-only variant for when Whisper drops the greeting entirely, e.g. the
+/// real pre-roll transcript "¡Qué serían!" for "Hei Xyrion". Stricter than the
+/// greeting+name branch so ordinary words cannot ride on a loose skeleton:
+/// the consonant skeleton must be nearly identical (or the folded raw spelling
+/// very close), and the token must still be long enough. "serious" (srs != srn),
+/// "gentlemen", "semuanya", "Jarvis", "Siri" are rejected.
+fn wake_name_only_match(candidate: &str, expected: &str) -> bool {
+    let cand = wake_fold_text(candidate);
+    let exp = wake_fold_text(expected);
+    if cand.chars().count() < 5 {
+        return false;
+    }
+    let cs = wake_phonetic_skeleton(&cand);
+    let es = wake_phonetic_skeleton(&exp);
+    if cs.len() >= 2 && es.len() >= 2 && word_similarity(&cs, &es) >= 0.8 {
+        return true;
+    }
+    word_similarity(&cand, &exp) >= 0.6
+}
+
+fn wake_greeting_fuzzy_match(candidate: &str, expected: &str) -> bool {
+    // "hei"/"hey"/"hai"/"hi"/"hero" match; "halo" and unrelated words do not.
+    word_similarity(&wake_fold_text(candidate), &wake_fold_text(expected)) >= 0.4
+}
+
 /// Fuzzy wake-phrase matcher: normalises to lower-case alphanumeric words and
 /// compares candidate word windows against the configured phrase. Every phrase
 /// word must be reasonably similar (so "hey jarvis" does not match "hey xiryuu"
@@ -6249,7 +6346,32 @@ pub fn matches_wake_phrase(transcript: &str, phrase: &str, threshold: f32) -> bo
             }
         }
     }
-    best >= threshold
+    if best >= threshold {
+        return true;
+    }
+    // v0.12: phonetic fallback for real Whisper variants of the wake name
+    // ("Hei, Seryjan!", "Hey Sirions", "Hey, Zedion", "Hero sepion"). Only for
+    // a two-word phrase (greeting + name), requiring BOTH a greeting-like word
+    // and a long name token with a matching consonant skeleton. Negative
+    // phrases ("Hey, gentlemen", "Hey Jarvis", "Halo semuanya", "Hey Siri")
+    // are rejected because the greeting or the name token fails.
+    if p.len() == 2 && !t.is_empty() {
+        for win in t.windows(2) {
+            if wake_greeting_fuzzy_match(&win[0], &p[0]) && wake_name_fuzzy_match(&win[1], &p[1]) {
+                return true;
+            }
+        }
+        // Whisper sometimes drops the greeting entirely: pre-roll became
+        // "¡Qué serían!" (real log 05:46:55) for "Hei Xyrion". Accept a
+        // near-identical name token only (see wake_name_only_match); the
+        // greeting is optional, the wake name is not.
+        for word in &t {
+            if wake_name_only_match(word, &p[1]) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn wake_model_for(paths: &AppPaths, audio: &AudioConfig, voice: &VoiceConfig) -> Option<PathBuf> {
@@ -7661,6 +7783,51 @@ mod v02_tests {
             assert!(
                 !matches_wake_phrase(nonsense, "Hei Xyrion", 0.5),
                 "false-trigger transcript must not match wake phrase: {nonsense:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wake_phrase_phonetic_variants_v012() {
+        // Real Whisper-base transcripts from wake.jsonl (22 Dec 20:45–20:57)
+        // that used to be rejected as false positives even though the user
+        // said "Hei Xyrion" and gave a real command.
+        for transcript in [
+            "Hei, Seryjan!",
+            "¡Hey Serion!",
+            "Hey Sirions",
+            "Hey, Zedion",
+            "Hero sepion",
+            "Hey, Seryan",
+            "Hai Sirian",
+            "Hei, Seryjan! Tampilkan jadwalnya di layar.",
+            // Real 05:46:55 pre-roll where Whisper dropped the greeting.
+            "¡Qué serían!",
+            "Serían",
+            "serian",
+        ] {
+            assert!(
+                matches_wake_phrase(transcript, "Hei Xyrion", 0.5),
+                "phonetic variant must match wake phrase: {transcript:?}"
+            );
+        }
+        // Negatives must stay rejected (no score-only or loose acceptance).
+        for transcript in [
+            "Hey, gentlemen.",
+            "Hey Jarvis",
+            "Hey Siri",
+            "Serious",
+            "This is serious.",
+            "Halo semuanya",
+            "Halo semuanya apa kabar?",
+            "Hey, zero you.",
+            "Terima kasih telah menonton!",
+            "sa yung senang kadak, bys.",
+            "yang akan menggunakan yang yang lebih baik.",
+        ] {
+            assert!(
+                !matches_wake_phrase(transcript, "Hei Xyrion", 0.5),
+                "negative transcript must not match wake phrase: {transcript:?}"
             );
         }
     }

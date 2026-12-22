@@ -706,6 +706,21 @@ pub fn show_scene(shared: &Shared, scene: Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Replace one layer in the current scene (v0.12 document overlay page
+/// updates). `layer_id` matches the layer's `id` field; QML `update` op
+/// `replaceLayer` preserves the current gallery page from `layer.index`.
+pub fn update_layer(shared: &Shared, layer_id: &str, layer: Value) -> Result<(), String> {
+    ensure_started(shared)?;
+    // QML `handleUpdate` reads the layer from `patch.layer` (top-level `layer`
+    // is ignored) while `layer_id` sits next to it on the message.
+    request(
+        "update",
+        json!({"layer_id": layer_id, "patch": {"layer": layer}}),
+        REQ_TIMEOUT,
+    )
+    .map(|_| ())
+}
+
 /// Clear the current scene (orb stays as-is).
 pub fn clear_scene(shared: &Shared) -> Result<(), String> {
     if client().connected.load(Ordering::SeqCst) {
@@ -722,15 +737,12 @@ pub fn clear_scene(shared: &Shared) -> Result<(), String> {
 
 // ── orb commands ─────────────────────────────────────────────────────────────
 
-/// Wake feedback (v0.11): a wake-origin turn shows the orb as "listening"
-/// while it is recording/transcribing/verifying, even before verification
-/// accepts. Extracted for unit testing of the sync decision.
+/// Wake feedback (v0.12): a wake-origin turn shows the orb as "listening"
+/// **only while the microphone is actually recording**. As soon as the
+/// recording ends and the worker enters `Thinking` for STT/verification the
+/// orb follows the real state ("Mikir…"), matching the dashboard.
 fn wake_listening_active(wake_verifying: bool, state: AssistantState) -> bool {
-    wake_verifying
-        && matches!(
-            state,
-            AssistantState::Listening | AssistantState::Thinking | AssistantState::Executing
-        )
+    wake_verifying && matches!(state, AssistantState::Listening)
 }
 
 fn map_state(state: AssistantState) -> &'static str {
@@ -1242,6 +1254,33 @@ pub fn cli(arg: &str, shared: &Shared, _tx: &BackendTx) -> Result<String, String
             show_images(shared, &resolved, &title, "", 0, None, &[])?;
             Ok(format!("overlay: {} gambar ditampilkan", resolved.len()))
         }
+        "document" | "doc" => {
+            let rest = arg
+                .strip_prefix("document")
+                .or_else(|| arg.strip_prefix("doc"))
+                .unwrap_or("")
+                .trim();
+            if rest.is_empty() {
+                return Err("usage: xyrion overlay document <path> [judul]".into());
+            }
+            let raw_path = rest.split_whitespace().next().unwrap_or("");
+            let title = rest[raw_path.len()..].trim();
+            let (documents, resolved) = {
+                let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+                let documents = s.config.documents.clone();
+                let workspace = s.config.workspace.root.clone();
+                let resolved = resolve_local_path(raw_path, &workspace)?;
+                (documents, resolved)
+            };
+            let path = Path::new(&resolved);
+            if !crate::media::document::is_document_path(path) {
+                return Err(format!(
+                    "bukan dokumen yang didukung overlay: {raw_path} (PDF/Office/Markdown/teks/CSV/JSON/HTML)"
+                ));
+            }
+            crate::media::document::show_path_overlay(shared, &documents, path, title)?;
+            Ok(format!("overlay: dokumen ditampilkan ({})", path.display()))
+        }
         "show" => {
             let rest = arg.strip_prefix("show").unwrap_or("").trim();
             if rest.is_empty() {
@@ -1251,7 +1290,7 @@ pub fn cli(arg: &str, shared: &Shared, _tx: &BackendTx) -> Result<String, String
             show_scene(shared, scene)?;
             Ok("overlay: scene ditampilkan".into())
         }
-        other => Err(format!("overlay: perintah tidak dikenal '{other}' (ping|status|clear|suspend|image|gallery|show)")),
+        other => Err(format!("overlay: perintah tidak dikenal '{other}' (ping|status|clear|suspend|image|gallery|document|show)")),
     }
 }
 
@@ -1447,17 +1486,19 @@ mod wake_orb_tests {
     use super::*;
 
     #[test]
-    fn wake_verifying_maps_to_listening_until_verified() {
+    fn wake_listening_only_while_recording() {
+        // While the mic is recording, the orb shows "Mendengarkan…".
         assert!(wake_listening_active(true, AssistantState::Listening));
-        assert!(wake_listening_active(true, AssistantState::Thinking));
-        assert!(wake_listening_active(true, AssistantState::Executing));
-        // Not a wake verification: normal states map normally.
+        // Recording ended -> STT/verification -> the orb must follow the real
+        // state ("Mikir…"), not stay on "Mendengarkan…".
+        assert!(!wake_listening_active(true, AssistantState::Thinking));
+        assert!(!wake_listening_active(true, AssistantState::Executing));
+        // Not a wake-origin turn: normal states map normally.
         assert!(!wake_listening_active(false, AssistantState::Listening));
         assert!(!wake_listening_active(false, AssistantState::Thinking));
-        // Verified wake already cleared the flag before Thinking -> "thinking".
-        assert!(!wake_listening_active(false, AssistantState::Thinking));
-        // Idle/Speaking are never shown as wake-listening.
+        // Idle/Speaking/Error are never shown as wake-listening.
         assert!(!wake_listening_active(true, AssistantState::Idle));
         assert!(!wake_listening_active(true, AssistantState::Speaking));
+        assert!(!wake_listening_active(true, AssistantState::Error));
     }
 }

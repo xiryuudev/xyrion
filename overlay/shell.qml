@@ -828,6 +828,11 @@ ShellRoot {
         if (needKeyboard) keyFocusTimer.restart()
         restartAutoHide()
     }
+    // v0.12: also called from child components (e.g. GalleryViewer lazy doc
+    // pages); `emit` is kept private here so children call this stable wrapper.
+    function emitDocPage(docId, index) {
+        emit({event: "doc_page", doc_id: String(docId), index: Number(index) || 0})
+    }
     function sendBubble(text) {
         var t = String(text === undefined ? "" : text).trim()
         if (t.length === 0) return

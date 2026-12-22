@@ -648,6 +648,7 @@ fn trainer_args(
     phrase: &str,
     synthetic: bool,
     hard_neg_dir: &Path,
+    near_miss_dir: &Path,
 ) -> Vec<std::ffi::OsString> {
     use std::ffi::OsString;
     let mut args: Vec<OsString> = Vec::new();
@@ -663,7 +664,99 @@ fn trainer_args(
     args.push(OsString::from(if synthetic { "auto" } else { "off" }));
     args.push(OsString::from("--hard-neg-dir"));
     args.push(hard_neg_dir.as_os_str().to_os_string());
+    // v0.12: runtime near-miss feedback bank; verified clips join positives.
+    args.push(OsString::from("--near-miss-dir"));
+    args.push(near_miss_dir.as_os_str().to_os_string());
     args
+}
+
+/// v0.12: verify the runtime near-miss feedback bank in batch before a Retrain.
+///
+/// The "Tadi aku panggil" button saves the last ~12 s into
+/// `<data>/wake-training/near-miss/miss-*.wav` (+ JSON). At Retrain we run the
+/// SAME local Whisper verification used for live wake turns on each clip and
+/// write `verified: true|false` + transcript/model/time back into its JSON.
+/// `wake_train.py --near-miss-dir` then adds only `verified=true` clips as
+/// extra near positives (unverified clips stay diagnostic/eval only).
+/// Already-processed clips (JSON has a boolean `verified`) are skipped, so
+/// repeated Retrains are cheap. Never calls cloud STT.
+fn verify_near_miss_bank(
+    paths: &AppPaths,
+    audio: &crate::config::AudioConfig,
+    phrase: &str,
+) -> (u32, u32, u32) {
+    let dir = crate::voice::wake_near_miss_dir(paths);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return (0, 0, 0);
+    };
+    let mut wavs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x.eq_ignore_ascii_case("wav"))
+                .unwrap_or(false)
+        })
+        .collect();
+    wavs.sort();
+    let threshold = if audio.wake_verify_threshold.is_finite() {
+        audio.wake_verify_threshold.clamp(0.05, 1.0)
+    } else {
+        0.5
+    };
+    let mut checked = 0u32;
+    let mut verified = 0u32;
+    let mut failed = 0u32;
+    for wav in wavs {
+        let meta_path = wav.with_extension("json");
+        let mut meta: serde_json::Map<String, Value> = fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if meta
+            .get("verified")
+            .map(|v| v.is_boolean())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        checked += 1;
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let t0 = Instant::now();
+        let result = crate::voice::read_wav_16k_mono(&wav)
+            .and_then(|samples| crate::voice::verify_wake_local(paths, audio, &samples));
+        let elapsed = t0.elapsed().as_millis() as u64;
+        meta.insert("verified_by".into(), Value::from("retrain"));
+        meta.insert("verified_at".into(), Value::from(now));
+        meta.insert("verify_ms".into(), Value::from(elapsed));
+        match result {
+            Ok((text, model)) => {
+                let found = crate::voice::matches_wake_phrase(&text, phrase, threshold);
+                meta.insert("verified".into(), Value::from(found));
+                meta.insert("verify_text".into(), Value::from(text));
+                meta.insert("verify_model".into(), Value::from(model));
+                meta.remove("verify_error");
+                if found {
+                    verified += 1;
+                }
+            }
+            Err(e) => {
+                meta.insert("verified".into(), Value::from(false));
+                meta.insert("verify_error".into(), Value::from(e));
+                failed += 1;
+            }
+        }
+        let body = serde_json::to_string_pretty(&Value::Object(meta)).unwrap_or_default();
+        let tmp = meta_path.with_extension("json.tmp");
+        if fs::write(&tmp, body)
+            .and_then(|_| fs::rename(&tmp, &meta_path))
+            .is_err()
+        {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    (checked, verified, failed)
 }
 
 fn run_training(
@@ -954,6 +1047,28 @@ fn run_training(
         );
         return;
     }
+    // 4b) v0.12: batch-verify near-miss feedback clips with local Whisper
+    // (never cloud). Verified clips become extra near positives in the trainer.
+    let nm_bank = crate::voice::wake_near_miss_dir(&paths);
+    if nm_bank.is_dir() {
+        update(&shared, |t| {
+            t.message = "Memverifikasi bank near-miss (feedback panggilan terlewat)…".into();
+            t.progress = 0.78;
+        });
+        let (checked, verified, failed) = verify_near_miss_bank(&paths, &cfg_audio, &phrase);
+        if checked > 0 {
+            update(&shared, |t| {
+                t.message = format!(
+                    "Near-miss diverifikasi: {verified}/{checked} cocok{} — lanjut training…",
+                    if failed > 0 {
+                        format!(", {failed} gagal diverifikasi")
+                    } else {
+                        String::new()
+                    }
+                );
+            });
+        }
+    }
     // 5) Trainer subprocess: synthetic TTS (optional) + features + training + eval.
     update(&shared, |t| {
         t.stage = "training".into();
@@ -981,6 +1096,7 @@ fn run_training(
             &phrase,
             synthetic,
             &crate::voice::wake_hard_negatives_dir(&paths),
+            &crate::voice::wake_near_miss_dir(&paths),
         ))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1412,20 +1528,38 @@ mod tests {
         let out = Path::new("/tmp/out");
         let feat = Path::new("/tmp/feat");
         let hard = Path::new("/tmp/hard");
+        let near = Path::new("/tmp/near");
         let to_pairs = |a: Vec<std::ffi::OsString>| -> Vec<(String, String)> {
             let v: Vec<String> = a.iter().map(|x| x.to_string_lossy().into_owned()).collect();
             v.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect()
         };
-        let pairs = to_pairs(trainer_args(session, out, feat, "Hei Xyrion", true, hard));
+        let pairs = to_pairs(trainer_args(
+            session,
+            out,
+            feat,
+            "Hei Xyrion",
+            true,
+            hard,
+            near,
+        ));
         let has = |k: &str, val: &str| pairs.iter().any(|(a, b)| a == k && b == val);
         assert!(has("--synthetic-neg", "auto"), "{pairs:?}");
         assert!(has("--hard-neg-dir", "/tmp/hard"), "{pairs:?}");
+        assert!(has("--near-miss-dir", "/tmp/near"), "{pairs:?}");
         assert!(has("--session-dir", "/tmp/sess"), "{pairs:?}");
         assert!(has("--out-dir", "/tmp/out"), "{pairs:?}");
         assert!(has("--feature-dir", "/tmp/feat"), "{pairs:?}");
         assert!(has("--phrase", "Hei Xyrion"), "{pairs:?}");
         // No legacy --synthetic flag, no synthetic positives flag.
-        let pairs = to_pairs(trainer_args(session, out, feat, "Hei Xyrion", false, hard));
+        let pairs = to_pairs(trainer_args(
+            session,
+            out,
+            feat,
+            "Hei Xyrion",
+            false,
+            hard,
+            near,
+        ));
         let has = |k: &str, val: &str| pairs.iter().any(|(a, b)| a == k && b == val);
         assert!(has("--synthetic-neg", "off"), "{pairs:?}");
         assert!(pairs.iter().all(|(a, _)| a != "--synthetic"), "{pairs:?}");
@@ -1524,6 +1658,109 @@ mod tests {
         assert_eq!(info.hard_neg_count, 4); // actual files on disk win over metrics
         assert_eq!(info.near_miss_count, 1);
         assert_eq!(info.synthetic_neg, 37);
+        let _ = fs::remove_dir_all(&p.data_dir);
+    }
+
+    #[test]
+    fn verify_near_miss_bank_batch_marks_and_skips() {
+        let p = temp_paths("nearmiss");
+        let bank = crate::voice::wake_near_miss_dir(&p);
+        fs::create_dir_all(&bank).unwrap();
+        let wav = bank.join("miss-test.wav");
+        write_wav_16k(&wav, &vec![0.02f32; 16_000]).unwrap();
+        let meta = bank.join("miss-test.json");
+        fs::write(&meta, r#"{"kind":"miss","phrase":"Hei Xyrion"}"#).unwrap();
+        let audio = crate::config::AudioConfig::default();
+        // No Whisper model in the temp data dir -> the clip is marked
+        // verified=false with an error, never silently included; the batch
+        // reports one failure instead of panicking.
+        let (checked, verified, failed) = verify_near_miss_bank(&p, &audio, "Hei Xyrion");
+        assert_eq!((checked, verified, failed), (1, 0, 1));
+        let v: Value = serde_json::from_str(&fs::read_to_string(&meta).unwrap()).unwrap();
+        assert_eq!(v["verified"], Value::Bool(false));
+        assert_eq!(v["verified_by"], Value::from("retrain"));
+        assert!(v["verify_error"].as_str().is_some_and(|e| !e.is_empty()));
+        assert!(v["verified_at"].as_str().is_some());
+        // A second Retrain skips clips whose JSON already has a boolean
+        // `verified` (no repeated Whisper work, no loop).
+        assert_eq!(verify_near_miss_bank(&p, &audio, "Hei Xyrion"), (0, 0, 0));
+        let _ = fs::remove_dir_all(&p.data_dir);
+    }
+
+    #[test]
+    fn verify_near_miss_bank_real_model_marks_verified() {
+        // Uses the user's real base Whisper model + a real recorded wake clip
+        // when present (skips cleanly on CI/other machines).
+        let real =
+            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/xyrion");
+        let model = real.join("models/ggml-base-q5_1.bin");
+        if !model.is_file() {
+            eprintln!("skip: real whisper base model not present");
+            return;
+        }
+        let sessions = real.join("wake-training");
+        let mut clip: Option<PathBuf> = None;
+        if let Ok(rd) = fs::read_dir(&sessions) {
+            let mut dirs: Vec<PathBuf> = rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("2026"))
+                })
+                .collect();
+            dirs.sort();
+            for d in dirs.into_iter().rev() {
+                for sub in ["pos/near", "pos"] {
+                    if let Ok(files) = fs::read_dir(d.join(sub)) {
+                        let mut wavs: Vec<PathBuf> = files
+                            .filter_map(|e| e.ok().map(|e| e.path()))
+                            .filter(|p| {
+                                p.extension()
+                                    .and_then(|x| x.to_str())
+                                    .is_some_and(|x| x.eq_ignore_ascii_case("wav"))
+                            })
+                            .collect();
+                        wavs.sort();
+                        if let Some(w) = wavs.into_iter().next() {
+                            clip = Some(w);
+                            break;
+                        }
+                    }
+                }
+                if clip.is_some() {
+                    break;
+                }
+            }
+        }
+        let Some(clip) = clip else {
+            eprintln!("skip: no recorded positive clip available");
+            return;
+        };
+        let p = temp_paths("nearmissreal");
+        fs::create_dir_all(&p.data_dir).unwrap();
+        let real_models = real.join("models");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_models, p.data_dir.join("models")).unwrap();
+        let bank = crate::voice::wake_near_miss_dir(&p);
+        fs::create_dir_all(&bank).unwrap();
+        let wav = bank.join("miss-real.wav");
+        fs::copy(&clip, &wav).unwrap();
+        let meta = bank.join("miss-real.json");
+        fs::write(&meta, r#"{"kind":"miss","phrase":"Hei Xyrion"}"#).unwrap();
+        let audio = crate::config::AudioConfig::default();
+        let (checked, verified, failed) = verify_near_miss_bank(&p, &audio, "Hei Xyrion");
+        assert_eq!(checked, 1);
+        assert_eq!(failed, 0, "local Whisper should decode the clip");
+        let v: Value = serde_json::from_str(&fs::read_to_string(&meta).unwrap()).unwrap();
+        assert_eq!(
+            verified, 1,
+            "positive wake clip should be verified; meta={v}"
+        );
+        assert_eq!(v["verified"], Value::Bool(true));
+        assert_eq!(v["verified_by"], Value::from("retrain"));
+        assert!(v["verify_text"].as_str().is_some_and(|t| !t.is_empty()));
         let _ = fs::remove_dir_all(&p.data_dir);
     }
 }

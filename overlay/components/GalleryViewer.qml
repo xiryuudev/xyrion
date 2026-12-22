@@ -21,7 +21,11 @@ Item {
     readonly property real sw: app ? app.sw : 1536
     readonly property real sh: app ? app.sh : 864
     readonly property bool hasActions: app ? app.actionList.length > 0 : false
-    readonly property bool hasThumbs: !!(layerData && layerData.thumbnails)
+    // v0.12 lazy document pages: a gallery layer with doc_id; items start with
+    // empty src and are filled by the Rust core after {event:"doc_page"}.
+    readonly property bool isDoc: !!(layerData && layerData.doc_id)
+    readonly property string docId: isDoc ? String(layerData.doc_id) : ""
+    readonly property bool hasThumbs: !!(layerData && layerData.thumbnails) && !isDoc
     readonly property bool autoPlay: !!(layerData && layerData.interval_ms && layerData.interval_ms > 0)
     readonly property bool loop: layerData ? layerData.loop !== false : true
     readonly property int intervalMs: (layerData && layerData.interval_ms && layerData.interval_ms > 0) ? layerData.interval_ms : 60000
@@ -75,15 +79,25 @@ Item {
         if (!loaded || iw <= 0 || ih <= 0) return areaH * 0.8
         return ih * Math.min(areaW / iw, areaH / ih)
     }
+    readonly property real dispW: baseW
+    readonly property real dispH: baseH
     readonly property real dispX: centerX - baseW / 2
     readonly property real dispY: centerY - baseH / 2
 
     onLayerDataChanged: {
-        cur = 0
-        stepTarget = 0
+        // v0.12: page updates carry layerData.index (the current page) so a
+        // lazy page fill must not snap the viewer back to page 0.
+        var start = 0
+        if (layerData) {
+            if (layerData.index !== undefined && layerData.index !== null) start = Math.max(0, Math.min(count - 1, layerData.index | 0))
+            else if (layerData.start_index !== undefined) start = Math.max(0, Math.min(count - 1, layerData.start_index | 0))
+        }
+        cur = start
+        stepTarget = start
         loaded = false
         errorSrc = ""
         slideProgress = 0
+        requestDocPage()
     }
     Component.onCompleted: {
         resetFromLayer()
@@ -99,12 +113,29 @@ Item {
         loaded = false
         errorSrc = ""
         if (autoPlay) { slideProgress = 0; progAnim.restart() }
+        requestDocPage()
+    }
+
+    function requestDocPage() {
+        if (!isDoc) return
+        // Read the item for `cur` directly: inside onCurChanged the curItem
+        // binding has not been re-evaluated yet, so curItem would be one page
+        // behind (and wrongly report the previous page's src).
+        var it = items[cur] || {}
+        var src = it.src || it.path || ""
+        if (src.length === 0) {
+            app.emitDocPage(docId, cur)
+        }
     }
 
     function reportCardRect() {
         if (!app || !visible) return
         if (errorSrc.length > 0 || !loaded) {
-            app.setCardRect(sw / 2 - 200, sh / 2 - 70, 400, 140)
+            if (isDoc && curUrl.length === 0) {
+                app.setCardRect(centerX - areaW / 2, centerY - areaH / 2, areaW, areaH)
+            } else {
+                app.setCardRect(sw / 2 - 200, sh / 2 - 70, 400, 140)
+            }
             return
         }
         app.setCardRect(dispX, dispY, baseW, baseH)
@@ -176,6 +207,7 @@ Item {
             slideProgress = 0
             progAnim.restart()
         }
+        requestDocPage()
     }
     Timer {
         interval: root.intervalMs
@@ -255,7 +287,7 @@ Item {
 
     // loading placeholder
     Rectangle {
-        visible: !root.loaded && root.errorSrc.length === 0 && root.curUrl.length > 0
+        visible: !root.loaded && root.errorSrc.length === 0 && (root.curUrl.length > 0 || root.isDoc)
         anchors.centerIn: parent
         width: 180
         height: 44
@@ -265,7 +297,7 @@ Item {
         border.width: 1
         Text {
             anchors.centerIn: parent
-            text: "Memuat gambar\u2026"
+            text: root.isDoc ? "Memuat halaman\u2026" : "Memuat gambar\u2026"
             color: root.th.muted
             font.family: root.th.sans
             font.pixelSize: 12
@@ -289,7 +321,7 @@ Item {
             spacing: 8
             Text {
                 anchors.horizontalCenter: parent.horizontalCenter
-                text: "Gambar tidak bisa dimuat"
+                text: root.isDoc ? "Halaman tidak bisa dimuat" : "Gambar tidak bisa dimuat"
                 color: root.th.text
                 font.family: root.th.sans
                 font.pixelSize: 14
@@ -378,6 +410,7 @@ Item {
         spacing: 12
 
         Row {
+            visible: !root.isDoc
             anchors.verticalCenter: parent.verticalCenter
             spacing: 6
             Repeater {

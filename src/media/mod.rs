@@ -7,6 +7,7 @@
 //! agree on what a media source is.
 
 pub mod audio;
+pub mod document;
 pub mod image;
 pub mod office;
 pub mod pdf;

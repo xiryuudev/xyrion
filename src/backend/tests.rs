@@ -604,6 +604,29 @@ fn mcp_name_mapping_and_permission_defaults() {
     );
     assert_eq!(tools::permission_mode(&cfg, "system"), PermissionMode::Auto);
     assert_eq!(tools::permission_mode(&cfg, "jobs"), PermissionMode::Auto);
+    // v0.12: overlay/inbox must honour their config (they used to fall through
+    // to Confirm, so Auto still showed an approval modal for every overlay).
+    assert_eq!(
+        tools::permission_mode(&cfg, "overlay"),
+        PermissionMode::Auto
+    );
+    assert_eq!(tools::permission_mode(&cfg, "inbox"), PermissionMode::Auto);
+    let mut custom = Config::default();
+    custom.permissions.overlay = PermissionMode::Confirm;
+    custom.permissions.inbox = PermissionMode::Block;
+    assert_eq!(
+        tools::permission_mode(&custom, "overlay"),
+        PermissionMode::Confirm
+    );
+    assert_eq!(
+        tools::permission_mode(&custom, "inbox"),
+        PermissionMode::Block
+    );
+    // Unknown category keeps the safe fallback.
+    assert_eq!(
+        tools::permission_mode(&custom, "tidak_dikenal"),
+        PermissionMode::Confirm
+    );
 }
 
 #[test]

@@ -582,6 +582,33 @@ impl App {
                         s.overlay.orb_bubble_open = false;
                     });
                 }
+                "doc_page" => {
+                    let doc_id = ev
+                        .get("doc_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let index = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    if std::env::var_os("XYRION_DOC_DEBUG").is_some() {
+                        eprintln!("xyrion: doc_page event doc_id={doc_id} index={index}");
+                    }
+                    let cfg = self
+                        .shared
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .config
+                        .documents
+                        .clone();
+                    if let Err(e) = crate::media::document::handle_page_event(
+                        &self.shared,
+                        &cfg,
+                        &doc_id,
+                        index,
+                    ) {
+                        eprintln!("xyrion: render halaman dokumen gagal: {e}");
+                    }
+                    ctx.request_repaint();
+                }
                 "action" => {
                     let label = ev
                         .get("label")

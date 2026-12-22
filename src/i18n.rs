@@ -572,6 +572,14 @@ dict! {
     "set_screen_pointer" => "Include mouse pointer" | "Sertakan pointer mouse",
     "set_screen_ocr" => "OCR fallback when the model has no vision" | "Fallback OCR saat model tanpa vision",
     "set_screen_hint" => "Foreground turns only (text, voice, wake). Background jobs never capture. With vision=false the screenshot is replaced by OCR text + window title." | "Hanya turn foreground (teks, voice, wake). Job latar tidak memotret. Saat vision=false, screenshot diganti teks OCR + judul window.",
+    "set_docs_title" => "Documents in overlay" | "Dokumen di overlay",
+    "set_docs_overlay" => "Open non-image documents as overlay slides" | "Buka dokumen non-image sebagai slide overlay",
+    "set_docs_overlay_hint" => "PDF, Office (DOCX/XLSX/PPTX/ODT/ODS/ODP/RTF), Markdown, text/code, CSV/JSON/HTML open in the overlay with left/right page slides. Office needs LibreOffice; Markdown/text use Chromium. Longer than the page cap falls back to the artifact window. Audio/video/images keep their existing viewers." | "PDF, Office (DOCX/XLSX/PPTX/ODT/ODS/ODP/RTF), Markdown, teks/code, CSV/JSON/HTML dibuka di overlay dengan slide halaman kiri/kanan. Office butuh LibreOffice; Markdown/teks memakai Chromium. Lebih dari batas halaman fallback ke jendela artifact. Audio/video/gambar tetap viewer masing-masing.",
+    "set_docs_max_pages" => "Max pages in overlay" | "Maks halaman di overlay",
+    "set_docs_render_width" => "Page render width" | "Lebar render halaman",
+    "set_docs_cache_ttl" => "Cache TTL" | "TTL cache",
+    "set_docs_cache_max" => "Cache size cap" | "Batas ukuran cache",
+    "set_docs_hint" => "Pages render lazily (±1) and are cached under ~/.cache/xyrion/doc-cache; old entries are cleaned automatically and by `xyrion doctor --clean`. Documents are local; nothing is uploaded by this feature." | "Halaman dirender lazy (±1) dan di-cache di ~/.cache/xyrion/doc-cache; entri lama dibersihkan otomatis dan oleh `xyrion doctor --clean`. Dokumen tetap lokal; fitur ini tidak mengunggah apa pun.",
     "set_temperature_hint" => "0.0 = focused · 1.0 = creative" | "0.0 = fokus · 1.0 = kreatif",
 
     // ── Settings: voice ───────────────────────────────────────────────────
@@ -734,11 +742,11 @@ dict! {
     "wake_train_warn_far" => "Far-call recall is below 85% — try recording the far phase again from your usual calling distance." | "Recall panggilan jauh di bawah 85% — coba rekam ulang fase jauh dari posisi biasa memanggil.",
     "wake_train_warn_far_missing" => "No far-call data yet — record the far phase (2.5–3.5 m) so far recall can be measured." | "Belum ada data panggilan jauh — rekam fase jauh (2,5–3,5 m) agar recall jauh bisa diukur.",
     "wake_train_warn_gate_fan" => "Gate ON with a high fan/noise score — far/quiet calls can be missed; add media/fan negatives and retrain." | "Gate ON dengan skor kipas/noise tinggi — panggilan jauh/pelan bisa terlewat; tambah negatif media/kipas lalu latih ulang.",
-    "wake_train_bank_hint" => "Saves the last ~12 s of wake audio: false trigger → negative bank; missed call → near-miss bank. Both are used in the next training." | "Menyimpan ±12 dtk audio wake terakhir: salah deteksi → bank negatif; panggilan terlewat → bank near-miss. Keduanya dipakai saat latihan berikutnya.",
+    "wake_train_bank_hint" => "Saves the last ~12 s of wake audio: false trigger → negative bank (used on the next Retrain); missed call → near-miss bank (verified in batch at Retrain; verified clips become extra positives). Retrain is manual — nothing retrains automatically." | "Menyimpan ±12 dtk audio wake terakhir: salah deteksi → bank negatif (dipakai saat Retrain berikutnya); panggilan terlewat → bank near-miss (diverifikasi batch saat Retrain; yang cocok jadi positif tambahan). Retrain manual — tidak ada latihan otomatis.",
     "wake_train_btn_wrong" => "False trigger" | "Salah deteksi",
     "wake_train_btn_miss" => "I called just now" | "Tadi aku panggil",
     "wake_train_btn_wrong_hint" => "Save the last ~12 s as a false-trigger negative clip (hard-negative bank)." | "Simpan ±12 dtk terakhir sebagai klip negatif salah deteksi (bank hard-negative).",
-    "wake_train_btn_miss_hint" => "Save the last ~12 s as a missed-call clip (near-miss bank)." | "Simpan ±12 dtk terakhir sebagai klip panggilan terlewat (bank near-miss).",
+    "wake_train_btn_miss_hint" => "Save the last ~12 s as a missed-call clip (near-miss bank). Verified in batch at Retrain; verified clips are added as extra positives." | "Simpan ±12 dtk terakhir sebagai klip panggilan terlewat (bank near-miss). Diverifikasi batch saat Retrain; yang cocok ditambahkan sebagai positif tambahan.",
     "wake_train_toast_wrong" => "False-trigger clip will be saved…" | "Klip salah deteksi akan disimpan…",
     "wake_train_toast_miss" => "Missed-call clip will be saved…" | "Klip panggilan terlewat akan disimpan…",
 

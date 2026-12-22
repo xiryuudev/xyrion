@@ -42,6 +42,27 @@ fn format_items(items: &[crate::state::InboxItem], limit: usize) -> String {
 impl Worker {
     pub(crate) fn tool_inbox(&mut self, cfg: &Config, args: &Value) -> ToolOutcome {
         let kind = ActivityKind::System;
+        let action_raw = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("list")
+            .trim()
+            .to_ascii_lowercase();
+        if let Err(e) = self.require_permission(
+            cfg,
+            "inbox",
+            &format!(
+                "Inbox: {}",
+                if action_raw.is_empty() {
+                    "list"
+                } else {
+                    &action_raw
+                }
+            ),
+            "Akses native Inbox aplikasi (list/tandai dibaca/bersihkan).",
+        ) {
+            return ToolOutcome::err(kind, e);
+        }
         let action = args
             .get("action")
             .and_then(|v| v.as_str())

@@ -12,7 +12,7 @@ USAGE:
   xyrion ask <text>      Send a text request to the running app
   xyrion stop            Stop speaking / cancel the current request + hide orb/overlay
   xyrion orb <cmd>       Orb overlay: show|hide|toggle|pin|unpin|reset|act <x> <y>|bubble|state <s>
-  xyrion overlay <cmd>   Overlay: ping|status|clear|suspend <ms>|image <path>|gallery <paths…>
+  xyrion overlay <cmd>   Overlay: ping|status|clear|suspend <ms>|image <path>|gallery <paths…>|document <path> [title]
   xyrion wake <cmd>      Wake diagnostics: status|log [n]|test <wav>|wrong [note]|miss [note]
   xyrion inbox <cmd>     Inbox: list|read <id>|read-all|clear
   xyrion doctor [opts]   Health checks (--disk, --clean [--apply], --json)

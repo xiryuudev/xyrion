@@ -619,12 +619,13 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
 
     v.push(ToolDef::new(
         "overlay",
-        "Tampilkan konten di overlay layar penuh (Quickshell layer-shell, koordinat piksel logis). Pakai untuk gambar/galeri/slide (interactive), menunjuk (pointer), menyorot (highlight), coret-coret/ink (draw), teks/HUD (text/hud), atau membersihkan (clear). `anchor` bisa `{text:'…'}` (dicari via OCR), `{region:[x,y,w,h]}`, `{window:true}`, atau koordinat `x`+`y`. Untuk menunjuk lalu mengklik, set `move_cursor:true` (menggerakkan kursor nyata via absptr). Jangan pakai overlay untuk laporan/tabel panjang/PDF/video — itu tetap `tampilkan` (jendela).",
+        "Tampilkan konten di overlay layar penuh (Quickshell layer-shell, koordinat piksel logis). Pakai untuk gambar/galeri/slide (interactive), dokumen PDF/Office/Markdown/teks sebagai slide halaman (action `document` dengan `path` atau `content` Markdown), menunjuk (pointer), menyorot (highlight), coret-coret/ink (draw), teks/HUD (text/hud), atau membersihkan (clear). `anchor` bisa `{text:'…'}` (dicari via OCR), `{region:[x,y,w,h]}`, `{window:true}`, atau koordinat `x`+`y`. Untuk menunjuk lalu mengklik, set `move_cursor:true` (menggerakkan kursor nyata via absptr). Dokumen non-gambar (PDF/Office/Markdown/teks) tampil sebagai slide halaman; audio/video tetap `tampilkan` (jendela/player).",
         json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["image", "gallery", "pointer", "highlight", "draw", "text", "hud", "clear", "status", "scene"], "description": "Aksi overlay." },
-                "path": { "type": "string", "description": "Path/URL gambar (image)." },
+                "action": { "type": "string", "enum": ["image", "gallery", "document", "pointer", "highlight", "draw", "text", "hud", "clear", "status", "scene"], "description": "Aksi overlay. 'document' = PDF/Office/Markdown/teks sebagai slide overlay." },
+                "path": { "type": "string", "description": "Path/URL gambar (image) atau path dokumen lokal (document: PDF/Office/Markdown/teks/CSV/JSON/HTML)." },
+                "content": { "type": "string", "description": "Untuk document: konten Markdown/teks inline (tanpa path)." },
                 "paths": { "type": "array", "items": { "type": "string" }, "description": "Daftar path/URL gambar (image/gallery; >1 = galeri)." },
                 "title": { "type": "string", "description": "Judul overlay/gallery." },
                 "caption": { "type": "string", "description": "Keterangan gambar." },
@@ -658,7 +659,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
 
     v.push(ToolDef::new(
         "tampilkan",
-        "Tampilkan konten rich atau pratinjau media di jendela tambahan (panel artefak) di samping chat. Mode klasik: laporan Markdown, tabel, blok kode panjang, dokumen, atau diagram mermaid. Mode media: gambar, audio, video, PDF, dokumen Office (docx/xlsx/pptx/odt/ods/odp/doc/xls/ppt/rtf), teks/kode, CSV, JSON, atau galeri beberapa file — berikan path/URL di `content` atau `paths`; jenis dideteksi otomatis dari isi file, bukan ekstensi (mis. file WebP bernama .jpg tetap tampil benar sebagai gambar). `format` default `auto`. Boleh dipanggil beberapa kali untuk beberapa jendela terpisah. Mengembalikan \"Ditampilkan di jendela: <title>\". Path lokal harus absolut atau diawali `~/`; URL harus http(s). Path sensitif (mis. ~/.ssh, ~/.config/xyrion) diblokir. Kategori izin: `system`. Untuk gambar di dalam chat, `![alt](/path/atau/url)` juga dirender inline; `tampilkan` dipakai untuk jendela artefak/galeri. Tidak tersedia di job latar (tidak ada jendela/user). Contoh: gambar `{title:\"Wallpaper\", content:\"/home/user/Pictures/1.jpg\"}`; galeri `{title:\"Galeri\", format:\"gallery\", paths:[\"/tmp/a.jpg\",\"/tmp/b.png\"]}`; PDF `{title:\"Laporan\", content:\"~/Documents/laporan.pdf\"}`; video `{title:\"Demo\", content:\"/tmp/demo.mp4\"}`; audio `{title:\"Lagu\", content:\"/tmp/lagu.mp3\"}`; office `{title:\"Anggaran\", content:\"/tmp/anggaran.xlsx\"}`; CSV `{title:\"Data\", content:\"/tmp/data.csv\"}`; JSON `{title:\"Config\", content:\"/tmp/config.json\"}`; teks `{title:\"Log\", content:\"/tmp/app.log\"}`; Markdown `{title:\"Laporan\", content:\"# Laporan\\n...\", format:\"markdown\"}`; mermaid `{title:\"Alur\", content:\"graph TD; A-->B\", format:\"mermaid\"}`.",
+        "Tampilkan konten rich atau pratinjau media. Sejak v0.12, dokumen non-gambar (PDF, Office docx/xlsx/pptx/odt/ods/odp/doc/xls/ppt/rtf, Markdown, teks/kode, CSV, JSON, HTML) dan laporan Markdown tampil sebagai slide halaman di overlay layar penuh (geser kiri/kanan, Esc/klik luar menutup), bukan jendela terpisah; `target: window` memaksa jendela artifact; `target: overlay` memaksa overlay. Mode media: gambar, audio, video, PDF, dokumen Office, teks/kode, CSV, JSON, atau galeri beberapa file — berikan path/URL di `content` atau `paths`; jenis dideteksi otomatis dari isi file, bukan ekstensi. `format` default `auto`. Boleh dipanggil beberapa kali. Mengembalikan 'Ditampilkan di overlay: <title>' atau 'Ditampilkan di jendela: <title>'. Dokumen >64 halaman atau konversi gagal fallback ke jendela. Path lokal harus absolut atau diawali `~/`; URL harus http(s). Path sensitif (mis. ~/.ssh, ~/.config/xyrion) diblokir. Kategori izin: `system`. Untuk gambar di dalam chat, `![alt](/path/atau/url)` juga dirender inline; `tampilkan` dipakai untuk jendela artefak/galeri. Tidak tersedia di job latar (tidak ada jendela/user). Contoh: gambar `{title:\"Wallpaper\", content:\"/home/user/Pictures/1.jpg\"}`; galeri `{title:\"Galeri\", format:\"gallery\", paths:[\"/tmp/a.jpg\",\"/tmp/b.png\"]}`; PDF `{title:\"Laporan\", content:\"~/Documents/laporan.pdf\"}`; video `{title:\"Demo\", content:\"/tmp/demo.mp4\"}`; audio `{title:\"Lagu\", content:\"/tmp/lagu.mp3\"}`; office `{title:\"Anggaran\", content:\"/tmp/anggaran.xlsx\"}`; CSV `{title:\"Data\", content:\"/tmp/data.csv\"}`; JSON `{title:\"Config\", content:\"/tmp/config.json\"}`; teks `{title:\"Log\", content:\"/tmp/app.log\"}`; Markdown `{title:\"Laporan\", content:\"# Laporan\\n...\", format:\"markdown\"}`; mermaid `{title:\"Alur\", content:\"graph TD; A-->B\", format:\"mermaid\"}`.",
         json!({
             "type": "object",
             "properties": {
@@ -667,7 +668,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
                 "format": { "type": "string", "enum": ["auto", "markdown", "mermaid", "image", "audio", "video", "pdf", "office", "document", "text", "csv", "json", "gallery"], "description": "Jenis tampilan. `auto` (default): path/URL yang ada → penampil media (jenis dari isi file); Markdown/teks biasa → jendela Markdown. `markdown`: Markdown literal apa adanya. `mermaid`: diagram mermaid (content = kode diagram). `image`/`audio`/`video`/`pdf`/`office`/`document`/`text`/`csv`/`json`: paksa jenis media dari path/URL (`office`/`document` = dokumen Office; `text` = teks/kode dari file; tanpa path, `text` tetap Markdown). `gallery`: beberapa item (paths array atau content multi-baris) dalam satu jendela galeri/playlist." },
                 "paths": { "type": "array", "items": { "type": "string" }, "description": "Daftar path lokal (absolut atau ~/...) atau URL http(s) untuk galeri/beberapa item sekaligus. `files` diterima sebagai alias. Bila `paths` diisi, `content` boleh kosong atau hanya deskripsi." }
             },
-            "target": { "type": "string", "enum": ["auto", "overlay", "window"], "description": "Routing media gambar/galeri: auto (overlay bila aktif), overlay (paksa overlay), window (paksa jendela). Dokumen/audio/video/PDF selalu jendela." },
+            "target": { "type": "string", "enum": ["auto", "overlay", "window"], "description": "Routing tampilan: auto (gambar/galeri + dokumen non-gambar ke overlay bila aktif; audio/video ke jendela), overlay (paksa overlay; error bila gagal), window (paksa jendela artifact, termasuk Markdown/PDF/Office)." },
                 "required": ["title"]
         }),
     ));
@@ -784,6 +785,8 @@ pub(crate) fn permission_mode(cfg: &Config, category: &str) -> PermissionMode {
         "skill_manage" => cfg.permissions.skill_manage,
         "system" => cfg.permissions.system,
         "jobs" => cfg.permissions.jobs,
+        "overlay" => cfg.permissions.overlay,
+        "inbox" => cfg.permissions.inbox,
         _ => PermissionMode::Confirm,
     }
 }
