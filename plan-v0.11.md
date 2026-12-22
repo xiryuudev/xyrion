@@ -23,7 +23,9 @@ Dasar: keluhan user 22 Des 2026 + jawaban grilling (semua keputusan di bawah). R
 - Prompt-only safe UI action: "Buka aplikasi Files (Nautilus)" → **2 tool calls** (`app_kontrol`, `layar`), 7,6 dtk, Nautilus terbuka; tidak ada scroll/baca/summarize tambahan.
 - Wake feedback (virtual PipeWire source + clip wake baru): orb **"Mendengarkan…" terlihat pada poll pertama** (<~0,2 dtk) saat wake terdeteksi; screenshot `/tmp/xyrion-v011-shots/wake-orb-live.png`. Stop setelah screenshot (verifikasi tidak diselesaikan pada uji ini).
 - Model wake user sudah **retrained 22 Des 16:50**: threshold 0.90, recall 0.8, far recall 1.0, FP 0, gate ON + high_conf_bypass; 134 klip sesi 3-jarak (40 positif + negatif). Ini menggantikan model lama 05:44.
-- Test live belum: toast false-trigger rejection (butuh deteksi hard-negative yang lolos skor, tidak deterministik), OCR fallback vision=false live, dan "Buka chat Hafiz Simpati" pada WhatsApp (user-specific).
+- OCR fallback live (`vision=false`, temp app): `screen_attached:false`, `screen_ocr:true`, answer **"Teks besar yang terlihat di layar adalah XYRION"**; capture+OCR 7,3 dtk (fallback jarang; profil normal vision=true).
+- Settings screenshot: `/tmp/xyrion-v011-shots/settings-screen-crop2.png` (Screen context: auto every foreground turn, max width 1280, JPEG 80, pointer, OCR fallback; AI/LLM limits tetap 999/1000).
+- Test live belum: toast false-trigger rejection (butuh deteksi hard-negative yang lolos skor, tidak deterministik) dan "Buka chat Hafiz Simpati" pada WhatsApp (user-specific).
 
 
 ---
