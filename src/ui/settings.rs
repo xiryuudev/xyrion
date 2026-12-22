@@ -186,6 +186,9 @@ impl SettingsUi {
         let d = &mut self.draft;
         d.ui.intensity = d.ui.intensity.clamp(0.3, 2.0);
         d.ui.compact_size = d.ui.compact_size.clamp(300.0, 700.0);
+        d.screen.max_width = d.screen.max_width.clamp(640, 2560);
+        d.screen.jpeg_quality = d.screen.jpeg_quality.clamp(40, 95);
+        d.screen.hide_overlay_ms = d.screen.hide_overlay_ms.clamp(150, 1500);
         if d.ui.language != "auto" && d.ui.language != "en" && d.ui.language != "id" {
             d.ui.language = "auto".into();
         }
@@ -1572,6 +1575,46 @@ fn ai_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             ui.end_row();
         });
         hint_text(ui, theme, ctx.t("set_llm_limits_hint"));
+
+        ui.add_space(10.0);
+        subhead(ui, theme, ctx.t("set_screen_title"));
+        ui.add_space(2.0);
+        check(
+            ui,
+            theme,
+            &mut state.draft.screen.auto_context,
+            ctx.t("set_screen_auto"),
+        );
+        hint_text(ui, theme, ctx.t("set_screen_auto_hint"));
+        grid("set_screen_grid").show(ui, |ui| {
+            widgets::form_label(ui, theme, ctx.t("set_screen_width"), "");
+            ui.add(
+                egui::DragValue::new(&mut state.draft.screen.max_width)
+                    .range(640..=2560)
+                    .speed(20.0),
+            );
+            ui.end_row();
+
+            widgets::form_label(ui, theme, ctx.t("set_screen_quality"), "");
+            ui.add(egui::Slider::new(
+                &mut state.draft.screen.jpeg_quality,
+                40..=95,
+            ));
+            ui.end_row();
+        });
+        check(
+            ui,
+            theme,
+            &mut state.draft.screen.include_pointer,
+            ctx.t("set_screen_pointer"),
+        );
+        check(
+            ui,
+            theme,
+            &mut state.draft.screen.ocr_fallback,
+            ctx.t("set_screen_ocr"),
+        );
+        hint_text(ui, theme, ctx.t("set_screen_hint"));
     });
 }
 

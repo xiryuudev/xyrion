@@ -722,6 +722,17 @@ pub fn clear_scene(shared: &Shared) -> Result<(), String> {
 
 // ── orb commands ─────────────────────────────────────────────────────────────
 
+/// Wake feedback (v0.11): a wake-origin turn shows the orb as "listening"
+/// while it is recording/transcribing/verifying, even before verification
+/// accepts. Extracted for unit testing of the sync decision.
+fn wake_listening_active(wake_verifying: bool, state: AssistantState) -> bool {
+    wake_verifying
+        && matches!(
+            state,
+            AssistantState::Listening | AssistantState::Thinking | AssistantState::Executing
+        )
+}
+
 fn map_state(state: AssistantState) -> &'static str {
     match state {
         AssistantState::Listening => "listening",
@@ -1047,20 +1058,23 @@ pub fn sync_orb(shared: &Shared) -> bool {
             return true;
         }
     }
-    // Wake-origin turns stay "verifying" until strict/lenient verification
-    // accepts: don't flash the orb on media false triggers (a real wake flies
-    // the orb in as soon as the phrase is verified).
-    let real_active = is_active_state(state)
-        && !(wake_verifying
-            && matches!(
-                state,
-                AssistantState::Listening | AssistantState::Thinking | AssistantState::Executing
-            ));
+    // Wake feedback (v0.11): as soon as a wake-origin turn starts, show the
+    // orb in "listening" even while the phrase is still being verified. This
+    // is what tells the user (from the tray) that Xyrion woke up; false
+    // triggers are hidden by the worker right after verification rejects.
+    let wake_listening = wake_listening_active(wake_verifying, state);
+    let real_active = is_active_state(state) && !wake_listening;
     // Keep the "acting" choreography (glide/tether/arrival) alive for its hold
     // window instead of snapping the orb back to idle on the next frame.
-    let acting = !real_active && is_acting();
-    let mapped = if acting { "acting" } else { map_state(state) };
-    let active = real_active || acting;
+    let acting = !real_active && !wake_listening && is_acting();
+    let mapped = if wake_listening {
+        "listening"
+    } else if acting {
+        "acting"
+    } else {
+        map_state(state)
+    };
+    let active = real_active || wake_listening || acting;
     if active {
         touch_active();
         if !orb_visible {
@@ -1335,6 +1349,44 @@ pub fn orb_cli(arg: &str, shared: &Shared, _tx: &BackendTx) -> Result<String, St
     }
 }
 
+/// Hide the orb (used by wake rejection to make false triggers disappear fast,
+/// independent of the 6 s auto-hide timer).
+pub fn hide_orb(shared: &Shared) {
+    let _ = orb_hide_inner(shared);
+}
+
+/// Show a short passive toast on the overlay (used for "Bukan panggilan —
+/// diabaikan"). No-op when the overlay is disabled, the app is in compact/full
+/// mode, another interactive scene is open, or the overlay isn't connected.
+pub fn toast(shared: &Shared, text: &str, ttl_ms: u64) -> Result<(), String> {
+    let (orb_mode, enabled, running, active) = {
+        let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            s.config.ui.window_mode == "orb",
+            s.config.overlay.enabled && s.config.overlay.orb_enabled,
+            s.overlay.running,
+            s.overlay.active,
+        )
+    };
+    if !orb_mode || !enabled || !running || active {
+        return Err("overlay tidak siap atau sedang menampilkan scene lain".into());
+    }
+    let ttl = ttl_ms.clamp(300, 10_000);
+    let scene = serde_json::json!({
+        "mode": "passive",
+        "dim": 0.0,
+        "clear_on_new_turn": false,
+        "watchdog_ms": ttl + 500,
+        "layers": [{
+            "type": "toast",
+            "text": text,
+            "position": "bottom-right",
+            "ttl_ms": ttl,
+        }],
+    });
+    show_scene(shared, scene)
+}
+
 /// Hide everything (`xyrion stop`): clear placeholder; the IPC handler also
 /// hides the orb below.
 pub fn clear_and_hide(shared: &Shared) {
@@ -1387,5 +1439,25 @@ mod tests {
     #[test]
     fn resolve_local_path_rejects_missing() {
         assert!(resolve_local_path("/tmp/xyrion-tidak-ada-xyz.png", "").is_err());
+    }
+}
+
+#[cfg(test)]
+mod wake_orb_tests {
+    use super::*;
+
+    #[test]
+    fn wake_verifying_maps_to_listening_until_verified() {
+        assert!(wake_listening_active(true, AssistantState::Listening));
+        assert!(wake_listening_active(true, AssistantState::Thinking));
+        assert!(wake_listening_active(true, AssistantState::Executing));
+        // Not a wake verification: normal states map normally.
+        assert!(!wake_listening_active(false, AssistantState::Listening));
+        assert!(!wake_listening_active(false, AssistantState::Thinking));
+        // Verified wake already cleared the flag before Thinking -> "thinking".
+        assert!(!wake_listening_active(false, AssistantState::Thinking));
+        // Idle/Speaking are never shown as wake-listening.
+        assert!(!wake_listening_active(true, AssistantState::Idle));
+        assert!(!wake_listening_active(true, AssistantState::Speaking));
     }
 }

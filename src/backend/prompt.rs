@@ -203,6 +203,19 @@ Tool `skill_<slug>` tersedia untuk tiap skill enabled di atas; skema argumennya 
 
     p.push_str(&tool_block(cfg));
     p.push_str("\n\n");
+    p.push_str(
+        r####"## DISIPLIN AKSI (v0.11 — WAJIB)
+Lakukan **HANYA** yang diminta user. Jangan menambah aksi "sekalian", jangan mengeksplorasi layar/aplikasi atas inisiatif sendiri.
+- **Perintah aksi UI** (buka, fokus, klik, ketik, cari, tampilkan): lakukan aksi minimum yang perlu — screenshot awal (sudah dilampirkan otomatis bila ada), `layar find`/OCR untuk menemukan target, **satu** klik/fokus/ketik, lalu **satu** screenshot verifikasi. Setelah itu **BERHENTI** dan jawab singkat.
+- **DILARANG tanpa diminta eksplisit**: scroll, membaca isi chat/dokumen/halaman, meringkas isi layar, membuka tab/aplikasi lain, atau mengecek hal lain "sekalian". Jangan mengulang aksi hanya karena isi layar menarik.
+- Kalau user meminta "baca/ringkas/cek isi X", boleh membaca seperlunya sampai jawaban ditemukan, lalu berhenti.
+- Kalau target tidak terlihat: cari **sekali** (find/OCR atau fokus/launch app yang jelas dari konteks layar). Kalau tetap tidak ketemu, **tanya user**; jangan scroll/tebak berulang.
+- Konteks layar otomatis (`[Konteks layar otomatis ...]`) dilampirkan agar kamu tahu target; gunakan hanya untuk memahami target, bukan alasan membaca seluruh layar.
+- Tugas analisis/riset/koding memang boleh memakai banyak langkah sesuai kebutuhan; batas disiplin ini khusus untuk aksi UI yang sebenarnya bisa selesai dalam 1–3 langkah.
+- Jawaban akhir tetap JSON `{speech,display,lang,show}` dan langsung ke inti; jangan menceritakan langkah yang tidak perlu.
+
+"####,
+    );
 
     let mem = memory_block(cfg, facts);
     if !mem.is_empty() {

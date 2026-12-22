@@ -351,6 +351,9 @@ impl Worker {
             wake_origin_listening: false,
             wake_false_triggers: Vec::new(),
             pending_images: Vec::new(),
+            turn_screen: serde_json::Value::Null,
+            turn_reasoning_tokens: 0,
+            turn_kind: "user",
             scheduled_ask: false,
             scheduled_ask_speak: false,
             scheduled_ask_timeout: None,
@@ -828,7 +831,10 @@ impl Worker {
 
     fn handle_msg(&mut self, msg: BackendMsg) {
         match msg {
-            BackendMsg::UserText { text, speak } => self.handle_user_text(&text, speak),
+            BackendMsg::UserText { text, speak } => {
+                self.turn_kind = "user";
+                self.handle_user_text(&text, speak);
+            }
             BackendMsg::StartListening => {
                 self.wake_origin_listening = false;
                 crate::state::with_shared(&self.shared, |s| s.wake_verifying = false);
@@ -1629,8 +1635,13 @@ impl Worker {
                 s.wake_paused_until = Some(now + Duration::from_secs(60));
                 msg.push_str(" Wake dijeda 60 detik karena false trigger berulang.");
             }
-            s.toast(msg, false);
+            s.toast(msg.clone(), false);
         });
+        // From the tray there is no visible app window: make the rejection
+        // visible on the overlay for 1.2 s and hide the orb immediately (the
+        // normal 6 s auto-hide would feel like the orb is stuck).
+        crate::overlay::hide_orb(&self.shared);
+        let _ = crate::overlay::toast(&self.shared, "Bukan panggilan — diabaikan", 1200);
     }
 
     fn handle_reload_skills(&mut self) {
@@ -2111,6 +2122,7 @@ impl Worker {
             );
         });
         // 3) treat as a normal user text turn (+ speak).
+        self.turn_kind = if from_wake { "wake" } else { "voice" };
         self.handle_user_text(&text, true);
     }
 
@@ -2332,6 +2344,10 @@ impl Worker {
         mode: TurnMode,
     ) -> Result<TurnOutcome, TurnError> {
         let background = mode == TurnMode::Background;
+        let turn_id = crate::turn_log::next_turn_id();
+        let started = std::time::Instant::now();
+        let wake_origin = self.wake_origin_listening;
+        let turn_kind = std::mem::replace(&mut self.turn_kind, "user");
         if !background {
             crate::state::with_shared(&self.shared, |s| {
                 s.thinking.text.clear();
@@ -2343,7 +2359,65 @@ impl Worker {
         if !background {
             crate::state::with_shared(&self.shared, |s| s.thinking.active = false);
         }
+        let (steps, ok, error) = match &result {
+            Ok(out) => (out.steps.clone(), true, String::new()),
+            Err(TurnError::Cancelled { steps }) => (steps.clone(), false, "cancelled".into()),
+            Err(TurnError::Failed { message, steps }) => (steps.clone(), false, message.clone()),
+        };
+        let cfg = self.config();
+        let thinking_off = cfg
+            .active_profile()
+            .map(|p| llm::reasoning_is_off(&p.reasoning_effort))
+            .unwrap_or(false);
+        let state = crate::state::with_shared(&self.shared, |s| format!("{:?}", s.state));
+        let mut event = serde_json::json!({
+            "turn_id": turn_id,
+            "at": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            "kind": if background {
+                "background"
+            } else if wake_origin {
+                "wake"
+            } else {
+                turn_kind
+            },
+            "ok": ok,
+            "error": error,
+            "duration_ms": started.elapsed().as_millis() as u64,
+            "tool_calls": steps.len(),
+            "tools": steps.iter().take(12).cloned().collect::<Vec<_>>(),
+            "reasoning_tokens": self.turn_reasoning_tokens,
+            "thinking_off": thinking_off,
+            "state_at_return": state,
+        });
+        if let Some(screen) = self.turn_screen.as_object() {
+            if let Some(obj) = event.as_object_mut() {
+                for (k, v) in screen {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        crate::turn_log::append(&self.paths, &event);
         result
+    }
+
+    pub(crate) fn build_turn_user_message(
+        user_text: &str,
+        screen: Option<&crate::backend::screen_context::ScreenContext>,
+        first_request: bool,
+    ) -> llm::OutgoingMessage {
+        // Attach the screenshot to the first request only; later tool rounds
+        // keep the text context (and can call `layar screenshot` once for
+        // verification). Never persist images to history.
+        let Some(ctx) = screen else {
+            return llm::OutgoingMessage::user(user_text.to_string());
+        };
+        let text = format!("{user_text}\n\n{}", ctx.prompt_prefix());
+        if first_request {
+            if let Some(url) = ctx.image_data_url.as_ref() {
+                return llm::OutgoingMessage::user_with_image(&text, url);
+            }
+        }
+        llm::OutgoingMessage::user(text)
     }
 
     fn run_turn_inner(
@@ -2353,6 +2427,8 @@ impl Worker {
     ) -> Result<TurnOutcome, TurnError> {
         let background = mode == TurnMode::Background;
         self.background = background;
+        self.turn_screen = serde_json::Value::Null;
+        self.turn_reasoning_tokens = 0;
         self.cancel.store(false, Ordering::SeqCst);
         let mut steps: Vec<String> = Vec::new();
         let mut turn_thinking = String::new();
@@ -2361,6 +2437,54 @@ impl Worker {
             Ok(p) => p,
             Err(e) => return Err(TurnError::Failed { message: e, steps }),
         };
+        // When reasoning is explicitly off, never accept/display/store reasoning
+        // even if a gateway leaks `reasoning_content` (contract from plan-v0.11).
+        let reasoning_off = llm::reasoning_is_off(&profile.reasoning_effort);
+        // v0.11: capture screen context for foreground turns only, before the
+        // first LLM request. Temporary image is deleted by the helper.
+        let screen = if !background && cfg.screen.auto_context {
+            Some(crate::backend::screen_context::capture_for_turn(
+                &self.shared,
+                &cfg,
+            ))
+        } else {
+            None
+        };
+        if let Some(ctx) = &screen {
+            self.turn_screen = crate::backend::screen_context::log_fields(ctx);
+            let vision = cfg.active_profile().map(|p| p.vision).unwrap_or(false);
+            if !vision && ctx.error.is_none() {
+                let notify = crate::state::with_shared(&self.shared, |s| {
+                    if s.screen_fallback_notified {
+                        false
+                    } else {
+                        s.screen_fallback_notified = true;
+                        true
+                    }
+                });
+                if notify {
+                    let detail = if ctx.used_ocr {
+                        "Profil aktif vision=false: screenshot tidak dikirim; teks OCR + judul window dipakai."
+                    } else {
+                        "Profil aktif vision=false: OCR tidak tersedia/terbaca; hanya judul window + info layar yang dikirim."
+                    };
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.add_activity(
+                            ActivityKind::System,
+                            "Konteks layar (OCR)",
+                            "Model tanpa vision — konteks layar dikirim sebagai teks",
+                            Some(detail.to_string()),
+                            true,
+                        );
+                    });
+                }
+            }
+        }
+        if let Some(ctx) = &screen {
+            if let Some(err) = &ctx.error {
+                crate::backend::log_tool_error(&self.paths, "screen", err);
+            }
+        }
         let history_limit = cfg.llm.history_limit.min(200);
         let mut history: Vec<(String, String)> = if history_limit == 0 {
             Vec::new()
@@ -2439,7 +2563,15 @@ impl Worker {
                 Vec::with_capacity(2 + history_for_call.len() + turn_msgs.len());
             messages.push(llm::OutgoingMessage::system(system));
             messages.extend(history_for_call);
-            messages.push(llm::OutgoingMessage::user(user_text.to_string()));
+            // Attach the screenshot to the first request only; later tool
+            // rounds keep the text context (and can call `layar screenshot`
+            // once for verification). Never persist images to history.
+            let screen_ok = screen.as_ref().filter(|c| c.error.is_none());
+            messages.push(Self::build_turn_user_message(
+                user_text,
+                screen_ok,
+                _iter == 0,
+            ));
             messages.extend(turn_msgs.iter().cloned());
 
             // Call the LLM on a helper thread so Stop/barge-in stays responsive.
@@ -2458,7 +2590,7 @@ impl Worker {
             let background2 = background;
             // Per-call gate so a cancelled/orphaned thread can never append stale
             // reasoning into the shared thinking state of a later turn.
-            let accept_reasoning = Arc::new(AtomicBool::new(!background));
+            let accept_reasoning = Arc::new(AtomicBool::new(!background && !reasoning_off));
             let accept2 = accept_reasoning.clone();
             let acc: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
             let acc2 = acc.clone();
@@ -2525,7 +2657,9 @@ impl Worker {
             // fall back to the response's reasoning when the callback never fired.
             let acc_text = acc.lock().map(|g| g.clone()).unwrap_or_default();
             let callback_fired = !acc_text.trim().is_empty();
-            let call_reasoning = if callback_fired {
+            let call_reasoning = if reasoning_off {
+                String::new()
+            } else if callback_fired {
                 acc_text
             } else {
                 resp.reasoning.clone()
@@ -2546,6 +2680,7 @@ impl Worker {
                     });
                 }
             }
+            self.turn_reasoning_tokens += resp.reasoning_tokens;
             // Track prompt-token load for the context meter (usage or estimate).
             let prompt_estimate: u64 = messages.iter().map(message_tokens).sum::<usize>() as u64;
             let prompt_tokens_now = if resp.prompt_tokens > 0 {

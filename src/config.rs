@@ -11,6 +11,8 @@ pub struct Config {
     pub llm: LlmConfig,
     pub audio: AudioConfig,
     pub voice: VoiceConfig,
+    /// v0.11 automatic per-turn screen context (screenshot sent to the model).
+    pub screen: ScreenConfig,
     pub permissions: PermissionsConfig,
     pub workspace: WorkspaceConfig,
     pub skills: SkillsConfig,
@@ -29,6 +31,7 @@ impl Default for Config {
             llm: LlmConfig::default(),
             audio: AudioConfig::default(),
             voice: VoiceConfig::default(),
+            screen: ScreenConfig::default(),
             permissions: PermissionsConfig::default(),
             workspace: WorkspaceConfig::default(),
             skills: SkillsConfig::default(),
@@ -731,6 +734,38 @@ impl Default for OverlayConfig {
             orb_persist_position: true,
             orb_fps: 60,
             prewarm: true,
+        }
+    }
+}
+
+/// v0.11 automatic per-turn screen context.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenConfig {
+    /// Attach a fresh screenshot to every foreground user turn before the
+    /// first LLM request. Background jobs never capture.
+    pub auto_context: bool,
+    /// Maximum screenshot width; height follows the aspect ratio.
+    pub max_width: u32,
+    /// JPEG quality (40–95).
+    pub jpeg_quality: u8,
+    /// Hide the overlay/orb for this long while capturing (ms).
+    pub hide_overlay_ms: u64,
+    /// Include the mouse pointer in the screenshot.
+    pub include_pointer: bool,
+    /// When the active model has no vision, send OCR text + window title.
+    pub ocr_fallback: bool,
+}
+
+impl Default for ScreenConfig {
+    fn default() -> Self {
+        Self {
+            auto_context: true,
+            max_width: 1280,
+            jpeg_quality: 80,
+            hide_overlay_ms: 400,
+            include_pointer: true,
+            ocr_fallback: true,
         }
     }
 }

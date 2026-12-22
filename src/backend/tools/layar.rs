@@ -105,6 +105,23 @@ pub fn screen_info() -> Result<ScreenInfo, String> {
     })
 }
 
+/// Focused window metadata for prompt context: (title, app_id). Empty fields
+/// are filtered by callers; niri may omit either.
+pub fn focused_window_title() -> Option<(String, String)> {
+    let v = niri_json(&["focused-window"]).ok()?;
+    let title = v
+        .get("title")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    let app_id = v
+        .get("app_id")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    Some((title, app_id))
+}
+
 /// Screenshot cache directory (`~/.cache/xyrion/screenshots`).
 pub fn screenshot_dir() -> PathBuf {
     let base = std::env::var("XDG_CACHE_HOME")
@@ -133,14 +150,30 @@ fn expand_tilde(raw: &str) -> PathBuf {
 }
 
 /// Capture the screen (or focused window) to `path`. Hides the overlay while
-/// capturing when `hide_overlay` is true.
+/// capturing when `hide_overlay` is true (legacy tool path, 1.5 s hide).
 pub fn capture(path: &Path, focused_window: bool, hide_overlay: bool) -> Result<(), String> {
+    capture_with(
+        path,
+        focused_window,
+        if hide_overlay { Some(1500) } else { None },
+        false,
+    )
+}
+
+/// v0.11 capture variant used by automatic screen context: configurable
+/// overlay-hide duration and an optional visible mouse pointer.
+pub fn capture_with(
+    path: &Path,
+    focused_window: bool,
+    hide_overlay_ms: Option<u64>,
+    show_pointer: bool,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
     let _ = std::fs::remove_file(path);
-    if hide_overlay {
-        crate::overlay::suspend(1500);
+    if let Some(ms) = hide_overlay_ms {
+        crate::overlay::suspend(ms);
         std::thread::sleep(Duration::from_millis(110));
     }
     let action = if focused_window {
@@ -149,7 +182,14 @@ pub fn capture(path: &Path, focused_window: bool, hide_overlay: bool) -> Result<
         "screenshot-screen"
     };
     let out = Command::new("niri")
-        .args(["msg", "action", action, "--show-pointer", "false", "--path"])
+        .args([
+            "msg",
+            "action",
+            action,
+            "--show-pointer",
+            if show_pointer { "true" } else { "false" },
+            "--path",
+        ])
         .arg(path)
         .output()
         .map_err(|e| format!("niri screenshot: {e}"))?;

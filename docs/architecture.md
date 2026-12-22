@@ -981,3 +981,37 @@ Details:
 - **Wake verification live evidence (real audio on the laptop):** during the live test, the old 05:44 model fired on Discord/speech audio (scores 0.83–0.97, gate on); strict verification rejected every one (`accepted:false`, `phrase_match:false`), logged `verification` + `saved_false_neg`, and auto-saved clips to `wake-training/hard-negatives/false-20261221-2303*.wav` / `-2306*.wav`. No user message was sent to the LLM/TTS. Early measurements showed 6–12 s verification under heavy build load; verification was then narrowed to the 3 s pre-roll only (command transcript from main STT) and must be re-measured on an idle machine (target ≤ 1.5 s).
 - Pending field work: a real 40-clip 3-distance session + 2 field tests (15 min YouTube/lofi, 10 min own talk, far/near calls, fan) with the new trainer/verifier; old 05:44 model → retrain to obtain far recall + `high_conf_bypass`; live `layar`/`overlay` tool call from the LLM; tray click-through; `xyrion doctor` stale-overlay-socket detail check.
 
+
+---
+
+## 14. v0.11 — to-the-point, thinking off, wake feedback, screen context
+
+### 14.1 Thinking-off enforcement
+
+- `src/backend/llm.rs`: `reasoning_is_off(effort)` is the single source of truth for `"none"|"off"|"disabled"`; `build_request_body`/`build_stream_request_body` send `enable_thinking:false` (and omit `reasoning_effort`) on every request path. `LlmResponse.reasoning_tokens` parses `usage.reasoning_tokens` / `usage.completion_tokens_details.reasoning_tokens` for diagnostics.
+- `src/backend/worker.rs`: when reasoning is off, `accept_reasoning` is false for the streaming callback, `call_reasoning` is forced empty even if a gateway leaks `reasoning_content`, and `turn_thinking` stays empty → `ChatMessage.thinking` is never populated.
+- `src/ui/chat.rs`: `reasoning_off(ctx)` reads the active profile; both the live Thinking preview and historical `Thinking` blocks are hidden when off. Tool step status still renders.
+- `logs/turn.jsonl` records `reasoning_tokens` and `thinking_off` (number/flag only, never text).
+
+### 14.2 Wake feedback (orb from tray)
+
+- `src/overlay.rs::sync_orb`: `wake_listening_active(wake_verifying, state)` returns true for `Listening/Thinking/Executing` while a wake-origin verification is in progress; the orb is shown/mapped to `"listening"` ("Mendengarkan…") instead of being suppressed. Once verification clears `wake_verifying`, the normal `map_state` shows `"thinking"` ("Mikir…").
+- Rejection (`handle_verified_wake_reject`): after the state returns Idle, the worker calls `overlay::hide_orb()` (immediate, bypassing the 6 s auto-hide) and `overlay::toast(...,1200)`; the app toast/Activity remain for the dashboard. `toast` sends a passive one-layer scene (bottom-right) only when the overlay is connected, orb mode is active and no other scene is open; it resets `OverlayState.active` via the normal `closed` event.
+- No LLM/TTS is invoked on rejection; wake after a full Quit is out of scope (listener lives in the running app).
+
+### 14.3 Automatic per-turn screen context
+
+- New `src/backend/screen_context.rs`: `capture_for_turn(shared, cfg) -> ScreenContext { image_data_url, text_context, used_ocr, capture_ms, error }`.
+  - `layar::focused_window_title()` (niri JSON), `layar::screen_info()`, `cursor::cursor_or_none()` build the text context.
+  - `layar::capture_with(path, focused=false, hide_overlay_ms=Some(cfg.screen.hide_overlay_ms), show_pointer)` calls `overlay::suspend(ms)`, waits ~110 ms, runs `niri msg action screenshot-screen --show-pointer true`, and waits for the async file.
+  - If `profile.vision`: decode with `image`, resize to `max_width`, encode JPEG `jpeg_quality`, base64 data URL. If not: OCR (`tesseract -l eng+ind`) + window title; the worker records a one-time Activity notice.
+  - The temporary PNG under `~/.cache/xyrion/screenshots/turn-*.png` is deleted after encoding/OCR on every path.
+- `src/backend/worker.rs`: foreground-only (`!background`) capture before the first LLM request when `cfg.screen.auto_context`; `Worker::build_turn_user_message` prepends `screen_context::prompt_prefix()` and attaches `OutgoingMessage::user_with_image` **on the first request only**; later tool rounds keep the text prefix but not the image (the model may call `layar screenshot` once for verification). Images never enter `history_msgs`/DB.
+- `src/config.rs`: `[screen]` (`auto_context`, `max_width`, `jpeg_quality`, `hide_overlay_ms`, `include_pointer`, `ocr_fallback`) with defaults; `src/ui/settings.rs` adds "Screen context (automatic)" controls under AI/LLM and clamps the draft; i18n keys cover both languages. `SharedState.screen_fallback_notified` gates the one-time OCR fallback notice.
+- `src/backend/mod.rs`/`worker.rs` add `Worker.turn_screen`, `turn_reasoning_tokens`, `turn_kind`; `src/turn_log.rs` appends one JSON line per turn to `logs/turn.jsonl` (5 MB rotation) with timing/tool/screen/reasoning metrics, no content.
+- `src/backend/prompt.rs`: new "DISIPLIN AKSI" section (do only what was asked; one action + one verification; no scroll/read/summarize/extra tabs; search once then ask) and `layar` tool description now says to use it to find a target, not to read/summarize. Caps/limits remain untouched.
+
+### 14.4 Tests / evidence
+
+- Unit/integration: `screen_context` JPEG resize/prompt/log tests; `build_turn_user_message` first-request image/follow-up no-image/no-context tests; worker reasoning-off (enable_thinking false on every request, UI/history empty, turn log flags) and reasoning-on control; prompt discipline presence; screen config defaults + old-config serde default; `wake_listening_active` mapping; `turn_log` write/rotation.
+- Live temp-app test with a local mock LLM: first request contained a JPEG image (`data:image/jpeg;base64…`, ~115 KB raw from a 1920×1080 screenshot) plus `[Konteks layar otomatis …]` (window title, cursor, screen sizes), `enable_thinking=false`; the memory-extraction request also had `enable_thinking=false`; `logs/turn.jsonl` had `screen_attached:true`, `screen_ocr:false`, `thinking_off:true`; the temporary screenshot file was deleted. Debug-build capture took ~8.5 s (debug image decode/encode); the release build measured **~1.49 s** (`screen_capture_ms`) and the real-provider turn completed in 5.8 s with a correct window-title answer.

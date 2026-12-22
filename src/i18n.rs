@@ -564,6 +564,14 @@ dict! {
     "set_max_tool_iterations_hint" => "Click the number to type any value (1–10000; default 12). Runtime honors up to 10000 rounds." | "Klik angkanya untuk mengetik bebas (1–10000; default 12). Runtime memakai sampai 10.000 putaran.",
     "set_request_timeout_hint" => "Click the number to type any value (5–86400 s = 24 hours; default 120). Memory extraction caps at 600 s." | "Klik angkanya untuk mengetik bebas (5–86.400 dtk = 24 jam; default 120). Ekstraksi memori dibatasi 600 dtk.",
     "set_llm_limits_hint" => "Both fields accept free typed input — no tiny slider cap: tool iterations 1–10000, request timeout 5–86400 s (24 h)." | "Kedua kolom menerima ketikan bebas — tanpa batas kecil: iterasi tool 1–10.000, timeout permintaan 5–86.400 dtk (24 jam).",
+    "set_screen_title" => "Screen context (automatic)" | "Konteks layar (otomatis)",
+    "set_screen_auto" => "Screenshot every foreground turn" | "Screenshot setiap turn foreground",
+    "set_screen_auto_hint" => "Captured before the first LLM request; the overlay/orb is hidden ~0.4 s. The image is sent to the active LLM provider, never stored in the DB or chat history." | "Diambil sebelum request LLM pertama; overlay/orb disembunyikan ~0,4 dtk. Gambar dikirim ke provider LLM aktif, tidak pernah disimpan ke DB atau riwayat chat.",
+    "set_screen_width" => "Max width (px)" | "Lebar maks (px)",
+    "set_screen_quality" => "JPEG quality" | "Kualitas JPEG",
+    "set_screen_pointer" => "Include mouse pointer" | "Sertakan pointer mouse",
+    "set_screen_ocr" => "OCR fallback when the model has no vision" | "Fallback OCR saat model tanpa vision",
+    "set_screen_hint" => "Foreground turns only (text, voice, wake). Background jobs never capture. With vision=false the screenshot is replaced by OCR text + window title." | "Hanya turn foreground (teks, voice, wake). Job latar tidak memotret. Saat vision=false, screenshot diganti teks OCR + judul window.",
     "set_temperature_hint" => "0.0 = focused · 1.0 = creative" | "0.0 = fokus · 1.0 = kreatif",
 
     // ── Settings: voice ───────────────────────────────────────────────────

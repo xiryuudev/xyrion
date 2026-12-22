@@ -792,9 +792,12 @@ pub struct SharedState {
     /// Pending one-shot request for the wake listener ring buffer (CLI/UI).
     pub wake_save_request: Option<WakeSaveRequest>,
     /// True while a wake-origin turn is being recorded/verified (W4). The orb
-    /// overlay stays hidden until verification accepts, so false triggers from
-    /// media/ambient audio never flash the orb.
+    /// shows "listening" during this phase so the user knows Xyrion woke up;
+    /// the worker hides it immediately when verification rejects.
     pub wake_verifying: bool,
+    /// One-time notice when automatic screen context fell back to OCR because
+    /// the active profile has no vision support.
+    pub screen_fallback_notified: bool,
     /// Overlay/orb live state (O1–O13).
     pub overlay: OverlayState,
     /// While `Some(t)` with `t > now`, the custom personal wake model is
@@ -852,6 +855,7 @@ impl SharedState {
             wake_train: WakeTrainState::default(),
             wake_save_request: None,
             wake_verifying: false,
+            screen_fallback_notified: false,
             overlay: OverlayState::default(),
             wake_custom_suppressed_until: None,
             wake_paused_until: None,

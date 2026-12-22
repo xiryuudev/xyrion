@@ -65,6 +65,10 @@ fn test_config(port: u16) -> Config {
     cfg.jobs.ask_timeout_s = 900;
     // Keep tests offline: no GitHub update check on worker startup.
     cfg.updates.auto_check = false;
+    // Deterministic tests: no automatic screen capture (needs niri/X11 screen
+    // and would add a context prefix to every mock turn); screen-context
+    // helpers are tested separately and live-verified in acceptance.
+    cfg.screen.auto_context = false;
     // Deterministic tests: `tampilkan` media goes to egui artifact windows
     // instead of spawning the real Quickshell overlay (overlay routing is
     // covered by unit tests in src/overlay.rs + scripts/overlay_smoke.py).
@@ -4266,4 +4270,189 @@ fn worker_baca_file_image_without_vision_returns_metadata_only() {
         "detail harus menjelaskan vision=false: {detail}"
     );
     shutdown(&tx, &root);
+}
+
+// ── v0.11: thinking-off, screen context, prompt discipline ──────────────────
+
+#[test]
+fn worker_reasoning_off_suppresses_reasoning_and_sends_enable_thinking_false() {
+    use std::sync::Mutex;
+
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    let server = MockServer::start(move |req| {
+        seen2.lock().unwrap().push(req.clone());
+        mock_final_with_reasoning(
+            "{\"speech\":\"Halo.\",\"display\":\"Halo.\",\"lang\":\"id\",\"show\":false}",
+            "RAHASIA-REASONING-YANG-TIDAK-BOLEH-TAMPIL",
+        )
+    });
+    let (paths, root) = temp_paths("reasoning-off");
+    let mut cfg = test_config(server.port);
+    cfg.llm.profiles[0].reasoning_effort = "none".into();
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+
+    assert!(
+        send_and_wait(&shared, &tx, "halo", 2),
+        "turn reasoning-off gagal"
+    );
+    let (conv, thinking) = with_shared(&shared, |s| (s.conversation.clone(), s.thinking.clone()));
+    let last = conv.last().expect("assistant message");
+    assert_eq!(last.role, ChatRole::Assistant);
+    assert!(
+        last.thinking.is_none(),
+        "reasoning tidak boleh masuk history saat off: {:?}",
+        last.thinking
+    );
+    assert!(
+        thinking.text.trim().is_empty(),
+        "live thinking harus kosong saat off: {:?}",
+        thinking.text
+    );
+    assert!(!thinking.active, "thinking.active harus false setelah turn");
+
+    let reqs = seen.lock().unwrap();
+    assert!(!reqs.is_empty(), "tidak ada request LLM");
+    for req in reqs.iter() {
+        assert_eq!(
+            req.get("enable_thinking").and_then(|v| v.as_bool()),
+            Some(false),
+            "setiap request (termasuk tool round) wajib enable_thinking=false"
+        );
+        assert!(
+            req.get("reasoning_effort").is_none(),
+            "effort none tidak boleh mengirim reasoning_effort"
+        );
+    }
+    // Turn diagnostic log records the off flag and no reasoning tokens.
+    let log = fs::read_to_string(paths.data_dir.join("logs/turn.jsonl")).unwrap_or_default();
+    let event: Value = serde_json::from_str(log.lines().last().expect("turn log line")).unwrap();
+    assert_eq!(event["thinking_off"], true);
+    assert_eq!(event["reasoning_tokens"], 0);
+    assert_eq!(event["tool_calls"], 0);
+    assert_eq!(event["kind"], "user");
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn worker_reasoning_on_still_keeps_thinking() {
+    let server = MockServer::start(|_| {
+        mock_final_with_reasoning(
+            "{\"speech\":\"Halo.\",\"display\":\"Halo.\",\"lang\":\"id\"}",
+            "Mikir sebentar.",
+        )
+    });
+    let (paths, root) = temp_paths("reasoning-on");
+    let cfg = test_config(server.port);
+    let shared = new_shared(cfg.clone());
+    let tx = crate::backend::spawn(shared.clone(), paths.clone());
+    assert!(
+        wait_until(&shared, Duration::from_secs(15), |s| {
+            s.state == AssistantState::Idle && !s.skills.is_empty()
+        }),
+        "worker tidak siap"
+    );
+    assert!(send_and_wait(&shared, &tx, "halo", 2), "turn gagal");
+    let conv = with_shared(&shared, |s| s.conversation.clone());
+    assert_eq!(
+        conv.last().and_then(|m| m.thinking.as_deref()),
+        Some("Mikir sebentar.")
+    );
+    shutdown(&tx, &root);
+}
+
+#[test]
+fn screen_context_user_message_attaches_image_on_first_request_only() {
+    use crate::backend::screen_context::ScreenContext;
+    use crate::backend::Worker;
+
+    let ctx = ScreenContext {
+        image_data_url: Some("data:image/jpeg;base64,AAAA".into()),
+        text_context: "Window aktif: WhatsApp (app: whatsapp)".into(),
+        used_ocr: false,
+        capture_ms: 42,
+        error: None,
+    };
+    let first = Worker::build_turn_user_message("buka chat Hafiz Simpati", Some(&ctx), true);
+    let text_part = first
+        .content
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|p| p.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+    assert!(text_part.starts_with("buka chat Hafiz Simpati"));
+    assert!(text_part.contains("Konteks layar otomatis"));
+    assert!(text_part.contains("Window aktif: WhatsApp"));
+    assert!(
+        text_part.contains("Jangan membaca/meringkas isi layar"),
+        "prompt prefix harus memuat aturan disiplin"
+    );
+    let image = first
+        .content
+        .as_array()
+        .and_then(|a| a.get(1))
+        .and_then(|p| p.get("image_url"))
+        .and_then(|i| i.get("url"))
+        .and_then(|u| u.as_str());
+    assert_eq!(image, Some("data:image/jpeg;base64,AAAA"));
+
+    // Later tool rounds keep the text context but must not resend the image.
+    let later = Worker::build_turn_user_message("buka chat Hafiz Simpati", Some(&ctx), false);
+    assert!(
+        later.content.is_string(),
+        "round lanjutan tidak boleh bawa gambar"
+    );
+    assert!(later
+        .content
+        .as_str()
+        .unwrap_or("")
+        .contains("Konteks layar otomatis"));
+
+    // No screen context → plain user message, no prefix.
+    let plain = Worker::build_turn_user_message("halo", None, true);
+    assert_eq!(plain.content, json!("halo"));
+}
+
+#[test]
+fn prompt_contains_v011_action_discipline_and_screen_rule() {
+    let cfg = Config::default();
+    let p = crate::backend::prompt::build_system_prompt(&cfg, &[], &[], &[], false);
+    assert!(p.contains("DISIPLIN AKSI"), "section disiplin hilang");
+    assert!(
+        p.contains("Jangan menambah aksi"),
+        "aturan aksi sekalian hilang"
+    );
+    assert!(
+        p.contains("DILARANG tanpa diminta eksplisit"),
+        "larangan scroll/baca hilang"
+    );
+    assert!(p.contains("satu") && p.contains("screenshot verifikasi"));
+    assert!(
+        p.contains("Konteks layar otomatis"),
+        "aturan konteks layar hilang"
+    );
+    assert!(p.contains("tanya user"), "fallback target tidak ada hilang");
+}
+
+#[test]
+fn screen_config_defaults_and_clamps_roundtrip() {
+    let cfg = Config::default();
+    assert!(cfg.screen.auto_context);
+    assert_eq!(cfg.screen.max_width, 1280);
+    assert_eq!(cfg.screen.jpeg_quality, 80);
+    assert_eq!(cfg.screen.hide_overlay_ms, 400);
+    assert!(cfg.screen.include_pointer);
+    assert!(cfg.screen.ocr_fallback);
+    // Serde default keeps old configs working (no [screen] table).
+    let parsed: Config = toml::from_str("[ui]\nwindow_mode = \"orb\"\n").expect("parse");
+    assert!(parsed.screen.auto_context);
+    assert_eq!(parsed.screen.max_width, 1280);
 }

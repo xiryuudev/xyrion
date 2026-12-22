@@ -8,6 +8,7 @@ pub mod llm;
 pub mod mcp;
 pub mod models;
 pub mod prompt;
+pub mod screen_context;
 pub mod skills;
 pub mod update;
 
@@ -187,6 +188,13 @@ pub(crate) struct Worker {
     /// on an image or scanned PDF). Drained after each tool call and attached
     /// to the next model request, never shared across turns.
     pub(crate) pending_images: Vec<llm::VisionAttachment>,
+    /// v0.11 turn diagnostics: screen fields captured for the current turn
+    /// (`logs/turn.jsonl`) and cumulative provider reasoning tokens.
+    pub(crate) turn_screen: serde_json::Value,
+    pub(crate) turn_reasoning_tokens: u64,
+    /// Hint for `logs/turn.jsonl`: "user" | "voice" | "wake" (set by the
+    /// intake path just before `handle_user_text`/`run_turn`).
+    pub(crate) turn_kind: &'static str,
     /// True while a foreground scheduled `ask` job is running: the question is
     /// spoken once and `tanya_user`/`minta_input` wait at most
     /// `scheduled_ask_timeout` (None = wait indefinitely).

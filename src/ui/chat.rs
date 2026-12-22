@@ -189,6 +189,17 @@ fn bubble(
         });
 }
 
+/// True when the active profile explicitly disables model reasoning. In that
+/// mode the UI must not render live or historical "Thinking" blocks even if a
+/// gateway misbehaves and leaks `reasoning_content`.
+fn reasoning_off(ctx: &Ctx) -> bool {
+    ctx.snap
+        .config
+        .active_profile()
+        .map(|p| crate::backend::llm::reasoning_is_off(&p.reasoning_effort))
+        .unwrap_or(false)
+}
+
 fn message(
     ui: &mut Ui,
     ctx: &Ctx,
@@ -291,38 +302,41 @@ fn message(
             }
 
             // Model thinking/reasoning (in-memory only, collapsed by default).
-            if let Some(thinking) = msg.thinking.as_deref().filter(|t| !t.trim().is_empty()) {
-                ui.add_space(2.0);
-                let max_w = (ui.available_width() * 0.82).clamp(200.0, 720.0);
-                ui.scope(|ui| {
-                    ui.set_max_width(max_w);
-                    egui::CollapsingHeader::new(
-                        RichText::new("Thinking")
-                            .size(11.0)
-                            .italics()
-                            .color(theme.muted),
-                    )
-                    .id_salt(("chat_thinking", msg.id))
-                    .default_open(false)
-                    .show_background(false)
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt(("chat_thinking_scroll", msg.id))
-                            .max_height(180.0)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(thinking)
-                                            .size(11.0)
-                                            .monospace()
-                                            .color(theme.muted),
-                                    )
-                                    .wrap_mode(TextWrapMode::Wrap)
-                                    .selectable(true),
-                                );
-                            });
+            // Hidden entirely when the user explicitly turned reasoning off.
+            if !reasoning_off(ctx) {
+                if let Some(thinking) = msg.thinking.as_deref().filter(|t| !t.trim().is_empty()) {
+                    ui.add_space(2.0);
+                    let max_w = (ui.available_width() * 0.82).clamp(200.0, 720.0);
+                    ui.scope(|ui| {
+                        ui.set_max_width(max_w);
+                        egui::CollapsingHeader::new(
+                            RichText::new("Thinking")
+                                .size(11.0)
+                                .italics()
+                                .color(theme.muted),
+                        )
+                        .id_salt(("chat_thinking", msg.id))
+                        .default_open(false)
+                        .show_background(false)
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt(("chat_thinking_scroll", msg.id))
+                                .max_height(180.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(thinking)
+                                                .size(11.0)
+                                                .monospace()
+                                                .color(theme.muted),
+                                        )
+                                        .wrap_mode(TextWrapMode::Wrap)
+                                        .selectable(true),
+                                    );
+                                });
+                        });
                     });
-                });
+                }
             }
 
             // Collapsible step summary: "3 steps: a → b → c".
@@ -650,7 +664,10 @@ pub fn show(
                 }
                 // Live thinking preview while the model reasons (hidden while
                 // waiting for user input so the input panel is the focus).
-                if snap.thinking.active && snap.state != AssistantState::AwaitingInput {
+                if snap.thinking.active
+                    && !reasoning_off(ctx)
+                    && snap.state != AssistantState::AwaitingInput
+                {
                     let elapsed = snap
                         .thinking
                         .started

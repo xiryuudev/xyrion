@@ -141,6 +141,9 @@ pub struct LlmResponse {
     pub tool_calls: Vec<ToolCall>,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// Reasoning tokens reported by the provider (0 when thinking is off).
+    /// Used only for diagnostics/logging; never displayed as thinking.
+    pub reasoning_tokens: u64,
     pub model: String,
     pub finish_reason: String,
 }
@@ -195,11 +198,15 @@ fn reasoning_effort_value(profile: &LlmProfile) -> Option<&str> {
 /// still return `reasoning_content` / reasoning tokens. They honor
 /// `enable_thinking: false` instead (verified for both blocking and SSE
 /// streaming requests, including tool calls).
-fn thinking_disabled(effort: &str) -> bool {
+pub fn reasoning_is_off(effort: &str) -> bool {
     matches!(
         effort.to_ascii_lowercase().as_str(),
         "none" | "off" | "disabled"
     )
+}
+
+fn thinking_disabled(effort: &str) -> bool {
+    reasoning_is_off(effort)
 }
 
 /// Build the (blocking) Chat Completions request body. Tools are included only
@@ -384,6 +391,12 @@ pub fn parse_response(body: &Value) -> Result<LlmResponse, String> {
     let usage = body.get("usage").cloned().unwrap_or(Value::Null);
     let prompt_tokens = usage_u64(&usage, &["prompt_tokens", "input_tokens"]);
     let completion_tokens = usage_u64(&usage, &["completion_tokens", "output_tokens"]);
+    let reasoning_tokens = usage_u64(&usage, &["reasoning_tokens"]).max(
+        usage
+            .get("completion_tokens_details")
+            .map(|d| usage_u64(d, &["reasoning_tokens"]))
+            .unwrap_or(0),
+    );
     let model = body
         .get("model")
         .and_then(|v| v.as_str())
@@ -400,6 +413,7 @@ pub fn parse_response(body: &Value) -> Result<LlmResponse, String> {
         tool_calls,
         prompt_tokens,
         completion_tokens,
+        reasoning_tokens,
         model,
         finish_reason,
     })
@@ -534,14 +548,28 @@ struct PartialToolCall {
     arguments: String,
 }
 
-fn apply_usage(usage: &Value, prompt_tokens: &mut u64, completion_tokens: &mut u64) {
+fn apply_usage(
+    usage: &Value,
+    prompt_tokens: &mut u64,
+    completion_tokens: &mut u64,
+    reasoning_tokens: &mut u64,
+) {
     let p = usage_u64(usage, &["prompt_tokens", "input_tokens"]);
     let c = usage_u64(usage, &["completion_tokens", "output_tokens"]);
+    let r = usage_u64(usage, &["reasoning_tokens"]).max(
+        usage
+            .get("completion_tokens_details")
+            .map(|d| usage_u64(d, &["reasoning_tokens"]))
+            .unwrap_or(0),
+    );
     if p > 0 {
         *prompt_tokens = p;
     }
     if c > 0 {
         *completion_tokens = c;
+    }
+    if r > 0 {
+        *reasoning_tokens = r;
     }
 }
 
@@ -559,6 +587,7 @@ fn parse_sse_stream<R: Read>(
     let mut tool_calls: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
     let mut prompt_tokens = 0u64;
     let mut completion_tokens = 0u64;
+    let mut reasoning_tokens = 0u64;
     let mut model = String::new();
     let mut finish_reason = String::new();
     let mut saw_choice = false;
@@ -603,7 +632,12 @@ fn parse_sse_stream<R: Read>(
         }
         if let Some(usage) = chunk.get("usage") {
             if usage.is_object() {
-                apply_usage(usage, &mut prompt_tokens, &mut completion_tokens);
+                apply_usage(
+                    usage,
+                    &mut prompt_tokens,
+                    &mut completion_tokens,
+                    &mut reasoning_tokens,
+                );
             }
         }
         if model.is_empty() {
@@ -711,6 +745,7 @@ fn parse_sse_stream<R: Read>(
         tool_calls: calls,
         prompt_tokens,
         completion_tokens,
+        reasoning_tokens,
         model,
         finish_reason,
     })

@@ -63,8 +63,56 @@ What that means in practice:
 | Browser automation | Requires the `bladebro` MCP server on your `PATH` (or `~/.cargo/bin`, `~/.local/bin`). Without it, `browser_*` tools are simply not offered. |
 | Web tools | `web_search` and `web_fetch` work through `donsetch` when present, with built-in fallbacks: search tries DuckDuckGo (HTML, then Lite) and Bing RSS, fetch does a direct GET + HTML strip. `web_crawl` needs `donsetch`. |
 | MCP servers | `donsetch` and `bladebro` are configured by default but **not installed by `install.sh`**; they are separate, optional tools. `xyrion selftest` reports each enabled server's binary as `PASS` or `SKIP` (missing ones are a warning, never a failure); web search/fetch still work via the built-in fallback and browser tools are simply absent. |
+| Screen context | v0.11: automatic screenshot before every foreground turn (full screen, pointer, 1280×720 JPEG q80, sent to the active provider, never stored in DB/history); OCR fallback when the model has no vision; toggle in Settings → AI/LLM. |
 | Settings | Everything is editable in-app and saved to `~/.config/xyrion/config.toml` without restarting (tray/window-mode settings apply on the next launch). No onboarding wizard yet. |
 | Approval prompts | Modal with Approve/Reject (Enter/Esc). Voice confirmation is not supported. Background jobs (`inbox`/`notify`/`routine`) cannot prompt and fail confirm-required tool calls; foreground scheduled `chat`/`ask` turns behave like user turns and can show the modal. |
+
+---
+
+### v0.11 — to-the-point, thinking off, wake feedback, screen context
+
+**Disiplin aksi (prompt-only, tanpa cap/guard baru)**
+- `max_tool_iterations` and `request_timeout_s` are **unchanged** (the user's 999/1000 are honored). v0.11 adds an explicit action contract to the system prompt instead of a hard guard/timeout:
+  - For UI commands (open/focus/click/type/find/show): screenshot (auto-attached) + one `layar find`/OCR + **one** click/focus/type + **one** verification screenshot, then stop.
+  - No scrolling, reading contents, summarizing, opening other tabs/apps, or "sekalian" actions unless the user explicitly asks.
+  - If the target is not visible: search once; if still missing, ask the user instead of scrolling/guessing.
+  - Long analysis/research turns may still use many steps.
+- If the prompt-only policy fails the acceptance tests, the plan says to stop and report evidence — no hidden guard is added.
+
+**Thinking off (no model switch)**
+- `reasoning_effort = "none"` sends `enable_thinking: false` on **every** LLM request path (blocking/streaming, tool rounds, background/memory calls). Provider was probed: this yields `reasoning_tokens = 0`.
+- The UI and chat history never render/store reasoning when off (live Thinking block and historical `Thinking` blocks hidden); only compact tool/step status is shown.
+- `logs/turn.jsonl` records `reasoning_tokens` and `thinking_off` per turn for measurement.
+
+**Wake feedback from tray**
+- Orb now appears **immediately** as "Mendengarkan…" when a wake phrase is detected (no more silence until the AI starts thinking); after verification accepts it transitions to "Mikir…".
+- False trigger/rejection: orb hides within ≤1 s and a 1.2 s overlay toast says "Bukan panggilan — diabaikan" (also written to Activity/log). No LLM/TTS is called.
+- Wake only works while the app is running in the tray; a fully quit app has no listener (background service is out of scope).
+
+**Automatic screen context (every foreground turn)**
+- Before the first LLM request of every **foreground** user turn (text, voice, wake/hotkey), Xyrion captures the main screen once. Background jobs never capture.
+- The overlay/orb is hidden for `screen.hide_overlay_ms` (default 400 ms) during capture; full screen, mouse pointer visible, downscaled to ~1280×720 JPEG q80 and sent to the active provider. The temporary PNG is deleted after encoding and **never stored in the DB or chat history**.
+- The first request gets the image plus a short `[Konteks layar otomatis …]` block (screen size, active window title/app, cursor position, and the instruction to use it only to understand the target). Later tool rounds keep the text context and may use one `layar screenshot` for verification.
+- If the active profile has `vision = false`, the screenshot is replaced by OCR text + window title (one-time Activity notice).
+- Settings → AI/LLM has a "Screen context (automatic)" section: enable/disable, max width, JPEG quality, include pointer, OCR fallback. Config:
+```toml
+[screen]
+auto_context = true
+max_width = 1280
+jpeg_quality = 80
+hide_overlay_ms = 400
+include_pointer = true
+ocr_fallback = true
+```
+
+**Diagnostics**
+- `~/.local/share/xyrion/logs/turn.jsonl`: one line per LLM turn with `kind` (user/voice/wake/background), duration, tool calls/names, `reasoning_tokens`, `thinking_off`, `screen_attached`, `screen_capture_ms`, `screen_ocr`, `screen_error`, state at return. No conversation or image content.
+
+**Known limits / honest notes**
+- The screenshot goes to the cloud LLM provider; the screen may contain private content. The toggle and warning are in Settings; screenshots are not kept locally.
+- Capture adds ~1.5 s in a release build on the dev laptop (screen capture + niri + JPEG encode); the orb flickers briefly while hidden. This is measured in `logs/turn.jsonl` (`screen_capture_ms`) and can be tuned via `[screen] hide_overlay_ms`/`max_width`/`jpeg_quality`.
+- Prompt-only discipline is not a hard guarantee; acceptance is measured with `logs/turn.jsonl` and manual UI tests. If the model still over-explores, the next step requires an explicit user decision.
+- `window_mode = "compact"`/`"full"` remain fallbacks; wake feedback is orb-only. Background service after Quit is not included.
 
 ---
 

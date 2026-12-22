@@ -590,7 +590,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
 
     v.push(ToolDef::new(
         "layar",
-        "Lihat layar & jendela secara native. action: `info` (ukuran logis, kursor, output, window fokus, status overlay), `windows` (daftar window niri: app_id/title/workspace/fokus/floating/ukuran), `screenshot` (simpan PNG ke cache & lampirkan ke model bila vision; window=true untuk window fokus; overlay disembunyikan saat capture), `ocr` (OCR layar/window/path → baris teks + bbox logis), `find` (cari teks di layar via OCR → bbox + skor). Koordinat overlay selalu piksel logis (mis. 1536x864).",
+        "Lihat layar & jendela secara native. action: `info` (ukuran logis, kursor, output, window fokus, status overlay), `windows` (daftar window niri: app_id/title/workspace/fokus/floating/ukuran), `screenshot` (simpan PNG ke cache & lampirkan ke model bila vision; window=true untuk window fokus; overlay disembunyikan saat capture), `ocr` (OCR layar/window/path → baris teks + bbox logis), `find` (cari teks di layar via OCR → bbox + skor). Koordinat overlay selalu piksel logis (mis. 1536x864). Gunakan untuk MENEMUKAN target aksi; jangan membaca/menyimpulkan isi layar atau scroll kecuali user meminta eksplisit.",
         json!({
             "type": "object",
             "properties": {
