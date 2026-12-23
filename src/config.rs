@@ -351,9 +351,10 @@ impl Default for AudioConfig {
 #[serde(default)]
 pub struct VoiceConfig {
     pub enabled: bool,
-    /// STT provider: "auto" (Gemini Transcribe 1 → Groq Whisper → local
-    /// Whisper, depending on which keys are present), "gemini", "groq", or
-    /// "local" (whisper-rs only).
+    /// Primary STT provider: "auto" / "groq" (default) / "gemini" / "local".
+    /// v0.13: `auto` and the default prefer Groq Whisper (fast), then Gemini
+    /// Transcribe 1, then local Whisper; explicit providers try the other
+    /// cloud provider first when available, then local.
     pub stt_provider: String,
     /// Google AI Studio API key for Gemini Transcribe 1. Empty = env
     /// GEMINI_API_KEY / GOOGLE_API_KEY. Stored mode 0600 when saved.
@@ -364,6 +365,14 @@ pub struct VoiceConfig {
     pub stt_groq_api_key: String,
     /// Groq Whisper model (empty = whisper-large-v3).
     pub stt_groq_model: String,
+    /// v0.13 Gemini Live streaming STT (`gemini-transcribe-live-1`):
+    /// "auto" (default; on when a Gemini key is present), "on", or "off".
+    pub stt_live: String,
+    /// v0.13 wake pre-roll verification via cloud: "always" (default; Live
+    /// final or batch Groq/Gemini), "auto" (local first, cloud if slow), or
+    /// "off" (local only). Sending pre-roll audio shares the wake phrase with
+    /// the configured cloud provider.
+    pub wake_verify_cloud: String,
     /// Custom vocabulary for cloud STT (Gemini custom_vocabulary up to 1000
     /// terms; appended to the Groq prompt), e.g. course codes and names.
     pub stt_vocabulary: Vec<String>,
@@ -393,11 +402,13 @@ impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            stt_provider: "auto".into(),
+            stt_provider: "groq".into(),
             stt_gemini_api_key: String::new(),
             stt_gemini_model: "gemini-transcribe-1".into(),
             stt_groq_api_key: String::new(),
             stt_groq_model: "whisper-large-v3".into(),
+            stt_live: "auto".into(),
+            wake_verify_cloud: "always".into(),
             stt_vocabulary: Vec::new(),
             stt_model: String::new(),
             stt_language: "auto".into(),
@@ -1004,7 +1015,9 @@ mod tests {
 
         // Cloud STT / trained wake defaults.
         let v = VoiceConfig::default();
-        assert_eq!(v.stt_provider, "auto");
+        assert_eq!(v.stt_provider, "groq");
+        assert_eq!(v.stt_live, "auto");
+        assert_eq!(v.wake_verify_cloud, "always");
         assert_eq!(v.stt_language, "auto");
         assert_eq!(v.stt_gemini_model, "gemini-transcribe-1");
         assert_eq!(v.stt_groq_model, "whisper-large-v3");

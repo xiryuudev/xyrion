@@ -14,6 +14,7 @@ pub mod schedule;
 pub mod selftest;
 pub mod state;
 pub mod stt;
+pub mod stt_live;
 pub mod turn_log;
 pub mod ui;
 pub mod voice;

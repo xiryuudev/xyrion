@@ -86,6 +86,18 @@ impl ToolOutcome {
     }
 }
 
+/// v0.13: append a deterministic stop-verification reminder to successful
+/// overlay/tampilkan results. Prompt discipline is the primary fix; this makes
+/// the tool result itself unambiguous without adding any tool cap/guard.
+fn overlay_stop_hint(mut outcome: ToolOutcome) -> ToolOutcome {
+    if outcome.ok {
+        outcome.content.push_str(
+            "\n\nCatatan: operasi tampil sukses — hasil ini adalah bukti. JANGAN mengambil screenshot untuk verifikasi (layar screenshot menyembunyikan overlay/orb ~1,5 dtk); jangan mengulang overlay atau menggerakkan kursor untuk memastikan. Berhenti dan jawab singkat. Jika user minta cek overlay, gunakan `overlay status`/`layar info`.",
+        );
+    }
+    outcome
+}
+
 /// All backend builtin tool names (used to avoid collisions with MCP tool names).
 pub(crate) fn is_builtin_name(name: &str) -> bool {
     matches!(
@@ -590,7 +602,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
 
     v.push(ToolDef::new(
         "layar",
-        "Lihat layar & jendela secara native. action: `info` (ukuran logis, kursor, output, window fokus, status overlay), `windows` (daftar window niri: app_id/title/workspace/fokus/floating/ukuran), `screenshot` (simpan PNG ke cache & lampirkan ke model bila vision; window=true untuk window fokus; overlay disembunyikan saat capture), `ocr` (OCR layar/window/path → baris teks + bbox logis), `find` (cari teks di layar via OCR → bbox + skor). Koordinat overlay selalu piksel logis (mis. 1536x864). Gunakan untuk MENEMUKAN target aksi; jangan membaca/menyimpulkan isi layar atau scroll kecuali user meminta eksplisit.",
+        "Lihat layar & jendela secara native. action: `info` (ukuran logis, kursor, output, window fokus, status overlay), `windows` (daftar window niri: app_id/title/workspace/fokus/floating/ukuran), `screenshot` (simpan PNG ke cache & lampirkan ke model bila vision; window=true untuk window fokus; overlay + orb disembunyikan ~1,5 dtk saat capture — JANGAN dipakai memverifikasi overlay; pakai `overlay status`/`layar info`), `ocr` (OCR layar/window/path → baris teks + bbox logis), `find` (cari teks di layar via OCR → bbox + skor). Koordinat overlay selalu piksel logis (mis. 1536x864). Gunakan untuk MENEMUKAN target aksi; jangan membaca/menyimpulkan isi layar atau scroll kecuali user meminta eksplisit.",
         json!({
             "type": "object",
             "properties": {
@@ -619,7 +631,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
 
     v.push(ToolDef::new(
         "overlay",
-        "Tampilkan konten di overlay layar penuh (Quickshell layer-shell, koordinat piksel logis). Pakai untuk gambar/galeri/slide (interactive), dokumen PDF/Office/Markdown/teks sebagai slide halaman (action `document` dengan `path` atau `content` Markdown), menunjuk (pointer), menyorot (highlight), coret-coret/ink (draw), teks/HUD (text/hud), atau membersihkan (clear). `anchor` bisa `{text:'…'}` (dicari via OCR), `{region:[x,y,w,h]}`, `{window:true}`, atau koordinat `x`+`y`. Untuk menunjuk lalu mengklik, set `move_cursor:true` (menggerakkan kursor nyata via absptr). Dokumen non-gambar (PDF/Office/Markdown/teks) tampil sebagai slide halaman; audio/video tetap `tampilkan` (jendela/player).",
+        "Tampilkan konten di overlay layar penuh (Quickshell layer-shell, koordinat piksel logis). Pakai untuk gambar/galeri/slide (interactive), dokumen PDF/Office/Markdown/teks sebagai slide halaman (action `document` dengan `path` atau `content` Markdown), menunjuk (pointer), menyorot (highlight), coret-coret/ink (draw), teks/HUD (text/hud), atau membersihkan (clear). `anchor` bisa `{text:'…'}` (dicari via OCR), `{region:[x,y,w,h]}`, `{window:true}`, atau koordinat `x`+`y`. Untuk menunjuk lalu mengklik, set `move_cursor:true` (menggerakkan kursor nyata via absptr). Dokumen non-gambar (PDF/Office/Markdown/teks) tampil sebagai slide halaman; audio/video tetap `tampilkan` (jendela/player). Setelah sukses, BERHENTI — hasil tool adalah bukti; jangan screenshot untuk verifikasi (screenshot menyembunyikan overlay).",
         json!({
             "type": "object",
             "properties": {
@@ -1009,9 +1021,22 @@ impl Worker {
             "buat_skill" => self.tool_buat_skill(&cfg, &args),
             "update_skill" => self.tool_update_skill(&cfg, &args),
             "test_skill" => self.tool_test_skill(&cfg, &args),
-            "tampilkan" => self.tool_tampilkan(&cfg, &args),
+            "tampilkan" => overlay_stop_hint(self.tool_tampilkan(&cfg, &args)),
             "layar" => self.tool_layar(&cfg, &args),
-            "overlay" => self.tool_overlay(&cfg, &args),
+            "overlay" => {
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("status")
+                    .trim()
+                    .to_ascii_lowercase();
+                let out = self.tool_overlay(&cfg, &args);
+                if matches!(action.as_str(), "status" | "clear") {
+                    out
+                } else {
+                    overlay_stop_hint(out)
+                }
+            }
             "inbox" => self.tool_inbox(&cfg, &args),
             "minta_input" => self.tool_minta_input(&cfg, &args),
             "tanya_user" => self.tool_tanya_user(&cfg, &args),

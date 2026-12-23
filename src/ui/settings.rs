@@ -259,6 +259,26 @@ impl SettingsUi {
             "local" => "local".into(),
             _ => "auto".into(),
         };
+        // v0.13 Gemini Live streaming: auto = on when a Gemini key is present,
+        // anything unknown falls back to auto so Live never gets stuck on.
+        d.voice.stt_live = match d.voice.stt_live.trim().to_ascii_lowercase().as_str() {
+            "on" => "on".into(),
+            "off" => "off".into(),
+            _ => "auto".into(),
+        };
+        // v0.13 cloud wake verification: always (default) / auto / off;
+        // unknown or blank values keep the recommended "always".
+        d.voice.wake_verify_cloud = match d
+            .voice
+            .wake_verify_cloud
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "auto" => "auto".into(),
+            "off" => "off".into(),
+            _ => "always".into(),
+        };
         d.voice.stt_gemini_api_key = d.voice.stt_gemini_api_key.trim().to_string();
         d.voice.stt_groq_api_key = d.voice.stt_groq_api_key.trim().to_string();
         d.voice.stt_gemini_model = d.voice.stt_gemini_model.trim().to_string();
@@ -2034,7 +2054,7 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             ui.add_space(10.0);
             subhead(ui, theme, ctx.t("set_voice_stt_section"));
             grid("set_voice_grid").show(ui, |ui| {
-                // ── Cloud STT engine (Gemini → Groq → local) ─────────────
+                // ── Primary cloud STT (auto: Groq → Gemini → local) ──────
                 widgets::form_label(
                     ui,
                     theme,
@@ -2051,8 +2071,8 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 widgets::combo(ui, theme, "set_stt_engine", 300.0, provider_label, |ui| {
                     for (value, key) in [
                         ("auto", "set_stt_engine_auto"),
-                        ("gemini", "set_stt_engine_gemini"),
                         ("groq", "set_stt_engine_groq"),
+                        ("gemini", "set_stt_engine_gemini"),
                         ("local", "set_stt_engine_local"),
                     ] {
                         ui.selectable_value(
@@ -2062,6 +2082,69 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                         );
                     }
                 });
+                ui.end_row();
+
+                // ── Gemini Live streaming (v0.13) ────────────────────────
+                widgets::form_label(ui, theme, ctx.t("set_stt_live"), ctx.t("set_stt_live_hint"));
+                let live = state.draft.voice.stt_live.trim().to_ascii_lowercase();
+                let live_label = match live.as_str() {
+                    "on" => ctx.t("set_stt_live_on"),
+                    "off" => ctx.t("set_stt_live_off"),
+                    _ => ctx.t("set_stt_live_auto"),
+                };
+                widgets::combo(ui, theme, "set_stt_live", 300.0, live_label, |ui| {
+                    for (value, key) in [
+                        ("auto", "set_stt_live_auto"),
+                        ("on", "set_stt_live_on"),
+                        ("off", "set_stt_live_off"),
+                    ] {
+                        ui.selectable_value(
+                            &mut state.draft.voice.stt_live,
+                            value.to_string(),
+                            RichText::new(ctx.t(key)).size(12.5).color(theme.text),
+                        );
+                    }
+                });
+                ui.end_row();
+
+                // ── Wake pre-roll verification via cloud (v0.13) ─────────
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_wake_verify_cloud"),
+                    ctx.t("set_wake_verify_cloud_hint"),
+                );
+                let wake_cloud = state
+                    .draft
+                    .voice
+                    .wake_verify_cloud
+                    .trim()
+                    .to_ascii_lowercase();
+                let wake_cloud_label = match wake_cloud.as_str() {
+                    "auto" => ctx.t("set_wake_verify_cloud_auto"),
+                    "off" => ctx.t("set_wake_verify_cloud_off"),
+                    _ => ctx.t("set_wake_verify_cloud_always"),
+                };
+                widgets::combo(
+                    ui,
+                    theme,
+                    "set_wake_verify_cloud",
+                    300.0,
+                    wake_cloud_label,
+                    |ui| {
+                        for (value, key) in [
+                            ("always", "set_wake_verify_cloud_always"),
+                            ("auto", "set_wake_verify_cloud_auto"),
+                            ("off", "set_wake_verify_cloud_off"),
+                        ] {
+                            ui.selectable_value(
+                                &mut state.draft.voice.wake_verify_cloud,
+                                value.to_string(),
+                                RichText::new(ctx.t(key)).size(12.5).color(theme.text),
+                            );
+                        }
+                    },
+                );
                 ui.end_row();
 
                 // Gemini key (masked, optional show).
@@ -3605,5 +3688,114 @@ mod tests {
         let mut s = SettingsUi::new(&cfg);
         s.sync_aux();
         assert!(!s.wake_train_synthetic);
+    }
+
+    #[test]
+    fn normalize_primary_stt_keeps_all_v013_providers() {
+        let mut s = SettingsUi::new(&Config::default());
+        // v0.13 default is Groq-first ("groq"), not the legacy "auto".
+        assert_eq!(s.draft.voice.stt_provider, "groq");
+
+        for (raw, want) in [
+            (" Auto ", "auto"),
+            ("GROQ", "groq"),
+            (" Gemini ", "gemini"),
+            ("local", "local"),
+        ] {
+            s.draft.voice.stt_provider = raw.into();
+            s.normalize();
+            assert_eq!(s.draft.voice.stt_provider, want, "input {raw:?}");
+        }
+
+        // Unknown/blank values keep the auto (Groq → Gemini → local) order.
+        for bogus in ["", "   ", "nope", "whisper"] {
+            s.draft.voice.stt_provider = bogus.into();
+            s.normalize();
+            assert_eq!(s.draft.voice.stt_provider, "auto", "input {bogus:?}");
+        }
+    }
+
+    #[test]
+    fn normalize_stt_live_accepts_auto_on_off_and_falls_back() {
+        let mut s = SettingsUi::new(&Config::default());
+        assert_eq!(s.draft.voice.stt_live, "auto");
+
+        for (raw, want) in [(" ON ", "on"), ("Off", "off"), ("auto", "auto")] {
+            s.draft.voice.stt_live = raw.into();
+            s.normalize();
+            assert_eq!(s.draft.voice.stt_live, want, "input {raw:?}");
+        }
+
+        for bogus in ["", "   ", "always", "batch", "true"] {
+            s.draft.voice.stt_live = bogus.into();
+            s.normalize();
+            assert_eq!(s.draft.voice.stt_live, "auto", "input {bogus:?}");
+        }
+    }
+
+    #[test]
+    fn normalize_wake_verify_cloud_accepts_always_auto_off_and_falls_back() {
+        let mut s = SettingsUi::new(&Config::default());
+        assert_eq!(s.draft.voice.wake_verify_cloud, "always");
+
+        for (raw, want) in [(" Auto ", "auto"), ("OFF", "off"), ("always", "always")] {
+            s.draft.voice.wake_verify_cloud = raw.into();
+            s.normalize();
+            assert_eq!(s.draft.voice.wake_verify_cloud, want, "input {raw:?}");
+        }
+
+        // Blank/unknown values keep the recommended, fastest "always".
+        for bogus in ["", "   ", "on", "cloud", "strict"] {
+            s.draft.voice.wake_verify_cloud = bogus.into();
+            s.normalize();
+            assert_eq!(s.draft.voice.wake_verify_cloud, "always", "input {bogus:?}");
+        }
+    }
+
+    #[test]
+    fn stt_live_and_wake_verify_cloud_keys_exist_in_en_and_id() {
+        for key in [
+            "set_stt_live",
+            "set_stt_live_hint",
+            "set_stt_live_auto",
+            "set_stt_live_on",
+            "set_stt_live_off",
+            "set_wake_verify_cloud",
+            "set_wake_verify_cloud_hint",
+            "set_wake_verify_cloud_always",
+            "set_wake_verify_cloud_auto",
+            "set_wake_verify_cloud_off",
+        ] {
+            assert!(
+                !crate::i18n::t(crate::i18n::Lang::En, key).is_empty(),
+                "missing EN translation for {key}"
+            );
+            assert!(
+                !crate::i18n::t(crate::i18n::Lang::Id, key).is_empty(),
+                "missing ID translation for {key}"
+            );
+        }
+
+        // The primary-provider control is labelled as requested.
+        assert_eq!(
+            crate::i18n::t(crate::i18n::Lang::En, "set_stt_engine"),
+            "Primary STT"
+        );
+        assert_eq!(
+            crate::i18n::t(crate::i18n::Lang::Id, "set_stt_engine"),
+            "STT utama (primary)"
+        );
+        // Auto order is documented as Groq first.
+        assert!(crate::i18n::t(crate::i18n::Lang::En, "set_stt_engine_auto").contains("Groq"));
+        assert!(crate::i18n::t(crate::i18n::Lang::Id, "set_stt_engine_hint").contains("Groq"));
+        // The cloud wake hint must carry the privacy warning about pre-roll audio.
+        assert!(
+            crate::i18n::t(crate::i18n::Lang::En, "set_wake_verify_cloud_hint")
+                .to_ascii_lowercase()
+                .contains("privacy")
+        );
+        assert!(
+            crate::i18n::t(crate::i18n::Lang::Id, "set_wake_verify_cloud_hint").contains("Privasi")
+        );
     }
 }

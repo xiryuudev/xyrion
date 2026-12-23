@@ -502,6 +502,42 @@ pub fn show(
             }
             ui.add_space(4.0);
 
+            // v0.13 live interim transcript (Gemini Live) in the composer/chat.
+            // Non-final, never touches history; the final transcript replaces it.
+            let interim = snap.voice_interim.trim();
+            if !interim.is_empty() {
+                let pulse = 0.55 + 0.45 * (ctx.time * 6.0).sin();
+                let live_col = theme::with_alpha(theme.accent, 0.55 + 0.35 * pulse);
+                Frame::new()
+                    .fill(theme::with_alpha(theme.card_hi, 0.92))
+                    .stroke(Stroke::new(1.0, live_col))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::new(7.0, 7.0), egui::Sense::hover());
+                            ui.painter().circle_filled(r.center(), 3.5, live_col);
+                            ui.label(
+                                RichText::new(ctx.t("voice_interim_label"))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(live_col),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(crate::backend::truncate_exact(interim, 240))
+                                    .size(12.5)
+                                    .color(theme.text),
+                            );
+                        });
+                    });
+                ui.add_space(6.0);
+                ui.ctx().request_repaint();
+            }
+
             // Composer.
             let composer_locked = confirm_pending || input_pending;
             Frame::new()

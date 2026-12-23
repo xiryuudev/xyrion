@@ -795,6 +795,9 @@ pub struct SharedState {
     /// shows "listening" during this phase so the user knows Xyrion woke up;
     /// the worker hides it immediately when verification rejects.
     pub wake_verifying: bool,
+    /// v0.13 live STT interim transcript while the user is speaking (shown in
+    /// the composer/chat). Cleared when the final transcript arrives.
+    pub voice_interim: String,
     /// One-time notice when automatic screen context fell back to OCR because
     /// the active profile has no vision support.
     pub screen_fallback_notified: bool,
@@ -855,6 +858,7 @@ impl SharedState {
             wake_train: WakeTrainState::default(),
             wake_save_request: None,
             wake_verifying: false,
+            voice_interim: String::new(),
             screen_fallback_notified: false,
             overlay: OverlayState::default(),
             wake_custom_suppressed_until: None,

@@ -240,4 +240,17 @@ Item {
         th: root.th
         z: 430
     }
+
+    // v0.13 animated transcript / assistant-speech bubble beside the orb.
+    // z 410: above all scene layers and orb visuals, below bubble (420) / menu (430)
+    // so the user's input controls always win.
+    OrbCaption {
+        app: root.app
+        th: root.th
+        z: 410
+        caption: root.app ? root.app.orbCaption : ({visible: false, role: "", text: "", seq: 0})
+        enabled: root.app ? (root.app.orbVisible && !root.app.bubbleOpen && !root.app.menuOpen && !root.app.pullActive) : false
+        onPanelClicked: if (root.app) root.app.openDashboard()
+        onCloseClicked: if (root.app) root.app.closeCaption()
+    }
 }

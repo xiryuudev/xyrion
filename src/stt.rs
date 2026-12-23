@@ -164,33 +164,54 @@ impl fmt::Display for CloudError {
 
 impl std::error::Error for CloudError {}
 
-/// Ordered cloud providers to try.
+/// Ordered cloud providers to try (v0.13).
 ///
-/// * `"auto"` -> `["gemini"]` (if its key is non-empty), then `["groq"]` (if its key is non-empty).
-/// * explicit `"gemini"`/`"groq"` -> that one only when its key is non-empty.
-/// * `"local"`, empty, or unknown -> `[]` (no cloud provider).
+/// * `"auto"` / empty -> Groq first when its key is present, then Gemini,
+///   then local Whisper (handled by the caller). Groq is the fast path
+///   (~0.4–0.6 s vs Gemini batch ~3 s in the v0.13 benchmark).
+/// * explicit `"groq"` -> Groq first when its key is present, then Gemini
+///   when available, then local.
+/// * explicit `"gemini"` -> Gemini first when its key is present, then Groq
+///   when available, then local.
+/// * `"local"` or unknown -> `[]` (no cloud provider).
 ///
 /// Provider names and keys are whitespace-trimmed; matching is ASCII
-/// case-insensitive. A whitespace-only key counts as unavailable.
+/// case-insensitive. A whitespace-only key counts as unavailable. An
+/// explicit provider whose own key is missing falls through to the other
+/// cloud provider (the configured fallback chain), never errors by itself.
 pub fn cloud_plan(cfg: &CloudSttConfig) -> Vec<&'static str> {
     let has_gemini = !cfg.gemini_key.trim().is_empty();
     let has_groq = !cfg.groq_key.trim().is_empty();
     let provider = cfg.provider.trim().to_ascii_lowercase();
+    let mut plan = Vec::with_capacity(2);
     match provider.as_str() {
-        "auto" => {
-            let mut plan = Vec::with_capacity(2);
+        "auto" | "" => {
+            if has_groq {
+                plan.push("groq");
+            }
+            if has_gemini {
+                plan.push("gemini");
+            }
+        }
+        "groq" => {
+            if has_groq {
+                plan.push("groq");
+            }
+            if has_gemini {
+                plan.push("gemini");
+            }
+        }
+        "gemini" => {
             if has_gemini {
                 plan.push("gemini");
             }
             if has_groq {
                 plan.push("groq");
             }
-            plan
         }
-        "gemini" if has_gemini => vec!["gemini"],
-        "groq" if has_groq => vec!["groq"],
-        _ => Vec::new(),
+        _ => {}
     }
+    plan
 }
 
 /// Encode 16 kHz mono `f32` samples as 16-bit PCM mono WAV bytes.
@@ -1106,7 +1127,9 @@ mod tests {
 
     fn base_cfg(port: u16) -> CloudSttConfig {
         CloudSttConfig {
-            provider: "auto".into(),
+            // v0.13: explicit gemini keeps the legacy mock tests' expected
+            // request order; fallback to Groq still applies via cloud_plan.
+            provider: "gemini".into(),
             language: "id".into(),
             prompt: "Halo, ini percakapan bahasa Indonesia dan Inggris.".into(),
             vocabulary: vec![
@@ -1532,26 +1555,26 @@ mod tests {
     // ── plan / config tests ────────────────────────────────────────────────
 
     #[test]
-    fn cloud_plan_auto_orders_gemini_then_groq() {
+    fn cloud_plan_auto_orders_groq_then_gemini() {
         let mut cfg = CloudSttConfig {
             provider: "auto".into(),
             gemini_key: "gemini-key".into(),
             groq_key: "groq-key".into(),
             ..Default::default()
         };
-        assert_eq!(cloud_plan(&cfg), vec!["gemini", "groq"]);
+        assert_eq!(cloud_plan(&cfg), vec!["groq", "gemini"]);
 
-        cfg.gemini_key = "   ".into();
+        cfg.groq_key = "   ".into();
+        assert_eq!(cloud_plan(&cfg), vec!["gemini"]);
+
+        cfg.groq_key = "groq-key".into();
+        cfg.gemini_key = String::new();
         assert_eq!(cloud_plan(&cfg), vec!["groq"]);
 
-        cfg.gemini_key = "gemini-key".into();
-        cfg.groq_key = String::new();
-        assert_eq!(cloud_plan(&cfg), vec!["gemini"]);
+        cfg.gemini_key = " \t ".into();
+        assert_eq!(cloud_plan(&cfg), vec!["groq"]);
 
-        cfg.groq_key = " \t ".into();
-        assert_eq!(cloud_plan(&cfg), vec!["gemini"]);
-
-        cfg.gemini_key = "  ".into();
+        cfg.groq_key = "  ".into();
         assert!(cloud_plan(&cfg).is_empty());
     }
 
@@ -1564,15 +1587,15 @@ mod tests {
             ..Default::default()
         };
         for (provider, expected) in [
-            ("gemini", vec!["gemini"]),
-            ("groq", vec!["groq"]),
-            ("  Groq  ", vec!["groq"]),
-            ("AUTO", vec!["gemini", "groq"]),
-            (" Auto ", vec!["gemini", "groq"]),
+            ("gemini", vec!["gemini", "groq"]),
+            ("groq", vec!["groq", "gemini"]),
+            ("  Groq  ", vec!["groq", "gemini"]),
+            ("AUTO", vec!["groq", "gemini"]),
+            (" Auto ", vec!["groq", "gemini"]),
+            ("", vec!["groq", "gemini"]),
             ("local", vec![]),
             (" LOCAL ", vec![]),
-            ("", vec![]),
-            ("   ", vec![]),
+            ("   ", vec!["groq", "gemini"]),
             ("azure", vec![]),
         ] {
             let mut cfg = base.clone();
@@ -1580,18 +1603,19 @@ mod tests {
             assert_eq!(cloud_plan(&cfg), expected, "provider={provider:?}");
         }
 
-        // Explicit provider is used only when its own key is non-empty.
+        // Explicit provider whose own key is missing falls through to the
+        // other cloud provider (fallback chain), never hard-errors.
         let mut cfg = base.clone();
         cfg.provider = "gemini".into();
         cfg.gemini_key = String::new();
-        assert!(cloud_plan(&cfg).is_empty(), "gemini tanpa key");
+        assert_eq!(cloud_plan(&cfg), vec!["groq"], "gemini tanpa key -> groq");
 
         let mut cfg = base.clone();
         cfg.provider = "groq".into();
         cfg.groq_key = "  ".into();
-        assert!(cloud_plan(&cfg).is_empty(), "groq tanpa key");
+        assert_eq!(cloud_plan(&cfg), vec!["gemini"], "groq tanpa key -> gemini");
 
-        // Default config: provider "" behaves like local/none.
+        // Default config: no keys -> no cloud provider.
         assert!(cloud_plan(&CloudSttConfig::default()).is_empty());
     }
 
@@ -2031,6 +2055,8 @@ mod tests {
         });
         let mut cfg = base_cfg(server.port);
         cfg.provider = "gemini".into();
+        // Isolate Gemini: no Groq key so the v0.13 fallback chain stays local.
+        cfg.groq_key.clear();
         let err = transcribe_cloud(&cfg, &[0.1]).expect_err("gemini harus gagal");
         assert_eq!(err.attempts.len(), 1);
         assert_eq!(err.attempts[0].0, "gemini");
@@ -2199,10 +2225,12 @@ mod tests {
         let err = transcribe_cloud(&cfg, &[0.0]).expect_err("tanpa key tidak boleh ke cloud");
         assert!(err.attempts.is_empty(), "attempts={:?}", err.attempts);
 
-        // explicit gemini with blank key but a Groq key -> still no provider.
+        // Explicit gemini with blank Gemini key and blank Groq key -> no provider.
+        // (With a Groq key the v0.13 fallback chain would use Groq instead.)
         let mut cfg = base_cfg(server.port);
         cfg.provider = "gemini".into();
         cfg.gemini_key = "   ".into();
+        cfg.groq_key.clear();
         let err = transcribe_cloud(&cfg, &[0.0]).expect_err("gemini tanpa key");
         assert!(err.attempts.is_empty(), "attempts={:?}", err.attempts);
 

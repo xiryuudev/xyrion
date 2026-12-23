@@ -299,6 +299,8 @@ pub struct Snapshot {
     pub state: AssistantState,
     pub level: f32,
     pub status: String,
+    /// v0.13 live STT interim transcript (composer/chat), empty when idle.
+    pub voice_interim: String,
     pub conversation: Vec<ChatMessage>,
     pub activity: Vec<ActivityItem>,
     pub skills: Vec<SkillInfo>,
@@ -350,6 +352,7 @@ impl Snapshot {
             state: s.state,
             level: s.level,
             status: s.status.clone(),
+            voice_interim: s.voice_interim.clone(),
             conversation: Vec::new(),
             activity: Vec::new(),
             skills: Vec::new(),

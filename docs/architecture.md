@@ -1053,3 +1053,48 @@ Details:
 - Routing: `src/backend/tools/system.rs::tool_tampilkan`: `TampilkanPlan::Markdown` and single non-image `MediaSpec` (Pdf/Office/Text/Csv/Json/Markdown) route to overlay when `overlay.enabled && documents.overlay && target != "window"`, after `require_permission(cfg,"overlay",…)`; failures fall back to artifact window for `auto` and error for `target:"overlay"`; mixed docs or >1 docs + audio/video fall back; images/gallery unchanged. `overlay` tool action `document`/`doc`/`pdf`; CLI `xyrion overlay document <path> [title]`. QML bug fix: defined missing `dispW`/`dispH` in GalleryViewer (were undefined → right arrow NaN, any page click treated as outside).
 - Config: `[documents]` (`overlay=true`, `max_pages=64`, `render_width=1280`, `cache_dir=""`, `cache_ttl_days=7`, `cache_max_mb=512`, `chromium_bin=""`); `DocumentsConfig` clamps; Settings section + i18n; `doctor` checks `documents pdf/markdown/office`; prompt/schema updated.
 - Tests: `media::document` (classification, Markdown HTML/escape, layer missing pages, cache TTL/size, real Chromium Markdown→PDF + lazy page 2, PDF 2-page lazy). Live: PDF/DOCX/XLSX/PPTX/TXT/MD conversions; 70-page fallback; `tampilkan` Markdown→overlay; `overlay_smoke` 11/11.
+
+## 16. v0.13 — no-verification overlay discipline, Groq-first STT, Gemini Live streaming, orb caption
+
+### 16.1 Overlay action discipline (no tool caps)
+
+- `src/backend/prompt.rs` replaces the v0.11 "one screenshot verification" rule with `## DISIPLIN AKSI (v0.13 — WAJIB)`:
+  - **Overlay-family** (`overlay image/gallery/document/pointer/highlight/draw/text/hud`, `tampilkan`): a successful tool result is the proof; no `layar screenshot`, no overlay retries, no cursor re-checks. Target 1–2 tool calls.
+  - **Generic UI actions** (open/focus/click/type/find): verification screenshots are optional, at most one, and never while an overlay is showing.
+  - `layar screenshot` documentation states that the overlay/orb are hidden ~1.5 s during capture, so overlay verification uses `overlay status` / `layar info`.
+  - Explicit "no tool-cap" sentence keeps the v0.11 discipline ("only what was asked") without limiting analysis/research/coding tasks.
+- `src/backend/tools/mod.rs`:
+  - `overlay_stop_hint()` appends a deterministic reminder to successful `overlay` (except `status`/`clear`) and `tampilkan` results: the tool result is the proof, do not screenshot to verify (screenshots hide the overlay), use `overlay status`/`layar info` if a check is requested.
+  - `overlay` and `tampilkan` tool descriptions mention the hidden-overlay capture and the stop-after-success rule.
+- Tests: `backend::tests::prompt_contains_v011_action_discipline_and_screen_rule` updated for v0.13 wording (overlay-family, optional verification, no tool cap).
+- Live check: `xyrion ask 'Tampilkan file /tmp/xyrion-v012-samples/laporan-uji.md di overlay'` → turn `11:28:39`, **25.7 s**, `tools: ["overlay"]` (1 call), no screenshots.
+
+### 16.2 STT provider chain + cloud wake verification
+
+- `src/stt.rs::cloud_plan` (v0.13): `auto`/empty = **Groq first** (fast path), then Gemini; explicit `groq`/`gemini` try the other cloud provider when its key exists, then local; unknown/`local` = none. Benchmark (3.38 s audio, warm): Gemini batch ~3.0–3.3 s, Groq `whisper-large-v3` ~0.4–0.6 s, Groq turbo ~0.38–0.40 s.
+- `src/config.rs`: `voice.stt_provider` default is now `groq`; new `voice.stt_live = "auto" | "on" | "off"` (default `auto`); new `voice.wake_verify_cloud = "always" | "auto" | "off"` (default `always`).
+- `src/backend/worker.rs::verify_wake_turn_cloud`: cloud-first strict wake verification. It transcribes the 3 s pre-roll (or pre-roll + command when no pre-roll) through the cloud plan (Groq primary), applies the same `matches_wake_phrase` / `command_has_content` / `decide_verification` rules, and falls back to the local Whisper verifier only when cloud fails (scope `local_fallback`); `cloud_pre` / `cloud_full` scopes. `wake_verify_cloud = "off"` keeps the local path.
+- Stage timings: `logs/wake.jsonl` gets `voice_timing` (record_ms/live_ms/stt_engine/text_chars) plus `live_verify`/`live_error`; logs keep `verify_scope` from the cloud verifier.
+
+### 16.3 Gemini Live streaming STT
+
+- `src/stt_live.rs`: one WebSocket session per utterance (no persistent connection). `transcribe_live(cfg, initial_samples, rx, on_interim, cancel)`:
+  - URL `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=…` (mock/test override via `LiveConfig.ws_url`).
+  - setup → wait `setupComplete` → stream base64 PCM chunks (100 ms / 1600 f32 samples) → `audioStreamEnd` → wait final.
+  - Server frames may be **Text or Binary**; both are parsed. Interim events are forwarded; the first non-empty `inputTranscription.text` wins (transcription-only sessions may never send `turnComplete`).
+  - 25 ms read timeout on the underlying TCP socket (plain + rustls) lets audio keep streaming while interims arrive.
+- `src/voice.rs`:
+  - `record_utterance_live_until` spawns an `xyrion-live-stt` helper thread, feeds it the wake pre-roll first and fresh microphone chunks (~40 ms input, 100 ms PCM frames) from `record_utterance_inner` (a tee; VAD/trim/batch samples unchanged), then waits up to 3.5 s for the Live final. Interim updates write `SharedState.voice_interim` and the orb caption.
+  - `live_stt_config_for` builds `LiveConfig` from `[voice]` (Gemini key, language, vocabulary) and honors `stt_live`.
+  - `split_wake_command` strips the wake phrase from the Live final transcript (shortest matching span near the start, same strict phonetic/name-only matcher), returning the command text ("" for phrase-only).
+- `src/backend/worker.rs::handle_start_listening`: uses the Live capture. A wake turn with a phrase match in the Live final skips batch STT/verification (activity "Perintah setelah wake (Live terverifikasi)"); without a phrase match, or when Live is off/fails, it falls back to the existing batch STT + cloud/local verification chain.
+- Mock test: `stt_live::tests::live_streams_setup_audio_and_final` (local WebSocket server: setup, audio decode, interim, final, client close). Real-key probe (`examples/live_probe.rs`): final transcript 400 ms after stream end, interims during speech.
+
+### 16.4 Composer interim + orb caption bubble
+
+- `src/state.rs` / `src/ui/mod.rs`: `SharedState.voice_interim` and `Snapshot.voice_interim`.
+- `src/ui/chat.rs`: live interim strip above the composer (pulsing LIVE dot, gray text, auto-repaint); final transcript replaces it and submits.
+- `overlay/components/OrbCaption.qml`: animated bubble beside the orb (slide+scale+fade entrance/exit, pulsing live dot for interim, smooth height, auto-scroll, fade-out hint, close X, clicks consumed, no keyboard focus; ≤360 px, ~6 body lines, stays above fullscreen overlay scenes). `caption` contract `{visible, role: "interim"|"user"|"assistant", text, seq}`.
+- `overlay/shell.qml` / `overlay/components/OrbLayer.qml`: `orb caption` / `orb caption_hide` actions, `setCaption/hideCaption/closeCaption`, TTL timer (interim 2 s, user 8 s, assistant sticky until hide), `openDashboard()` on panel click, close event `orb_caption_close`; caption hides when the bubble/menu/pointer is open.
+- `src/overlay.rs`: `orb_caption(role, text, ttl_ms)` / `orb_caption_hide(delay_ms)` + CLI `xyrion orb caption <role> <text>`.
+- `src/backend/worker.rs`: clears interim on listening/reject, shows the final user transcript (8 s TTL) and the full assistant speech text (sticky) while TTS plays, hides the caption 4 s after speech ends.

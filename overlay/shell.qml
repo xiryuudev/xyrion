@@ -70,6 +70,9 @@ ShellRoot {
     property bool orbPinned: false
     property real autoHideMs: 6000
     property string orbSay: ""
+    // v0.13 animated orb caption/transcript bubble (see components/OrbCaption.qml)
+    property var orbCaption: ({visible: false, role: "", text: "", seq: 0})
+    property int captionSeq: 0
     property string actLabel: ""
     property bool actActive: false
     property bool actChasing: false
@@ -690,6 +693,7 @@ ShellRoot {
         menuRect = ({x: 0, y: 0, w: 0, h: 0})
         bubbleOpen = false
         bubbleRect = ({x: 0, y: 0, w: 0, h: 0})
+        hideCaption()
         if (wasBubble) emit({event: "orb_bubble_close", reason: "hide"})
     }
     function orbSetState(st) {
@@ -811,6 +815,34 @@ ShellRoot {
     }
 
     // ── bubble / menu ──────────────────────────────────────────────────────
+    function setCaption(text, role, ttlMs) {
+        var t = text === undefined || text === null ? "" : String(text)
+        if (t.length === 0) { hideCaption(); return }
+        if (!orbVisible) {
+            orbShow({state: orbState === "hidden" ? "idle" : orbState})
+        }
+        captionSeq += 1
+        var r = role === undefined || role === null ? "interim" : String(role)
+        orbCaption = {visible: true, role: r, text: t, seq: captionSeq}
+        var ttl = Number(ttlMs)
+        if (!isFinite(ttl) || ttl <= 0) {
+            if (r === "interim") ttl = 2000
+            else if (r === "user") ttl = 8000
+            else ttl = 0
+        }
+        if (ttl > 0) { captionHideTimer.interval = ttl; captionHideTimer.restart() }
+        else captionHideTimer.stop()
+    }
+    function hideCaption() {
+        captionHideTimer.stop()
+        if (orbCaption && orbCaption.visible) {
+            orbCaption = {visible: false, role: orbCaption.role, text: orbCaption.text, seq: captionSeq}
+        }
+    }
+    function closeCaption() {
+        hideCaption()
+        emit({event: "orb_caption_close"})
+    }
     function openBubble() {
         tooltipVisible = false
         if (menuOpen) closeMenu(true)
@@ -1130,6 +1162,11 @@ ShellRoot {
 
     // ── timers ─────────────────────────────────────────────────────────────
     Timer { id: tickTimer; interval: root.tickInterval; repeat: true; running: root.orbVisible && !root.suspended; onTriggered: root.tick() }
+    Timer {
+        id: captionHideTimer
+        repeat: false
+        onTriggered: root.hideCaption()
+    }
     Timer { id: autoHideTimer; interval: root.autoHideMs > 0 ? root.autoHideMs : 6000; repeat: false; onTriggered: { if (!root.orbPinned && !root.bubbleOpen && !root.menuOpen && !root.actActive && !root.actChasing && (root.orbState === "idle" || root.orbState === "arriving")) root.orbHide() } }
     Timer { id: labelTimer; interval: 2000; repeat: false; onTriggered: { if (root.orbSay.length > 0) { root.orbSay = ""; root.labelVisible = root.isActiveLabelState() } else { root.labelVisible = false } } }
     Timer { id: holdTimer; interval: 2600; repeat: false; onTriggered: { if (root.actChasing || root.actActive) root.releaseAct(true) } }
@@ -1396,6 +1433,20 @@ ShellRoot {
         if (action === "menu_close") { closeMenu(true); replyOrb(msg); return }
         if (action === "menu") { openMenu(); replyOrb(msg); return }
         if (action === "say") { setSay(msg.say !== undefined ? msg.say : msg.text); replyOrb(msg); return }
+        if (action === "caption") {
+            setCaption(msg.text, msg.role, msg.ttl_ms)
+            replyOrb(msg); return
+        }
+        if (action === "caption_hide") {
+            var delay = Number(msg.delay_ms)
+            if (isFinite(delay) && delay > 0) {
+                captionHideTimer.interval = delay
+                captionHideTimer.restart()
+            } else {
+                hideCaption()
+            }
+            replyOrb(msg); return
+        }
         if (action === "act") {
             if (!orbAct(msg)) { replyErr(msg, "orb act: missing x/y"); return }
             replyOrb(msg); return

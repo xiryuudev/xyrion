@@ -4457,7 +4457,15 @@ fn prompt_contains_v011_action_discipline_and_screen_rule() {
         p.contains("DILARANG tanpa diminta eksplisit"),
         "larangan scroll/baca hilang"
     );
-    assert!(p.contains("satu") && p.contains("screenshot verifikasi"));
+    assert!(p.contains("Overlay-family"), "aturan overlay-family hilang");
+    assert!(
+        p.contains("tidak wajib") && p.contains("Screenshot verifikasi"),
+        "verifikasi screenshot opsional hilang"
+    );
+    assert!(
+        p.contains("tidak ada batas jumlah tool"),
+        "penegasan tanpa cap tool hilang"
+    );
     assert!(
         p.contains("Konteks layar otomatis"),
         "aturan konteks layar hilang"

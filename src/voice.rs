@@ -237,10 +237,169 @@ pub fn record_utterance_until(
 ) -> Result<Vec<f32>, String> {
     // Kept for API symmetry with the other voice entry points; recording needs no paths.
     let _ = paths;
-    let result = record_utterance_inner(shared, audio, Some(&finish));
+    let result = record_utterance_inner(shared, audio, Some(&finish), None);
     // Always leave the orb at rest, including on errors and cancellation.
     set_level(shared, 0.0);
     result
+}
+
+/// v0.13: split a Gemini Live transcript that contains the wake phrase (the
+/// Live session is fed the pre-roll + command) into the command text. Returns
+/// `Some((true, command))` when the wake phrase is present (command may be
+/// empty for phrase-only activations), `None` when it is not. The same
+/// phonetic/name-only matcher as the strict verifier is used, trying short
+/// windows near the start so "Halo, Hei Xyrion, buka..." works too.
+pub fn split_wake_command(text: &str, phrase: &str, threshold: f32) -> Option<(bool, String)> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let start_limit = tokens.len().min(6);
+    for start in 0..start_limit {
+        let max_len = (tokens.len() - start).min(5);
+        // Shortest window first: the wake phrase must be found as a compact
+        // span so "Hei Xyrion buka chat." yields the command, not an empty one.
+        for len in 1..=max_len {
+            let window = tokens[start..start + len].join(" ");
+            if matches_wake_phrase(&window, phrase, threshold) {
+                let command = tokens[start + len..].join(" ");
+                return Some((true, command.trim().to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// v0.13: result of a live-capable recording. `samples` is the same trimmed
+/// 16 kHz command audio the batch path would use; `live` is the Gemini Live
+/// final transcript when the session succeeded (`Err` on timeout/provider
+/// error, never user-visible — the worker falls back to batch STT).
+#[derive(Debug)]
+pub struct LiveCapture {
+    pub samples: Vec<f32>,
+    pub live: Option<Result<String, String>>,
+    pub live_ms: u64,
+}
+
+/// Resolve the Gemini Live config from `VoiceConfig`, or None when Live is
+/// disabled/unavailable. `auto` enables Live only when a Gemini key exists.
+pub fn live_stt_config_for(voice: &VoiceConfig) -> Option<crate::stt_live::LiveConfig> {
+    let mode = voice.stt_live.trim().to_ascii_lowercase();
+    if mode == "off" {
+        return None;
+    }
+    let key = {
+        let configured = voice.stt_gemini_api_key.trim();
+        if !configured.is_empty() {
+            configured.to_string()
+        } else {
+            env_first(&["GEMINI_API_KEY", "GOOGLE_API_KEY"]).unwrap_or_default()
+        }
+    };
+    if key.trim().is_empty() {
+        return None;
+    }
+    let language = voice.stt_language.trim();
+    let language_codes = match language.to_ascii_lowercase().as_str() {
+        "" | "auto" => Vec::new(),
+        "id" | "id-id" => vec!["id-ID".to_string()],
+        "en" | "en-us" | "en-gb" => vec!["en-US".to_string()],
+        other => vec![other.to_string()],
+    };
+    Some(crate::stt_live::LiveConfig {
+        api_key: key,
+        model: "gemini-transcribe-live-1".into(),
+        language_codes,
+        vocabulary: voice.stt_vocabulary.clone(),
+        ws_url: None,
+        setup_timeout: Duration::from_secs(10),
+        final_timeout: Duration::from_secs(2),
+    })
+}
+
+/// v0.13: record one utterance while streaming 100 ms chunks to Gemini Live in
+/// a helper thread. `preroll` (wake pre-roll) is sent before the command audio.
+/// Interim updates are written to `shared.voice_interim` and the orb caption;
+/// the final Live transcript is returned for the worker to use (batch STT is
+/// still the fallback). Recording itself is unchanged, including VAD.
+pub fn record_utterance_live_until(
+    shared: &Shared,
+    paths: &AppPaths,
+    voice: &VoiceConfig,
+    audio: &AudioConfig,
+    finish: Arc<AtomicBool>,
+    preroll: &[f32],
+) -> Result<LiveCapture, String> {
+    let _ = paths;
+    let live_cfg = live_stt_config_for(voice);
+    let Some(cfg) = live_cfg else {
+        let samples = record_utterance_inner(shared, audio, Some(&finish), None)?;
+        set_level(shared, 0.0);
+        return Ok(LiveCapture {
+            samples,
+            live: None,
+            live_ms: 0,
+        });
+    };
+    let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<f32>>();
+    let (res_tx, res_rx) = mpsc::channel::<Result<String, String>>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_live = cancel.clone();
+    let shared_live = shared.clone();
+    let initial = preroll.to_vec();
+    let live_started = Instant::now();
+    let spawned = std::thread::Builder::new()
+        .name("xyrion-live-stt".into())
+        .spawn(move || {
+            let mut last_partial = String::new();
+            let mut on_interim = |text: &str| {
+                if text == last_partial {
+                    return;
+                }
+                last_partial = text.to_string();
+                crate::state::with_shared(&shared_live, |s| {
+                    s.voice_interim = text.to_string();
+                });
+                let _ = crate::overlay::orb_caption(&shared_live, "interim", text, Some(1800));
+            };
+            let r = crate::stt_live::transcribe_live(
+                &cfg,
+                &initial,
+                pcm_rx,
+                &mut on_interim,
+                &cancel_live,
+            );
+            let _ = res_tx.send(r);
+        });
+    if spawned.is_err() {
+        // Live thread could not start: record without it, batch STT still works.
+        let samples = record_utterance_inner(shared, audio, Some(&finish), None)?;
+        set_level(shared, 0.0);
+        return Ok(LiveCapture {
+            samples,
+            live: None,
+            live_ms: 0,
+        });
+    }
+
+    let recorded = record_utterance_inner(shared, audio, Some(&finish), Some(pcm_tx));
+    set_level(shared, 0.0);
+    let samples = recorded?;
+    // Close the PCM channel so the live thread can finish and finalize.
+    // (pcm_tx is moved into the recorder; when it returns, the sender is dropped.)
+    let live = match res_rx.recv_timeout(Duration::from_millis(3500)) {
+        Ok(r) => Some(r),
+        Err(_) => {
+            cancel.store(true, Ordering::SeqCst);
+            Some(Err("Gemini Live timeout".to_string()))
+        }
+    };
+    crate::state::with_shared(shared, |s| s.voice_interim.clear());
+    Ok(LiveCapture {
+        samples,
+        live,
+        live_ms: live_started.elapsed().as_millis() as u64,
+    })
 }
 
 /// Result of one speech-to-text call, including which engine produced it.
@@ -855,6 +1014,7 @@ fn record_utterance_inner(
     shared: &Shared,
     audio: &AudioConfig,
     finish: Option<&AtomicBool>,
+    live_tx: Option<mpsc::Sender<Vec<f32>>>,
 ) -> Result<Vec<f32>, String> {
     let host = cpal::default_host();
     let device = select_input_device(&host, &audio.input_device)?;
@@ -920,17 +1080,32 @@ fn record_utterance_inner(
         std::thread::sleep(Duration::from_millis(RECORD_POLL_MS));
 
         // Snapshot the new samples since the previous poll and compute their RMS.
-        let (new_rms, total) = {
+        let (new_rms, total, new_samples) = {
             let guard = interleaved
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let total = guard.len();
             let start = processed.min(total);
             let rms = rms_interleaved(&guard[start..total], channels);
-            (rms, total)
+            let fresh = guard[start..total].to_vec();
+            (rms, total, fresh)
         };
         let got_new = total > processed;
         processed = total;
+        // v0.13: tee fresh audio into the Gemini Live stream. Chunks are short
+        // (~40 ms input); the live module accumulates 100 ms PCM frames. This
+        // does not affect VAD, trimming, or the batch fallback samples.
+        if let Some(tx) = live_tx.as_ref() {
+            if !new_samples.is_empty() {
+                let mono = downmix_interleaved(&new_samples, channels);
+                if !mono.is_empty() {
+                    let chunk = resample_audio(&mono, input_rate, TARGET_SAMPLE_RATE);
+                    if !chunk.is_empty() {
+                        let _ = tx.send(chunk);
+                    }
+                }
+            }
+        }
 
         let now = Instant::now();
         let elapsed = now.duration_since(started);
@@ -7895,32 +8070,58 @@ mod cloud_stt_and_kws_tests {
         voice.stt_vocabulary = vec!["Xyrion".into(), "UAA009".into()];
         voice.stt_language = "id".into();
         let cfg = cloud_stt_config_for(&voice);
-        assert_eq!(cfg.provider, "auto");
+        assert_eq!(cfg.provider, "groq");
         assert_eq!(cfg.gemini_model, "gemini-transcribe-1");
         assert_eq!(cfg.groq_model, "whisper-large-v3");
         assert_eq!(cfg.groq_key, "gsk-test");
         assert_eq!(cfg.vocabulary, vec!["Xyrion", "UAA009"]);
-        assert_eq!(crate::stt::cloud_plan(&cfg), vec!["gemini", "groq"]);
+        assert_eq!(crate::stt::cloud_plan(&cfg), vec!["groq", "gemini"]);
 
-        // Explicit provider pins one cloud engine; empty keys mean no cloud.
+        // Explicit primary tries the other cloud provider when its own key is
+        // missing (v0.13 fallback chain), then local.
         voice.stt_provider = "groq".into();
         let cfg = cloud_stt_config_for(&voice);
-        assert_eq!(crate::stt::cloud_plan(&cfg), vec!["groq"]);
+        assert_eq!(crate::stt::cloud_plan(&cfg), vec!["groq", "gemini"]);
         voice.stt_groq_api_key.clear();
         let cfg = cloud_stt_config_for(&voice);
-        assert!(crate::stt::cloud_plan(&cfg).is_empty());
+        assert_eq!(crate::stt::cloud_plan(&cfg), vec!["gemini"]);
 
         // Custom model names override the defaults; empty falls back to them.
+        voice.stt_groq_api_key = "gsk-test".into();
         voice.stt_provider = "gemini".into();
         voice.stt_gemini_model = "gemini-transcribe-x".into();
         let cfg = cloud_stt_config_for(&voice);
         assert_eq!(cfg.gemini_model, "gemini-transcribe-x");
-        assert_eq!(crate::stt::cloud_plan(&cfg), vec!["gemini"]);
+        assert_eq!(crate::stt::cloud_plan(&cfg), vec!["gemini", "groq"]);
         voice.stt_gemini_model.clear();
         assert_eq!(
             cloud_stt_config_for(&voice).gemini_model,
             "gemini-transcribe-1"
         );
+    }
+
+    #[test]
+    fn split_wake_command_variants() {
+        let phrase = "Hei Xyrion";
+        let t = 0.5;
+        let cases: Vec<(&str, Option<&str>)> = vec![
+            ("Hei Xyrion buka chat.", Some("buka chat.")),
+            ("Hei Xyrion, buka chat.", Some("buka chat.")),
+            ("Halo, Hei Xyrion, buka chat.", Some("buka chat.")),
+            ("Hei Xyrion.", Some("")),
+            ("Hey Xyrion.", Some("")),
+            ("Terima kasih telah menonton!", None),
+        ];
+        for (text, expected) in cases {
+            let got = split_wake_command(text, phrase, t);
+            match expected {
+                Some(cmd) => {
+                    assert!(got.is_some(), "harus cocok: {text}");
+                    assert_eq!(got.unwrap().1, cmd, "teks: {text}");
+                }
+                None => assert!(got.is_none(), "tidak boleh cocok: {text}"),
+            }
+        }
     }
 
     #[test]

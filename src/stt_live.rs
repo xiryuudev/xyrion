@@ -1,0 +1,511 @@
+//! Gemini Live streaming speech-to-text (`gemini-transcribe-live-1`).
+//!
+//! v0.13: one WebSocket session per utterance. The recorder opens the session
+//! when listening starts and streams 100 ms PCM chunks while the user speaks;
+//! the server sends `interimInputTranscription` updates during speech and a
+//! finalized `inputTranscription` shortly after `audioStreamEnd`. The final
+//! transcript becomes the authoritative command text; the batch STT path
+//! (Groq/Gemini/local) is the fallback when this module fails or times out.
+//!
+//! Protocol (verified against Google's Live transcription guide and a live
+//! key on this machine):
+//! * `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=…`
+//! * setup: `{"setup":{"model":"models/gemini-transcribe-live-1","generationConfig":{"responseModalities":["TEXT"]},"inputAudioTranscription":{"languageCodes":[...],"customVocabulary":[...]}}}`
+//! * server confirms with `{"setupComplete":{}}`
+//! * audio: `{"realtimeInput":{"audio":{"data":"<base64 16-bit LE mono PCM>","mimeType":"audio/pcm;rate=16000"}}}`
+//! * end: `{"realtimeInput":{"audioStreamEnd":true}}`
+//! * events: `serverContent.interimInputTranscription.text` (interim),
+//!   `serverContent.inputTranscription.text` (final). Transcription-only
+//!   sessions may never send `turnComplete`; the first non-empty final wins.
+//!
+//! API keys are never included in errors or logs. The `ws_url` override is
+//! intended for mock-server tests.
+use std::io::ErrorKind;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use serde_json::{json, Value};
+use tungstenite::stream::{MaybeTlsStream, NoDelay};
+use tungstenite::{connect, Message, WebSocket};
+
+/// Live transcription configuration.
+#[derive(Clone, Debug)]
+pub struct LiveConfig {
+    /// Google AI Studio API key (empty = unavailable).
+    pub api_key: String,
+    /// Model id; empty -> `gemini-transcribe-live-1`.
+    pub model: String,
+    /// BCP-47 language hints; empty = automatic language detection.
+    pub language_codes: Vec<String>,
+    /// Custom vocabulary (capped at 1000 by the server).
+    pub vocabulary: Vec<String>,
+    /// Optional mock/test WebSocket URL. None = build the Google endpoint.
+    pub ws_url: Option<String>,
+    /// Maximum time to wait for the setup confirmation.
+    pub setup_timeout: Duration,
+    /// Maximum time to wait for the final transcript after `audioStreamEnd`.
+    pub final_timeout: Duration,
+}
+
+impl Default for LiveConfig {
+    fn default() -> Self {
+        Self {
+            api_key: String::new(),
+            model: "gemini-transcribe-live-1".into(),
+            language_codes: Vec::new(),
+            vocabulary: Vec::new(),
+            ws_url: None,
+            setup_timeout: Duration::from_secs(10),
+            final_timeout: Duration::from_secs(2),
+        }
+    }
+}
+
+impl LiveConfig {
+    pub fn is_available(&self) -> bool {
+        self.ws_url
+            .as_ref()
+            .map(|u| !u.trim().is_empty())
+            .unwrap_or(false)
+            || !self.api_key.trim().is_empty()
+    }
+
+    fn endpoint(&self) -> String {
+        if let Some(url) = self
+            .ws_url
+            .as_ref()
+            .map(|u| u.trim())
+            .filter(|u| !u.is_empty())
+        {
+            return url.to_string();
+        }
+        let model = self.model.trim();
+        let model = if model.is_empty() {
+            "gemini-transcribe-live-1"
+        } else {
+            model
+        };
+        let _ = model;
+        format!(
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={}",
+            self.api_key.trim()
+        )
+    }
+}
+
+const SAMPLE_RATE: usize = 16_000;
+const CHUNK_SAMPLES: usize = SAMPLE_RATE / 10; // 100 ms
+
+/// Stream one utterance through Gemini Live and return its final transcript.
+///
+/// * `initial_samples` are sent first (the wake pre-roll when verifying a wake
+///   turn; empty for manual microphone input).
+/// * `rx` yields mono 16 kHz f32 PCM chunks from the recorder; closing the
+///   sender signals end-of-utterance.
+/// * `on_interim` receives every distinct non-empty interim text.
+/// * `cancel` can stop the session early (returns `Err("dibatalkan")`).
+pub fn transcribe_live(
+    cfg: &LiveConfig,
+    initial_samples: &[f32],
+    rx: Receiver<Vec<f32>>,
+    on_interim: &mut dyn FnMut(&str),
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    if !cfg.is_available() {
+        return Err("Gemini Live tidak tersedia (API key kosong)".into());
+    }
+    let url = cfg.endpoint();
+    let mut request: tungstenite::handshake::client::Request =
+        tungstenite::client::IntoClientRequest::into_client_request(url.as_str())
+            .map_err(|e| format!("Gemini Live request invalid: {e}"))?;
+    request
+        .headers_mut()
+        .insert("User-Agent", "Mozilla/5.0 (Xyrion)".parse().unwrap());
+    if std::env::var("XYRION_STT_LIVE_DEBUG")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false)
+    {
+        eprintln!(
+            "[live-request] uri={:?} host={:?}",
+            request.uri(),
+            request.headers().get("host")
+        );
+    }
+    let (mut ws, _) = connect(request).map_err(|e| format!("Gemini Live connect gagal: {e}"))?;
+    set_read_timeout(ws.get_ref(), Some(Duration::from_millis(25)))
+        .map_err(|e| format!("Gemini Live set read timeout gagal: {e}"))?;
+    let _ = ws.get_mut().set_nodelay(true);
+
+    let setup = build_setup(cfg);
+    send_json(&mut ws, &setup)?;
+
+    // Wait for setupComplete. The socket is non-blocking; poll until deadline.
+    let setup_deadline = Instant::now() + cfg.setup_timeout.max(Duration::from_millis(200));
+    let mut setup_ok = false;
+    let mut final_text: Option<String> = None;
+    while Instant::now() < setup_deadline {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("dibatalkan".into());
+        }
+        let msg = ws.read();
+        if std::env::var("XYRION_STT_LIVE_DEBUG")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false)
+        {
+            eprintln!("[live-setup] {msg:?}");
+        }
+        match msg {
+            Ok(Message::Text(text)) => {
+                if handle_server_message(&text, on_interim, &mut final_text, true)?.is_some() {
+                    setup_ok = true;
+                    break;
+                }
+            }
+            Ok(Message::Binary(data)) => {
+                let text = String::from_utf8_lossy(&data).to_string();
+                if handle_server_message(&text, on_interim, &mut final_text, true)?.is_some() {
+                    setup_ok = true;
+                    break;
+                }
+            }
+            Ok(Message::Close(_)) => return Err("Gemini Live menutup koneksi saat setup".into()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("Gemini Live setup gagal: {e}")),
+        }
+    }
+    if !setup_ok {
+        return Err("Gemini Live setup timeout".into());
+    }
+
+    let mut pending: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES * 2);
+    push_samples(&mut ws, &mut pending, initial_samples)?;
+    drain(&mut ws, on_interim, &mut final_text)?;
+
+    // Stream live chunks until the recorder closes the channel or cancels.
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("dibatalkan".into());
+        }
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(chunk) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                push_samples(&mut ws, &mut pending, &chunk)?;
+                if let Some(text) = drain(&mut ws, on_interim, &mut final_text)? {
+                    // Final arrived before the recorder ended (rare); keep it and
+                    // stop consuming the channel.
+                    return Ok(text);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(text) = drain(&mut ws, on_interim, &mut final_text)? {
+                    return Ok(text);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    // Flush a partial chunk so short trailing words are not lost.
+    if !pending.is_empty() {
+        send_audio(&mut ws, &pending)?;
+        pending.clear();
+    }
+    let end = json!({"realtimeInput": {"audioStreamEnd": true}});
+    send_json(&mut ws, &end)?;
+
+    let deadline = Instant::now() + cfg.final_timeout.max(Duration::from_millis(250));
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("dibatalkan".into());
+        }
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                if let Some(final_text) =
+                    handle_server_message(&text, on_interim, &mut final_text, false)?
+                {
+                    return Ok(final_text);
+                }
+            }
+            Ok(Message::Binary(data)) => {
+                let text = String::from_utf8_lossy(&data).to_string();
+                if let Some(final_text) =
+                    handle_server_message(&text, on_interim, &mut final_text, false)?
+                {
+                    return Ok(final_text);
+                }
+            }
+            Ok(Message::Close(_)) => break,
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("Gemini Live final gagal: {e}")),
+        }
+    }
+    final_text.ok_or_else(|| "Gemini Live tidak mengirim transkrip final".to_string())
+}
+
+fn push_samples(
+    ws: &mut WebSocket<MaybeTlsStream<std::net::TcpStream>>,
+    pending: &mut Vec<f32>,
+    samples: &[f32],
+) -> Result<(), String> {
+    pending.extend_from_slice(samples);
+    while pending.len() >= CHUNK_SAMPLES {
+        let chunk: Vec<f32> = pending.drain(..CHUNK_SAMPLES).collect();
+        send_audio(ws, &chunk)?;
+    }
+    Ok(())
+}
+
+fn build_setup(cfg: &LiveConfig) -> Value {
+    let model = cfg.model.trim();
+    let model = if model.is_empty() {
+        "gemini-transcribe-live-1"
+    } else {
+        model
+    };
+    let mut transcription = json!({});
+    if !cfg.language_codes.is_empty() {
+        transcription["languageCodes"] = json!(cfg
+            .language_codes
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>());
+    }
+    if !cfg.vocabulary.is_empty() {
+        let vocab: Vec<&str> = cfg
+            .vocabulary
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .take(1000)
+            .collect();
+        transcription["customVocabulary"] = json!(vocab);
+    }
+    json!({
+        "setup": {
+            "model": format!("models/{model}"),
+            "generationConfig": {"responseModalities": ["TEXT"]},
+            "inputAudioTranscription": transcription,
+        }
+    })
+}
+
+fn send_json(
+    ws: &mut WebSocket<MaybeTlsStream<std::net::TcpStream>>,
+    value: &Value,
+) -> Result<(), String> {
+    let text =
+        serde_json::to_string(value).map_err(|e| format!("Gemini Live encode JSON gagal: {e}"))?;
+    ws.send(Message::Text(text.into()))
+        .map_err(|e| format!("Gemini Live kirim gagal: {e}"))
+}
+
+fn send_audio(
+    ws: &mut WebSocket<MaybeTlsStream<std::net::TcpStream>>,
+    samples: &[f32],
+) -> Result<(), String> {
+    if samples.is_empty() {
+        return Ok(());
+    }
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        let v = if s.is_finite() {
+            (s.clamp(-1.0, 1.0) * 32767.0).round() as i16
+        } else {
+            0
+        };
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let audio = json!({
+        "realtimeInput": {
+            "audio": {
+                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                "mimeType": "audio/pcm;rate=16000",
+            }
+        }
+    });
+    send_json(ws, &audio)
+}
+
+/// Parse one server message. Returns Ok(Some(final)) when a final transcript is
+/// seen, Ok(None) otherwise, Err on a server error.
+fn handle_server_message(
+    text: &str,
+    on_interim: &mut dyn FnMut(&str),
+    final_text: &mut Option<String>,
+    setup_only: bool,
+) -> Result<Option<String>, String> {
+    let value: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    if let Some(err) = value.get("error") {
+        return Err(format!("Gemini Live error: {err}"));
+    }
+    if setup_only && (value.get("setupComplete").is_some() || value.get("setup_complete").is_some())
+    {
+        return Ok(Some(String::new()));
+    }
+    let content = value
+        .get("serverContent")
+        .or_else(|| value.get("server_content"));
+    let Some(content) = content else {
+        return Ok(None);
+    };
+    if let Some(interim) = content
+        .get("interimInputTranscription")
+        .or_else(|| content.get("interim_input_transcription"))
+    {
+        if let Some(t) = interim.get("text").and_then(|t| t.as_str()) {
+            let t = t.trim();
+            if !t.is_empty() {
+                on_interim(t);
+            }
+        }
+    }
+    if let Some(final_part) = content
+        .get("inputTranscription")
+        .or_else(|| content.get("input_transcription"))
+    {
+        if let Some(t) = final_part.get("text").and_then(|t| t.as_str()) {
+            let t = t.trim();
+            if !t.is_empty() {
+                *final_text = Some(t.to_string());
+                return Ok(Some(t.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn drain(
+    ws: &mut WebSocket<MaybeTlsStream<std::net::TcpStream>>,
+    on_interim: &mut dyn FnMut(&str),
+    final_text: &mut Option<String>,
+) -> Result<Option<String>, String> {
+    loop {
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                if let Some(final_text) =
+                    handle_server_message(&text, on_interim, final_text, false)?
+                {
+                    return Ok(Some(final_text));
+                }
+            }
+            Ok(Message::Binary(data)) => {
+                let text = String::from_utf8_lossy(&data).to_string();
+                if let Some(final_text) =
+                    handle_server_message(&text, on_interim, final_text, false)?
+                {
+                    return Ok(Some(final_text));
+                }
+            }
+            Ok(Message::Close(_)) => return Err("Gemini Live menutup koneksi".into()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
+            {
+                return Ok(None)
+            }
+            Err(e) => return Err(format!("Gemini Live baca gagal: {e}")),
+        }
+    }
+}
+
+fn set_read_timeout(
+    stream: &MaybeTlsStream<std::net::TcpStream>,
+    timeout: Option<Duration>,
+) -> std::io::Result<()> {
+    match stream {
+        MaybeTlsStream::Plain(s) => s.set_read_timeout(timeout),
+        MaybeTlsStream::Rustls(s) => s.sock.set_read_timeout(timeout),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    fn wait_messages(ws: &mut WebSocket<std::net::TcpStream>, n: usize) -> Vec<Value> {
+        let mut out = Vec::new();
+        while out.len() < n {
+            match ws.read() {
+                Ok(Message::Text(t)) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                        out.push(v);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn live_streams_setup_audio_and_final() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let setup = wait_messages(&mut ws, 1).remove(0);
+            assert_eq!(setup["setup"]["model"], "models/gemini-transcribe-live-1");
+            ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()))
+                .unwrap();
+            let audio = wait_messages(&mut ws, 1).remove(0);
+            let data = audio["realtimeInput"]["audio"]["data"].as_str().unwrap();
+            assert!(!data.is_empty());
+            ws.send(Message::Text(
+                r#"{"serverContent":{"interimInputTranscription":{"text":"buka"}}}"#.into(),
+            ))
+            .unwrap();
+            ws.send(Message::Text(
+                r#"{"serverContent":{"inputTranscription":{"text":"Buka chat."}}}"#.into(),
+            ))
+            .unwrap();
+            // Keep reading until the client closes; otherwise the client's
+            // trailing audio/streamEnd write races a closed socket (Broken pipe).
+            loop {
+                match ws.read() {
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        let cfg = LiveConfig {
+            ws_url: Some(format!("ws://127.0.0.1:{port}")),
+            final_timeout: Duration::from_millis(800),
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        tx.send(vec![0.05f32; 3200]).unwrap();
+        drop(tx);
+        let mut interims = Vec::new();
+        let mut cb = |t: &str| interims.push(t.to_string());
+        let final_text =
+            transcribe_live(&cfg, &[0.0f32; 1600], rx, &mut cb, &AtomicBool::new(false))
+                .expect("live final");
+        assert_eq!(final_text, "Buka chat.");
+        assert_eq!(interims, vec!["buka".to_string()]);
+        server.join().unwrap();
+    }
+}

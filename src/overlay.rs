@@ -871,6 +871,43 @@ fn orb_hide_inner(shared: &Shared) -> Result<(), String> {
 
 /// Glide the AI orb to a target without moving the real pointer (used by the
 /// overlay pointer tool when `move_cursor` is false).
+/// v0.13: show/update the animated orb caption bubble (live user transcript,
+/// final user transcript, or assistant speech text). `ttl_ms` = None means
+/// sticky until `orb_caption_hide`; otherwise the overlay auto-hides it.
+pub fn orb_caption(
+    shared: &Shared,
+    role: &str,
+    text: &str,
+    ttl_ms: Option<u64>,
+) -> Result<(), String> {
+    if text.trim().is_empty() || !orb_overlay_enabled(shared) {
+        return Ok(());
+    }
+    ensure_started(shared)?;
+    let mut params = json!({
+        "action": "caption",
+        "role": role,
+        "text": text,
+    });
+    if let Some(ttl) = ttl_ms {
+        params["ttl_ms"] = json!(ttl);
+    }
+    request("orb", params, Duration::from_millis(900))?;
+    Ok(())
+}
+
+/// v0.13: hide the orb caption after `delay_ms` (e.g. 4 s after TTS ends).
+pub fn orb_caption_hide(shared: &Shared, delay_ms: u64) {
+    if !orb_overlay_enabled(shared) {
+        return;
+    }
+    let _ = request(
+        "orb",
+        json!({"action": "caption_hide", "delay_ms": delay_ms}),
+        Duration::from_millis(800),
+    );
+}
+
 pub fn orb_glide(shared: &Shared, x: f32, y: f32, label: &str) -> Result<(), String> {
     ensure_started(shared)?;
     let (pinned, auto_hide_ms) = {
@@ -1384,7 +1421,16 @@ pub fn orb_cli(arg: &str, shared: &Shared, _tx: &BackendTx) -> Result<String, St
             set_orb_state(shared, st)?;
             Ok(format!("orb: state {st}"))
         }
-        other => Err(format!("orb: perintah tidak dikenal '{other}' (show|hide|toggle|pin|unpin|reset|act|bubble|state|status)")),
+        "caption" => {
+            let role = parts.next().unwrap_or("interim");
+            let text = parts.collect::<Vec<_>>().join(" ");
+            if text.trim().is_empty() {
+                return Err("usage: xyrion orb caption <interim|user|assistant> <text>".into());
+            }
+            orb_caption(shared, role, &text, None)?;
+            Ok("orb: caption diperbarui".into())
+        }
+        other => Err(format!("orb: perintah tidak dikenal '{other}' (show|hide|toggle|pin|unpin|reset|act|bubble|state|status|caption)")),
     }
 }
 
