@@ -1,6 +1,6 @@
 # Xyrion v0.13 — Plan: stop over-verification, faster STT (Live streaming + quick wins), orb transcript/speech panel
 
-**Status: PLAN ONLY — belum dieksekusi.** Menunggu perintah eksplisit user ("kerjakan"). Basis: v0.12 (`72d616f`, nightly `2026-12-22T23:15:11Z`, terpasang; app PID `246527`). Repo `xyrion`, branch `main`.
+**Status: IMPLEMENTED (2026-12-23).** Basis v0.12 (`72d616f`); shipped as commit `6dc486c` + follow-up `fix(v0.13)` (orb caption `panelEnabled` shadow + shipped status). CI run `51248294847` **success**; nightly published `2026-12-23T04:35:12Z`; nightly tarball SHA-256 verified and installed to `~/.local/bin/xyrion` (binary sha256 `15b24b8daf5eef10cd301691…`). App running from the nightly install.
 
 ---
 

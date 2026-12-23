@@ -20,7 +20,7 @@ Item {
     property var app
     property var th
     property var caption: ({ visible: false, role: "", text: "", seq: 0 })
-    property bool enabled: true
+    property bool panelEnabled: true
 
     signal panelClicked()
     signal closeClicked()
@@ -40,7 +40,7 @@ Item {
         var n = Number(cap.seq)
         return isNaN(n) ? 0 : n
     }
-    readonly property bool wantVisible: enabled && !!(cap && cap.visible) && capText.length > 0
+    readonly property bool wantVisible: panelEnabled && !!(cap && cap.visible) && capText.length > 0
 
     readonly property bool isInterim: capRole === "interim"
     readonly property bool isAssistant: capRole === "assistant"

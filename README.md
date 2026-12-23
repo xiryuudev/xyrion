@@ -98,7 +98,7 @@ What that means in practice:
 - **Gemini Live streaming:** `voice.stt_live = "auto"` (default, on when a Gemini key is set) opens a per-utterance WebSocket to `gemini-transcribe-live-1`, streams 100 ms PCM chunks while you speak (wake turns feed the 3 s pre-roll first), shows interim transcripts in the composer/chat, and uses the Live final transcript as the authoritative command text; wake verification on the Live final uses the same strict phrase matcher (with `split_wake_command`). Any Live failure/time-out falls back to batch STT (primary → other cloud → local). Real-key probe: final transcript 400 ms after stream end.
 - **Orb caption bubble:** an animated panel beside the orb shows the live interim transcript, the final user transcript, and the full assistant speech text while TTS plays (auto-hide 4 s after speech, max ~6 lines + scroll, click opens the chat dashboard, X hides it; it stays above fullscreen overlay scenes by design).
 
-**Evidence:** `/tmp/xyrion-v013/` (turn log with 1-tool overlay task, Live probe output, screenshots), `plan-v0.13.md`; tests 501 lib passed / 0 failed / 7 ignored, fmt clean.
+**Evidence:** `/tmp/xyrion-v013/EVIDENCE.md`, `plan-v0.13.md`; tests 501 lib passed / 0 failed / 7 ignored, fmt clean. CI run `51248294847` success; nightly published `2026-12-23T04:35:12Z`; tarball SHA-256 verified and installed (`~/.local/bin/xyrion`, sha256 `15b24b8daf5eef10…`). Real-key Live probe: final 400 ms after stream end.
 
 ---
 
