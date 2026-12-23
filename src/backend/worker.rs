@@ -2161,21 +2161,53 @@ impl Worker {
                         wake_threshold_live,
                     ) {
                         Some((_, command)) => {
-                            text = command;
-                            stt_engine = "gemini-live".into();
-                            live_verified = true;
-                            crate::voice::log_wake_event(
-                                &self.paths,
-                                json!({
-                                    "event": "live_verify",
-                                    "accepted": true,
-                                    "phrase": wake_phrase_live,
-                                    "transcript": live_text,
-                                    "command": text,
-                                    "live_ms": live_ms,
-                                }),
-                            );
-                            true
+                            // Safety net: when the command recording actually
+                            // contains speech but the Live final only contains
+                            // the wake phrase, the Live session probably
+                            // finalized the pre-roll turn before the command
+                            // audio. Don't accept a phrase-only command then
+                            // send an empty text turn (v0.13 field bug); fall
+                            // back to the batch STT + strict verification path.
+                            if command.trim().is_empty() && !short_command {
+                                crate::voice::log_wake_event(
+                                    &self.paths,
+                                    json!({
+                                        "event": "live_verify",
+                                        "accepted": false,
+                                        "reason": "phrase_only_with_command_audio",
+                                        "phrase": wake_phrase_live,
+                                        "transcript": live_text,
+                                        "command": command,
+                                        "live_ms": live_ms,
+                                        "speech_ms": wake_speech_ms,
+                                    }),
+                                );
+                                false
+                            } else {
+                                text = if command.trim().is_empty() {
+                                    if live_text.trim().is_empty() {
+                                        wake_phrase_live.clone()
+                                    } else {
+                                        live_text.clone()
+                                    }
+                                } else {
+                                    command
+                                };
+                                stt_engine = "gemini-live".into();
+                                live_verified = true;
+                                crate::voice::log_wake_event(
+                                    &self.paths,
+                                    json!({
+                                        "event": "live_verify",
+                                        "accepted": true,
+                                        "phrase": wake_phrase_live,
+                                        "transcript": live_text,
+                                        "command": text,
+                                        "live_ms": live_ms,
+                                    }),
+                                );
+                                true
+                            }
                         }
                         None => {
                             crate::voice::log_wake_event(

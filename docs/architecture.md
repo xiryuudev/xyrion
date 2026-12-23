@@ -1098,3 +1098,10 @@ Details:
 - `overlay/shell.qml` / `overlay/components/OrbLayer.qml`: `orb caption` / `orb caption_hide` actions, `setCaption/hideCaption/closeCaption`, TTL timer (interim 2 s, user 8 s, assistant sticky until hide), `openDashboard()` on panel click, close event `orb_caption_close`; caption hides when the bubble/menu/pointer is open.
 - `src/overlay.rs`: `orb_caption(role, text, ttl_ms)` / `orb_caption_hide(delay_ms)` + CLI `xyrion orb caption <role> <text>`.
 - `src/backend/worker.rs`: clears interim on listening/reject, shows the final user transcript (8 s TTL) and the full assistant speech text (sticky) while TTS plays, hides the caption 4 s after speech ends.
+
+### 16.3.1 Hotfix — premature Live finals (2026-12-23)
+
+- Field bug: with wake Live streaming, the 3 s pre-roll is sent as a burst, so the server can finalize that turn ("Hey Xyrion") **before** the command audio is streamed. `transcribe_live` returned that early final immediately, dropping the command; the worker then accepted a phrase-only command, sent an empty text turn, and the state could stay "Listening".
+- `src/stt_live.rs::transcribe_live` no longer returns on finals that arrive before `audioStreamEnd`; it keeps streaming and returns the latest final after the stream ends (the tracked final is still used when the server sends no second final).
+- `src/backend/worker.rs` adds a safety net: when the Live final contains only the wake phrase **but the command recording has speech** (`!short_command`), it logs `live_verify reason=phrase_only_with_command_audio` and falls back to the batch STT + strict verification path instead of accepting an empty command. A true phrase-only activation (no command speech) still uses the wake phrase as the text, so it no longer sends an empty turn.
+- Mock test updated: the server now sends a premature final before `audioStreamEnd` and the authoritative final after it; the client must keep streaming and return the latter.

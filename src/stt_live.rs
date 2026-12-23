@@ -106,6 +106,13 @@ const CHUNK_SAMPLES: usize = SAMPLE_RATE / 10; // 100 ms
 ///   sender signals end-of-utterance.
 /// * `on_interim` receives every distinct non-empty interim text.
 /// * `cancel` can stop the session early (returns `Err("dibatalkan")`).
+///
+/// Finals that arrive **before** `audioStreamEnd` are tracked but not returned
+/// early. With a wake pre-roll sent as a burst, the server can finalize the
+/// pre-roll turn ("Hei Xyrion") before the command audio has been streamed;
+/// returning that early would truncate the command. The transcript returned is
+/// the latest final after the stream ends (or the tracked one when the server
+/// sent no second final).
 pub fn transcribe_live(
     cfg: &LiveConfig,
     initial_samples: &[f32],
@@ -199,16 +206,16 @@ pub fn transcribe_live(
                     continue;
                 }
                 push_samples(&mut ws, &mut pending, &chunk)?;
-                if let Some(text) = drain(&mut ws, on_interim, &mut final_text)? {
-                    // Final arrived before the recorder ended (rare); keep it and
-                    // stop consuming the channel.
-                    return Ok(text);
-                }
+                // IMPORTANT: do not return on a final that arrives while the
+                // recorder is still streaming. Feeding the 3 s wake pre-roll as
+                // a burst makes the server close that turn (final = "Hei
+                // Xyrion") before the command audio is sent; cutting here would
+                // lose the command. Keep streaming and let the post-
+                // audioStreamEnd pass return the authoritative latest final.
+                drain(&mut ws, on_interim, &mut final_text)?;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if let Some(text) = drain(&mut ws, on_interim, &mut final_text)? {
-                    return Ok(text);
-                }
+                drain(&mut ws, on_interim, &mut final_text)?;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -478,6 +485,28 @@ mod tests {
                 r#"{"serverContent":{"interimInputTranscription":{"text":"buka"}}}"#.into(),
             ))
             .unwrap();
+            // Premature final while the recorder is still streaming: the client
+            // must keep streaming (this happens when the wake pre-roll is sent
+            // as a burst and the server closes that turn early).
+            ws.send(Message::Text(
+                r#"{"serverContent":{"inputTranscription":{"text":"Hei Xyrion"}}}"#.into(),
+            ))
+            .unwrap();
+            // Only the final after audioStreamEnd is authoritative.
+            let mut saw_end = false;
+            while !saw_end {
+                match ws.read() {
+                    Ok(Message::Text(t)) => {
+                        let v: Value = serde_json::from_str(&t).unwrap();
+                        if v["realtimeInput"]["audioStreamEnd"].is_boolean() {
+                            saw_end = true;
+                        }
+                    }
+                    Ok(Message::Binary(_)) => {}
+                    Ok(_) => {}
+                    Err(e) => panic!("read before streamEnd: {e}"),
+                }
+            }
             ws.send(Message::Text(
                 r#"{"serverContent":{"inputTranscription":{"text":"Buka chat."}}}"#.into(),
             ))
