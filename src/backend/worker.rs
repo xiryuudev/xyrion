@@ -1131,6 +1131,10 @@ impl Worker {
     fn handle_settings_changed(&mut self) {
         // Re-read the live config from shared state (UI saves then updates shared).
         let cfg = self.config();
+        // v0.15: the Live session captures model/voice/tools/prompt at setup, so
+        // a settings change invalidates it. Drop the handle; the next turn opens
+        // a fresh session with the new configuration.
+        self.live = None;
         // Drop MCP clients so they reconnect lazily with the new server config.
         self.mcp.reset();
         self.wake_false_triggers.clear();
