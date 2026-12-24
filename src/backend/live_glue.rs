@@ -76,6 +76,21 @@ impl Worker {
         let mcp_tools = self.mcp.llm_tools(&cfg.mcp);
         let defs = crate::backend::tools::build_tool_defs(&self.skills, &mcp_tools);
         let decls = live_tools::declarations(&defs, &live_cfg);
+        let live_debug = std::env::var("XYRION_LIVE_DEBUG")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false);
+        if live_debug {
+            let fp = live_tools::fingerprint(&decls);
+            match self.live.as_ref() {
+                Some(h) => eprintln!(
+                    "xyrion live dbg: ensure alive={} fp_lama={:016x} fp_baru={:016x}",
+                    h.is_alive(),
+                    h.fingerprint(),
+                    fp
+                ),
+                None => eprintln!("xyrion live dbg: ensure belum ada sesi, fp_baru={fp:016x}"),
+            }
+        }
         if decls.is_empty() {
             return Err(LiveFailure::Unavailable(
                 "tidak ada tool yang bisa diekspos ke Live".into(),
@@ -216,6 +231,10 @@ impl Worker {
         let mut text = String::new();
         let mut user_text = String::new();
         let mut tool_rounds = 0usize;
+        // Human-readable summaries of successful tools. Used only when the model
+        // turns out not to have sent an output transcript: the user still gets a
+        // truthful chat reply instead of an empty turn.
+        let mut tool_notes: Vec<String> = Vec::new();
         let mut playback = crate::live::speaker::PlaybackSummary::default();
         // Bounded so a stuck engine can never freeze the worker forever.
         let hard_limit = Duration::from_secs(300);
@@ -271,7 +290,8 @@ impl Worker {
                 }
                 LiveEvent::ToolCalls(calls) => {
                     tool_rounds += 1;
-                    let replies = self.execute_live_tools(&calls);
+                    let (replies, notes) = self.execute_live_tools(&calls);
+                    tool_notes.extend(notes);
                     if let Some(handle) = self.live.as_mut() {
                         handle
                             .tool_response(replies)
@@ -331,8 +351,17 @@ impl Worker {
                 }
             }
         }
-        if text.trim().is_empty() && tool_rounds == 0 {
-            return Err(LiveFailure::Empty("Live tidak menghasilkan jawaban".into()));
+        if text.trim().is_empty() {
+            // The model produced no output transcript. If tools ran, their
+            // summaries make an honest chat reply; if audio was already heard,
+            // never fall back (that would speak twice).
+            if !tool_notes.is_empty() {
+                text = tool_notes.join("\n");
+            } else if playback.samples_played > 0 || self.cancelled() {
+                text = "(jawaban suara)".to_string();
+            } else {
+                return Err(LiveFailure::Empty("Live tidak menghasilkan jawaban".into()));
+            }
         }
         crate::state::with_shared(&self.shared, |s| {
             s.assistant_interim.clear();
@@ -349,8 +378,12 @@ impl Worker {
     }
 
     /// Execute the tools the model asked for and build the responses.
-    fn execute_live_tools(&mut self, calls: &[LiveToolCall]) -> Vec<ToolReply> {
+    ///
+    /// Returns the tool responses plus a human-readable note per successful
+    /// tool (the fallback chat text when the model sends no transcript).
+    fn execute_live_tools(&mut self, calls: &[LiveToolCall]) -> (Vec<ToolReply>, Vec<String>) {
         let mut replies = Vec::with_capacity(calls.len());
+        let mut notes: Vec<String> = Vec::new();
         for call in calls {
             crate::state::with_shared(&self.shared, |s| {
                 s.set_state(
@@ -388,6 +421,12 @@ impl Worker {
                     images.push((sniff_image_mime(&bytes), bytes));
                 }
             }
+            if outcome.ok {
+                let note = outcome.summary.trim();
+                if !note.is_empty() {
+                    notes.push(note.to_string());
+                }
+            }
             let result = if outcome.ok {
                 outcome.content.clone()
             } else {
@@ -401,7 +440,7 @@ impl Worker {
                 scheduling: None,
             });
         }
-        replies
+        (replies, notes)
     }
 }
 
@@ -414,6 +453,12 @@ impl Worker {
     pub(crate) fn finish_live_turn(&mut self, user_text: &str, detail: LiveTurnDetail) {
         let reply = detail.text.trim().to_string();
         if reply.is_empty() {
+            // Nothing to show, but the turn is over: clear the interim state and
+            // go back to Idle instead of leaving the UI stuck on "Thinking".
+            self.reset_live_interim();
+            if !self.cancelled() && !self.shutdown {
+                self.set_state(AssistantState::Idle, "Siap");
+            }
             return;
         }
         let mut step = format!(
@@ -444,6 +489,14 @@ impl Worker {
         }
     }
 
+    /// Clear the live caption/interim fields at the end of a Live turn.
+    fn reset_live_interim(&self) {
+        crate::state::with_shared(&self.shared, |s| {
+            s.assistant_interim.clear();
+            s.voice_interim.clear();
+        });
+    }
+
     /// Decide what to do after a Live failure. Returns `true` when the caller
     /// should continue with the HTTP profile for the same turn.
     pub(crate) fn live_fallback(&mut self, failure: &LiveFailure, user_text: &str) -> bool {
@@ -456,8 +509,12 @@ impl Worker {
             } => (message.clone(), *heard_audio),
             LiveFailure::Empty(message) => (message.clone(), false),
         };
-        // The session is unusable: drop it so the next turn starts clean.
-        self.live = None;
+        // A transport/protocol failure leaves the session unusable: drop it so
+        // the next turn starts clean. An empty reply does not — the socket is
+        // still healthy and the warm session should be reused.
+        if matches!(failure, LiveFailure::Transport { .. }) {
+            self.live = None;
+        }
         let _ = user_text;
         eprintln!("xyrion live: gagal ({reason})");
 

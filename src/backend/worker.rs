@@ -2047,7 +2047,13 @@ impl Worker {
         // separate Live/batch STT pass afterwards. The recording thread tees
         // 16 kHz mono chunks into the engine; the captured samples are still
         // returned so the batch-STT fallback can run if Live fails.
-        let live_voice = self.live_brain_enabled();
+        //
+        // Wake-origin turns are the exception: the v0.13 wake verification
+        // (phrase must be present in the pre-roll + command transcript) stays
+        // in front of the model so a false KWS trigger never reaches the Live
+        // brain. Once verified, `handle_user_text` sends the command as a Live
+        // text turn, whose answer is still native audio.
+        let live_voice = self.live_brain_enabled() && !from_wake;
         let live_cmd = if live_voice {
             match self.begin_live_voice_turn() {
                 Ok(()) => self.live.as_ref().map(|h| h.command_sender()),
@@ -2089,7 +2095,7 @@ impl Worker {
             return;
         }
         let recorded = self.wait_result(&rx, false);
-        if let Some(recording) = live_recording {
+        if let Some(mut recording) = live_recording {
             recording.finish();
         }
         let record_ms = voice_t0.elapsed().as_millis() as u64;
@@ -2150,6 +2156,20 @@ impl Worker {
         };
         let short_command = samples.is_empty() || duration < 0.15;
         if short_command && !from_wake {
+            // A Live voice turn was opened before recording: close it cleanly so
+            // any noise the server's own VAD saw cannot turn into a spoken reply.
+            if live_voice && self.live.is_some() {
+                if let Some(h) = self.live.as_mut() {
+                    let _ = h.end_audio();
+                    let _ = h.interrupt();
+                }
+                while self
+                    .live
+                    .as_ref()
+                    .and_then(|h| h.next_event(std::time::Duration::from_millis(5)))
+                    .is_some()
+                {}
+            }
             crate::state::with_shared(&self.shared, |s| {
                 s.add_activity(
                     ActivityKind::Stt,

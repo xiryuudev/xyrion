@@ -114,6 +114,26 @@ fn language_block(lang: Lang) -> String {
     body.to_string()
 }
 
+/// Response language for the Live brain.
+///
+/// The Live brain is a *voice* assistant: its default must be the language the
+/// user actually speaks (`voice.stt_language`, or Indonesian when that is
+/// `auto`), not the UI locale. On a machine with `LANG=en_US` and an Indonesian
+/// user the UI is English, so keying off `ui.language = "auto"` made the model
+/// answer in English. An explicit `ui.language = "en"`/`"id"` still wins.
+fn live_language(cfg: &Config) -> Lang {
+    let ui = cfg.ui.language.trim().to_ascii_lowercase();
+    if ui != "auto" && !ui.is_empty() {
+        return i18n::resolve(&ui);
+    }
+    let stt = cfg.voice.stt_language.trim().to_ascii_lowercase();
+    if stt.starts_with("en") {
+        Lang::En
+    } else {
+        Lang::Id
+    }
+}
+
 /// System instruction for a Gemini Live (native audio) session.
 pub fn build_live_prompt(
     cfg: &Config,
@@ -124,7 +144,7 @@ pub fn build_live_prompt(
     // The skill catalog is intentionally omitted; only the existence of the
     // `skill_<slug>` family is mentioned (see the module docs).
     let _ = skills;
-    let lang = i18n::resolve(&cfg.ui.language);
+    let lang = live_language(cfg);
     let now = chrono::Local::now();
 
     let mut p = String::new();
@@ -263,6 +283,25 @@ mod tests {
         assert!(p.contains("Konten kaya"));
         // Voice phrasing: nothing may be read from a structured contract.
         assert!(!p.contains("\"speech\""), "no JSON speech field");
+    }
+
+    #[test]
+    fn language_auto_prefers_the_spoken_language() {
+        // Default config: ui.language = "auto", voice.stt_language = "auto".
+        // Even with LANG=en_US the voice assistant defaults to Indonesian.
+        let cfg = cfg_with_lang("auto");
+        let p = build_live_prompt(&cfg, &[], &[], &[]);
+        assert!(p.contains("RESPOND IN INDONESIAN"));
+
+        // An explicit STT language of English flips the default.
+        let mut cfg = cfg_with_lang("auto");
+        cfg.voice.stt_language = "en-US".into();
+        assert!(build_live_prompt(&cfg, &[], &[], &[]).contains("RESPOND IN ENGLISH"));
+
+        // An explicit UI language still wins over STT.
+        let mut cfg = cfg_with_lang("en");
+        cfg.voice.stt_language = "id".into();
+        assert!(build_live_prompt(&cfg, &[], &[], &[]).contains("RESPOND IN ENGLISH"));
     }
 
     #[test]

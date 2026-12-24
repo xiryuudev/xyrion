@@ -165,6 +165,11 @@ impl LiveHandle {
                     turn_text: String::new(),
                     turn_user_text: String::new(),
                     turn_active: false,
+                    tool_pending: false,
+                    awaiting_answer: false,
+                    tool_phase_end_seen: false,
+                    empty_answer_since: None,
+                    audio_failed: false,
                     pending_tool_since: None,
                     last_activity: Instant::now(),
                     connects: 0,
@@ -327,6 +332,23 @@ struct Engine {
     turn_text: String,
     turn_user_text: String,
     turn_active: bool,
+    /// A `toolCall` was received and its `toolResponse` has not been sent yet.
+    tool_pending: bool,
+    /// A `toolResponse` was sent and no model content (audio, transcript or a
+    /// new tool call) has arrived since. The server closes the *tool-call
+    /// phase* with its own `turnComplete` before it starts the answer phase
+    /// (measured: toolCall → turnComplete → toolResponse → audio/transcript →
+    /// turnComplete; the phase-1 marker can even arrive before we send the
+    /// response). Only a `turnComplete` with no open tool phase ends the turn.
+    awaiting_answer: bool,
+    /// A tool-phase `turnComplete` was seen. When the answer phase then stays
+    /// silent, `empty_answer_since` bounds the wait so a missing answer can
+    /// never hang the worker.
+    tool_phase_end_seen: bool,
+    empty_answer_since: Option<Instant>,
+    /// Set once audio playback fails (no output device): skip later chunks and
+    /// log once instead of retrying the device for every 100 ms packet.
+    audio_failed: bool,
     pending_tool_since: Option<Instant>,
     last_activity: Instant,
     connects: u32,
@@ -345,7 +367,12 @@ impl Engine {
             tools: self.decls.clone(),
             context_tokens: self.live_cfg.context_tokens,
             history_turns: self.live_cfg.history_turns,
-            ws_url: None,
+            // `XYRION_LIVE_WS_URL` points the engine at a mock/proxy endpoint
+            // (same convention as `XYRION_STT_*_BASE_URL`); unset in normal use.
+            ws_url: std::env::var("XYRION_LIVE_WS_URL")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
             setup_timeout: Duration::from_secs(10),
         }
     }
@@ -430,6 +457,11 @@ impl Engine {
                 self.turn_text.clear();
                 self.turn_user_text.clear();
                 self.turn_active = true;
+                self.tool_pending = false;
+                self.awaiting_answer = false;
+                self.tool_phase_end_seen = false;
+                self.empty_answer_since = None;
+                self.audio_failed = false;
                 self.pending_tool_since = None;
                 self.speaker = Some(LiveSpeaker::new(&self.shared));
                 self.last_activity = Instant::now();
@@ -455,6 +487,11 @@ impl Engine {
                 self.turn_text.clear();
                 self.turn_user_text = text.clone();
                 self.turn_active = true;
+                self.tool_pending = false;
+                self.awaiting_answer = false;
+                self.tool_phase_end_seen = false;
+                self.empty_answer_since = None;
+                self.audio_failed = false;
                 self.pending_tool_since = None;
                 self.speaker = Some(LiveSpeaker::new(&self.shared));
                 self.last_activity = Instant::now();
@@ -478,6 +515,16 @@ impl Engine {
                 if let Some(session) = self.session.as_mut() {
                     session.send_tool_response(&responses)?;
                 }
+                // The server may already have closed the tool-call phase (its
+                // bare turnComplete can arrive before this response is sent), or
+                // it closes it right after; either way the answer follows and
+                // must not be cut short. Start the silence grace only if the
+                // phase marker was already seen.
+                self.tool_pending = false;
+                self.awaiting_answer = true;
+                if self.tool_phase_end_seen {
+                    self.empty_answer_since = Some(Instant::now());
+                }
                 self.pending_tool_since = None;
                 self.last_activity = Instant::now();
                 Ok(())
@@ -487,6 +534,10 @@ impl Engine {
                     speaker.stop(&self.shared);
                 }
                 self.turn_active = false;
+                self.tool_pending = false;
+                self.awaiting_answer = false;
+                self.tool_phase_end_seen = false;
+                self.empty_answer_since = None;
                 self.pending_tool_since = None;
                 self.last_activity = Instant::now();
                 Ok(())
@@ -543,25 +594,48 @@ impl Engine {
                     return Err(e);
                 }
             };
+            if std::env::var("XYRION_LIVE_DEBUG")
+                .map(|v| !v.is_empty() && v != "0")
+                .unwrap_or(false)
+            {
+                eprintln!(
+                    "xyrion live dbg: {:?} pending={} awaiting={} active={} text_len={}",
+                    live_message_tag(&message),
+                    self.tool_pending,
+                    self.awaiting_answer,
+                    self.turn_active,
+                    self.turn_text.chars().count()
+                );
+            }
             match message {
                 LiveMessage::SetupComplete => {}
                 LiveMessage::UserText(text) => {
                     self.turn_user_text.push_str(&text);
+                    self.content_arrived();
                     self.last_activity = Instant::now();
                     self.emit(LiveEvent::UserTranscript(text));
                 }
                 LiveMessage::AssistantText(text) => {
                     self.turn_text.push_str(&text);
+                    self.content_arrived();
                     self.last_activity = Instant::now();
                     self.emit(LiveEvent::AssistantText(text));
                 }
                 LiveMessage::Audio(samples) => {
                     self.last_activity = Instant::now();
+                    self.content_arrived();
+                    // Audio playback failure must not stop event processing: the
+                    // turn still has a transcript to save (e.g. headless output
+                    // device). Log once per turn, then keep draining events.
+                    if self.audio_failed {
+                        continue;
+                    }
                     if let Some(speaker) = self.speaker.as_mut() {
                         let raw_len = samples.len() * 2;
                         if let Err(e) = speaker.push(&samples, raw_len, &self.shared) {
                             eprintln!("xyrion live: gagal memutar audio: {e}");
-                            return Ok(());
+                            self.audio_failed = true;
+                            continue;
                         }
                         if speaker.heard_audio() {
                             self.heard_audio.store(true, Ordering::SeqCst);
@@ -575,11 +649,16 @@ impl Engine {
                     }
                 }
                 LiveMessage::ToolCalls(calls) => {
+                    self.tool_pending = true;
+                    self.awaiting_answer = false;
+                    self.tool_phase_end_seen = false;
+                    self.empty_answer_since = None;
                     self.pending_tool_since = Some(Instant::now());
                     self.last_activity = Instant::now();
                     self.emit(LiveEvent::ToolCalls(calls));
                 }
                 LiveMessage::ToolCallCancelled(ids) => {
+                    self.tool_pending = false;
                     self.pending_tool_since = None;
                     self.emit(LiveEvent::ToolCancelled(ids));
                 }
@@ -587,19 +666,30 @@ impl Engine {
                     if let Some(speaker) = self.speaker.as_mut() {
                         speaker.stop(&self.shared);
                     }
+                    self.tool_pending = false;
+                    self.awaiting_answer = false;
+                    self.tool_phase_end_seen = false;
+                    self.empty_answer_since = None;
                     self.pending_tool_since = None;
                     self.emit(LiveEvent::Interrupted);
                 }
-                LiveMessage::TurnComplete | LiveMessage::GenerationComplete => {
-                    let playback = match self.speaker.as_mut() {
-                        Some(speaker) => speaker.finish(&self.shared),
-                        None => PlaybackSummary::default(),
-                    };
-                    let text = std::mem::take(&mut self.turn_text);
-                    if self.turn_active {
-                        self.turn_active = false;
-                        self.emit(LiveEvent::TurnDone { text, playback });
+                // `generationComplete` only means "this response finished
+                // generating"; the turn is not over until `turnComplete`.
+                LiveMessage::GenerationComplete => {
+                    self.last_activity = Instant::now();
+                }
+                LiveMessage::TurnComplete => {
+                    if self.tool_pending || self.awaiting_answer {
+                        // End of a tool-call phase, not of the user's turn: the
+                        // tool response / answer (audio + transcript) comes next.
+                        self.tool_phase_end_seen = true;
+                        if self.awaiting_answer {
+                            self.empty_answer_since = Some(Instant::now());
+                        }
+                        self.last_activity = Instant::now();
+                        continue;
                     }
+                    self.finish_turn();
                 }
                 LiveMessage::GoAway { time_left_ms } => {
                     self.emit(LiveEvent::Reconnecting {
@@ -621,8 +711,45 @@ impl Engine {
         }
     }
 
+    /// Any model content (audio, transcript, new tool call) means the answer
+    /// phase has started: a tool-phase `turnComplete` seen before it was not
+    /// the end of the turn.
+    fn content_arrived(&mut self) {
+        self.awaiting_answer = false;
+        self.tool_phase_end_seen = false;
+        self.empty_answer_since = None;
+    }
+
+    /// Finalize the current user turn: flush playback and emit `TurnDone`.
+    fn finish_turn(&mut self) {
+        let playback = match self.speaker.as_mut() {
+            Some(speaker) => speaker.finish(&self.shared),
+            None => PlaybackSummary::default(),
+        };
+        let text = std::mem::take(&mut self.turn_text);
+        self.tool_pending = false;
+        self.awaiting_answer = false;
+        self.tool_phase_end_seen = false;
+        self.empty_answer_since = None;
+        self.pending_tool_since = None;
+        if self.turn_active {
+            self.turn_active = false;
+            self.emit(LiveEvent::TurnDone { text, playback });
+        }
+    }
+
     fn housekeeping(&mut self) {
         let idle = self.last_activity.elapsed();
+        // A tool-phase turnComplete was followed by no answer content at all:
+        // finalize after a short grace so an empty answer cannot hang the
+        // worker's turn loop (the worker then falls back to tool summaries).
+        if self.turn_active {
+            if let Some(since) = self.empty_answer_since {
+                if since.elapsed() >= Duration::from_secs(6) {
+                    self.finish_turn();
+                }
+            }
+        }
         // Keep the session alive while a tool is pending: the server closes the
         // socket after 120 s without client activity (measured 119.8 s).
         if self.pending_tool_since.is_some() {
@@ -639,15 +766,33 @@ impl Engine {
         // inactivity timeout and freeing one of the 5 free-tier slots.
         let idle_close = Duration::from_secs(self.live_cfg.idle_close_s.clamp(30, 110));
         if self.session.is_some() && !self.turn_active && idle >= idle_close {
+            // Capture the resumption handle BEFORE taking the session (taking
+            // first left `handle` untouched, so the next turn was a cold start).
+            if let Some(h) = self.session.as_ref().and_then(|s| s.handle()) {
+                self.handle = Some(h.to_string());
+            }
             if let Some(mut session) = self.session.take() {
-                self.handle = self
-                    .session
-                    .as_ref()
-                    .and_then(|s| s.handle())
-                    .map(|h| h.to_string());
                 session.close();
             }
         }
+    }
+}
+
+/// Short label for the debug trace (never includes payloads/text).
+fn live_message_tag(message: &LiveMessage) -> &'static str {
+    match message {
+        LiveMessage::SetupComplete => "setupComplete",
+        LiveMessage::AssistantText(_) => "assistantText",
+        LiveMessage::UserText(_) => "userText",
+        LiveMessage::Audio(_) => "audio",
+        LiveMessage::ToolCalls(_) => "toolCalls",
+        LiveMessage::ToolCallCancelled(_) => "toolCallCancelled",
+        LiveMessage::Interrupted => "interrupted",
+        LiveMessage::TurnComplete => "turnComplete",
+        LiveMessage::GoAway { .. } => "goAway",
+        LiveMessage::ResumptionHandle(_) => "resumptionHandle",
+        LiveMessage::GenerationComplete => "generationComplete",
+        LiveMessage::Other(_) => "other",
     }
 }
 
@@ -675,5 +820,194 @@ mod tests {
             slot.store(999, Ordering::SeqCst);
         }
         assert_eq!(slot.load(Ordering::SeqCst), 420);
+    }
+
+    // ── Two-phase turn completion (regression, real-key evidence) ──────────
+    //
+    // Measured against gemini-4-live: one user turn that calls a tool produces
+    // TWO `generationComplete` + `turnComplete` pairs — the first closes the
+    // tool-call phase (no audio, no transcript), the second closes the answer.
+    // Treating the first as the end of the turn made `TurnDone` fire with an
+    // empty text, so the reply was never shown or saved and the UI stayed on
+    // "Thinking". This drives a mock WebSocket through that exact sequence.
+
+    type MockWs = tungstenite::WebSocket<std::net::TcpStream>;
+
+    /// `XYRION_LIVE_WS_URL` is process-global, so the two mock-server tests must
+    /// not set it concurrently.
+    static LIVE_WS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn mock_read_json(ws: &mut MockWs) -> serde_json::Value {
+        loop {
+            match ws.read() {
+                Ok(tungstenite::Message::Text(text)) => {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                        return v;
+                    }
+                }
+                Ok(tungstenite::Message::Binary(bytes)) => {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        return v;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => panic!("mock server read gagal: {e}"),
+            }
+        }
+    }
+
+    fn mock_send(ws: &mut MockWs, json: &str) {
+        ws.send(tungstenite::Message::Text(json.into()))
+            .expect("mock server send");
+    }
+
+    /// Drive the mock server through the real two-phase tool sequence.
+    ///
+    /// `early = true` reproduces the order observed in the app: the server emits
+    /// the tool-phase `generationComplete` + `turnComplete` immediately after
+    /// `toolCall`, before the client has even sent `toolResponse`.
+    /// `early = false` reproduces the order observed in a slow-tool probe:
+    /// the markers arrive right after `toolResponse`.
+    fn mock_tool_turn_sequence(ws: &mut MockWs, early: bool) {
+        loop {
+            let frame = mock_read_json(ws);
+            if frame.get("clientContent").is_some() {
+                break;
+            }
+        }
+        mock_send(
+            ws,
+            r#"{"toolCall":{"functionCalls":[{"id":"c1","name":"catatan","args":{"action":"add","body":"beli kopi"}}]}}"#,
+        );
+        let phase_one_end = |ws: &mut MockWs| {
+            mock_send(ws, r#"{"serverContent":{"generationComplete":true}}"#);
+            mock_send(ws, r#"{"serverContent":{"turnComplete":true}}"#);
+        };
+        if early {
+            phase_one_end(ws);
+        }
+        loop {
+            let frame = mock_read_json(ws);
+            if frame.get("toolResponse").is_some() {
+                break;
+            }
+        }
+        if !early {
+            phase_one_end(ws);
+        }
+        // The answer phase: transcript, then its own end markers.
+        mock_send(
+            ws,
+            r#"{"serverContent":{"outputTranscription":{"text":"Catatan beli kopi sudah dibuat."}}}"#,
+        );
+        mock_send(ws, r#"{"serverContent":{"generationComplete":true}}"#);
+        mock_send(ws, r#"{"serverContent":{"turnComplete":true}}"#);
+        for _ in 0..100 {
+            match ws.read() {
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Run one typed tool turn against a mock server and return
+    /// `(tool_calls, reply_text, elapsed)`.
+    fn run_mock_tool_turn(early: bool) -> (usize, Option<String>, Duration) {
+        use std::net::TcpListener;
+
+        let _env_guard = LIVE_WS_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut ws = tungstenite::accept(stream).expect("handshake");
+            let setup = mock_read_json(&mut ws);
+            assert!(setup.get("setup").is_some(), "frame pertama harus setup");
+            mock_send(&mut ws, r#"{"setupComplete":{}}"#);
+            mock_tool_turn_sequence(&mut ws, early);
+        });
+
+        std::env::set_var("XYRION_LIVE_WS_URL", format!("ws://127.0.0.1:{port}"));
+        let cfg = crate::config::Config::default();
+        let shared = crate::state::new_shared(cfg.clone());
+        let live_cfg = crate::config::LiveConfig {
+            enabled: true,
+            api_key: "test-key".into(),
+            ..Default::default()
+        };
+        let spawn = LiveHandle::spawn(
+            shared,
+            live_cfg,
+            cfg.voice.clone(),
+            "Kamu Xyrion.".into(),
+            Vec::new(),
+            Vec::new(),
+            Duration::from_secs(5),
+        );
+        std::env::remove_var("XYRION_LIVE_WS_URL");
+        let mut handle = spawn.expect("spawn engine");
+
+        handle.begin_turn().expect("begin");
+        handle.text_turn("buat catatan beli kopi").expect("text");
+
+        let start = Instant::now();
+        let mut tool_calls = 0usize;
+        let mut done: Option<String> = None;
+        let mut done_after = Duration::ZERO;
+        while start.elapsed() < Duration::from_secs(5) {
+            match handle.next_event(Duration::from_millis(100)) {
+                Some(LiveEvent::ToolCalls(calls)) => {
+                    tool_calls += calls.len();
+                    let replies: Vec<ToolReply> = calls
+                        .iter()
+                        .map(|call| ToolReply {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            result: "Sukses: catatan ditambahkan.".into(),
+                            images: Vec::new(),
+                            scheduling: None,
+                        })
+                        .collect();
+                    handle.tool_response(replies).expect("tool response");
+                }
+                Some(LiveEvent::TurnDone { text, .. }) => {
+                    done = Some(text);
+                    done_after = start.elapsed();
+                    break;
+                }
+                Some(LiveEvent::Failed(e)) => panic!("engine gagal: {e}"),
+                _ => {}
+            }
+        }
+        // Closing the handle ends the engine thread and the server thread.
+        drop(handle);
+        let _ = server.join();
+        (tool_calls, done, done_after)
+    }
+
+    #[test]
+    fn tool_phase_turn_complete_before_tool_response_does_not_end_the_turn() {
+        let (tool_calls, done, done_after) = run_mock_tool_turn(true);
+        assert_eq!(tool_calls, 1, "toolCall harus diteruskan sekali");
+        assert_eq!(
+            done.as_deref(),
+            Some("Catatan beli kopi sudah dibuat."),
+            "turnComplete fase tool (sebelum toolResponse) tidak boleh mengakhiri turn"
+        );
+        assert!(
+            done_after >= Duration::from_millis(10),
+            "TurnDone tidak boleh terjadi saat fase tool ({done_after:?})"
+        );
+    }
+
+    #[test]
+    fn tool_phase_turn_complete_after_tool_response_does_not_end_the_turn() {
+        let (tool_calls, done, _) = run_mock_tool_turn(false);
+        assert_eq!(tool_calls, 1);
+        assert_eq!(
+            done.as_deref(),
+            Some("Catatan beli kopi sudah dibuat."),
+            "turnComplete fase tool setelah toolResponse tidak boleh mengakhiri turn"
+        );
     }
 }

@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 /// Forward microphone chunks to the engine while recording runs.
 pub(crate) struct LiveRecording {
     stop: Arc<AtomicBool>,
-    /// Join handle of the forwarding thread (was never detached).
-    _forwarder: std::thread::JoinHandle<()>,
+    /// Forwarder thread; joined in `finish`/`drop` so every queued PCM chunk is
+    /// delivered before the caller sends `audioStreamEnd`.
+    forwarder: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LiveRecording {
@@ -52,13 +53,24 @@ impl LiveRecording {
             .expect("gagal membuat thread xyrion-live-pcm");
         Self {
             stop,
-            _forwarder: forwarder,
+            forwarder: Some(forwarder),
         }
     }
 
-    /// Tell the forwarder to finish after draining what is already queued.
-    pub(crate) fn finish(&self) {
+    /// Signal the forwarder to stop and wait until it has drained the queued
+    /// PCM. Must complete before `audioStreamEnd` is sent, otherwise the end
+    /// marker could overtake the last audio chunks.
+    pub(crate) fn finish(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.forwarder.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for LiveRecording {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
