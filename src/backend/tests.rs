@@ -5004,3 +5004,115 @@ fn live_audio_conversion_and_chunking() {
     audible[INPUT_CHUNK_SAMPLES / 2] = 0.25;
     assert!(!speaker::is_silent(&audible), "sampel 0.25 bukan senyap");
 }
+
+// ── v0.15: voice path through the worker ────────────────────────────────────
+//
+// The microphone itself cannot run in tests, but everything between the
+// recording tee and the saved reply can: `begin_live_voice_turn` opens the
+// session, chunks go through the engine's command channel exactly like
+// `LiveRecording` forwards them, and `run_live_voice_turn` sends audioStreamEnd
+// and returns the transcript. A mock WebSocket stands in for Gemini.
+
+type VoiceMockWs = tungstenite::WebSocket<std::net::TcpStream>;
+
+fn voice_mock_read(ws: &mut VoiceMockWs) -> Value {
+    loop {
+        match ws.read() {
+            Ok(tungstenite::Message::Text(text)) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    return v;
+                }
+            }
+            Ok(tungstenite::Message::Binary(bytes)) => {
+                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                    return v;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => panic!("mock voice read failed: {e}"),
+        }
+    }
+}
+
+fn live_voice_cfg() -> Config {
+    let mut cfg = Config::default();
+    cfg.llm.live.enabled = true;
+    cfg.llm.live.brain = "auto".into();
+    cfg.llm.live.api_key = "test-key".into();
+    cfg
+}
+
+#[test]
+fn live_voice_turn_streams_audio_and_returns_the_transcript() {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let _guard = crate::live::engine::LIVE_WS_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let port = listener.local_addr().expect("addr").port();
+    let audio_chunks = Arc::new(AtomicUsize::new(0));
+    let seen = audio_chunks.clone();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        let mut ws = tungstenite::accept(stream).expect("handshake");
+        let setup = voice_mock_read(&mut ws);
+        assert!(setup.get("setup").is_some());
+        ws.send(tungstenite::Message::Text(r#"{"setupComplete":{}}"#.into()))
+            .expect("setupComplete");
+        let mut ended = false;
+        let mut chunks = 0usize;
+        while !ended {
+            let frame = voice_mock_read(&mut ws);
+            if let Some(ri) = frame.get("realtimeInput") {
+                if ri.get("audio").is_some() {
+                    chunks += 1;
+                }
+                if ri.get("audioStreamEnd").is_some() {
+                    ended = true;
+                }
+            }
+        }
+        seen.store(chunks, Ordering::SeqCst);
+        ws.send(tungstenite::Message::Text(
+            r#"{"serverContent":{"outputTranscription":{"text":"Halo dari suara."}}}"#.into(),
+        ))
+        .expect("transcript");
+        ws.send(tungstenite::Message::Text(
+            r#"{"serverContent":{"turnComplete":true}}"#.into(),
+        ))
+        .expect("turnComplete");
+        for _ in 0..100 {
+            if ws.read().is_err() {
+                break;
+            }
+        }
+    });
+
+    let (mut worker, _shared, root) = live_worker(live_voice_cfg(), "live-voice");
+    std::env::set_var("XYRION_LIVE_WS_URL", format!("ws://127.0.0.1:{port}"));
+    let began = worker.begin_live_voice_turn();
+    let cmd = worker.live.as_ref().map(|h| h.command_sender());
+    std::env::remove_var("XYRION_LIVE_WS_URL");
+    began.expect("begin_live_voice_turn");
+    let cmd = cmd.expect("live handle ada");
+
+    // Same shape as `LiveRecording`'s forwarder: 100 ms chunks pushed into the
+    // engine before the recording ends.
+    for _ in 0..3 {
+        cmd.send(crate::live::LiveCmd::Audio(vec![0.1f32; 1600]))
+            .expect("kirim chunk");
+    }
+    let result = worker.run_live_voice_turn(4800).expect("voice turn");
+    assert_eq!(result.text, "Halo dari suara.");
+    assert_eq!(
+        audio_chunks.load(Ordering::SeqCst),
+        3,
+        "semua chunk audio harus sampai sebelum audioStreamEnd"
+    );
+    drop(worker);
+    let _ = server.join();
+    let _ = fs::remove_dir_all(root);
+}

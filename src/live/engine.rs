@@ -778,6 +778,12 @@ impl Engine {
     }
 }
 
+/// `XYRION_LIVE_WS_URL` is process-global: tests in this module and in
+/// `backend::tests` that point the engine at a mock server must not set it
+/// concurrently.
+#[cfg(test)]
+pub(crate) static LIVE_WS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Short label for the debug trace (never includes payloads/text).
 fn live_message_tag(message: &LiveMessage) -> &'static str {
     match message {
@@ -832,10 +838,6 @@ mod tests {
     // "Thinking". This drives a mock WebSocket through that exact sequence.
 
     type MockWs = tungstenite::WebSocket<std::net::TcpStream>;
-
-    /// `XYRION_LIVE_WS_URL` is process-global, so the two mock-server tests must
-    /// not set it concurrently.
-    static LIVE_WS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn mock_read_json(ws: &mut MockWs) -> serde_json::Value {
         loop {

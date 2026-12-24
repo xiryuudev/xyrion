@@ -361,6 +361,8 @@ fn check_llm_key(cfg: &Config) -> CheckItem {
 /// Handshake bound passed to [`LiveSessionConfig::setup_timeout`].
 const LIVE_SETUP_TIMEOUT: Duration = Duration::from_secs(8);
 /// Hard budget for the whole probe, including DNS/TLS: doctor must never hang.
+/// Only used by the real (non-test) handshake; tests skip the network.
+#[cfg(not(test))]
 const LIVE_CONNECT_BUDGET: Duration = Duration::from_secs(10);
 
 /// `[llm.live]` API key presence. Like [`check_llm_key`], only "present" /
