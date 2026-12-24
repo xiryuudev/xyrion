@@ -15,8 +15,10 @@ pub mod update;
 mod builtin_skills;
 mod checks;
 mod diff;
+pub mod live_glue;
+mod live_voice;
 mod proc;
-mod tools;
+pub mod tools;
 mod worker;
 
 #[cfg(test)]
@@ -147,6 +149,8 @@ pub(crate) enum UpdateTaskResult {
 pub(crate) struct Worker {
     pub(crate) shared: Shared,
     pub(crate) paths: AppPaths,
+    /// v0.15 Gemini Live conversational brain (lazily created, kept warm).
+    pub(crate) live: Option<crate::live::LiveHandle>,
     pub(crate) rx: Receiver<BackendMsg>,
     pub(crate) pending: VecDeque<BackendMsg>,
     pub(crate) db: Database,

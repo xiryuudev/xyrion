@@ -1,17 +1,19 @@
 //! Voice I/O for Xyrion: microphone capture, local STT (whisper.cpp via `whisper-rs`)
-//! and TTS. Speech output supports three providers, tried in fallback order:
-//! free online Google Translate TTS (`google:*`), online `edge-tts` (`edge:*`) and
-//! local Piper (`piper:*` / legacy `tts_model`), with cpal playback and a
-//! `pw-play`/`paplay`/`aplay` fallback.
+//! and TTS. Speech output supports three providers — online `edge-tts` (`edge:*`),
+//! free online Google Translate TTS (`google:*`) and local Piper (`piper:*` /
+//! legacy `tts_model`) — tried in the order configured by `voice.tts_order`
+//! (v0.14: `edge,google,piper` by default, see [`resolve_chain`]), with cpal
+//! playback and a `pw-play`/`paplay`/`aplay` fallback.
 //!
 //! Public surface used by the backend worker:
 //!
 //! * [`record_utterance`] — records one spoken utterance (mono 16 kHz f32 samples) and
 //!   drives `shared.level` with the microphone RMS while recording.
 //! * [`transcribe`] — turns those 16 kHz samples into trimmed text using Whisper.
-//! * [`speak`] — synthesises `text` with the configured TTS voice (Google → Edge →
-//!   Piper fallback for online voices) and plays it, driving `shared.level` with
-//!   the playback amplitude. Honours `shared.cancel` (barge-in / stop button).
+//! * [`speak`] — synthesises `text` with the configured TTS provider chain
+//!   (`voice.tts_order`, falling back only while nothing has been played) and plays
+//!   it, driving `shared.level` with the playback amplitude. Honours
+//!   `shared.cancel` (barge-in / stop button).
 //! * [`stt_model_path`], [`tts_model_path`], [`find_piper`] — path resolution helpers used
 //!   by prompts, the settings UI and `xyrion selftest`.
 //!
@@ -19,7 +21,7 @@
 //! never clears `shared.cancel`; the backend owns those concerns. The only shared field
 //! touched here is `shared.level` (the orb amplitude), together with reading `cancel`.
 
-use crate::config::{AppPaths, AudioConfig, VoiceConfig};
+use crate::config::{AppPaths, AudioConfig, TtsProvider, VoiceConfig};
 use crate::state::{
     with_shared, ActivityKind, AssistantState, BackendMsg, BackendTx, Shared, VoiceOption,
 };
@@ -229,6 +231,23 @@ pub fn record_utterance(
 /// when `finish` becomes true. Used by the backend's `FinishListening` message
 /// (Enter/Send while still listening): recording ends, the recorded audio is
 /// transcribed and sent automatically.
+/// v0.15: record one utterance while teeing 16 kHz mono samples into `live_tx`.
+///
+/// Used by the Gemini Live brain: the model hears the microphone while the user
+/// is still speaking, so the handshake and the first turn overlap with speech
+/// instead of following it. VAD, trimming and the returned samples are identical
+/// to [`record_utterance_until`], so the batch-STT fallback still works.
+pub fn record_utterance_for_live(
+    shared: &Shared,
+    audio: &AudioConfig,
+    finish: Arc<AtomicBool>,
+    live_tx: mpsc::Sender<Vec<f32>>,
+) -> Result<Vec<f32>, String> {
+    let result = record_utterance_inner(shared, audio, Some(&finish), Some(live_tx));
+    set_level(shared, 0.0);
+    result
+}
+
 pub fn record_utterance_until(
     shared: &Shared,
     paths: &AppPaths,
@@ -526,8 +545,11 @@ pub fn transcribe(
 /// back to an external player (`pw-play`, `paplay`, `aplay`) when cpal playback
 /// cannot be used.
 ///
-/// Online voices (`google:*`, `edge:*`) fall back Google → Edge → local Piper when
-/// nothing was played (see [`speak_google_with_fallback`]); Piper receives `text` on
+/// Providers run in the order configured by `voice.tts_order` (v0.14 default
+/// `edge,google,piper`, see [`resolve_chain`]). The next provider is only tried when
+/// the previous one failed **before** any audio reached the device; once a reply
+/// started playing, a later failure ends it instead of speaking it twice. Piper
+/// receives `text` on
 /// stdin and writes a temporary WAV (removed on every exit path). While the audio
 /// plays, `shared.level` is updated from the output RMS so the orb reacts to speech;
 /// it is reset to `0` before returning. `shared.cancel` is checked throughout
@@ -1599,174 +1621,173 @@ fn speak_inner(
     if is_cancelled(shared) {
         return Ok(());
     }
-    match resolve_voice(voice, paths, language) {
-        ResolvedVoice::Piper(model) => speak_piper(shared, voice, audio, clean_text, &model),
-        ResolvedVoice::Google(fixed_lang) => speak_google_with_fallback(
-            shared,
-            paths,
-            voice,
-            audio,
-            clean_text,
-            language,
-            fixed_lang.as_deref(),
-        ),
-        ResolvedVoice::Edge(name) => {
-            // Existing Edge → local Piper fallback, unchanged: log the Edge error, then
-            // try the local Piper model (when both binary and model are present).
-            match speak_edge(shared, paths, voice, audio, clean_text, &name) {
-                Ok(()) => Ok(()),
-                Err(edge_err) => {
-                    if is_cancelled(shared) {
-                        return Ok(());
-                    }
+
+    // v0.14: walk `voice.tts_order` (default edge → google → piper). A provider is
+    // skipped only when it failed before producing any audio; once audio reached the
+    // device, a later failure ends the reply instead of speaking it a second time.
+    let started = Instant::now();
+    let chain = resolve_chain(voice, paths, language);
+    if chain.is_empty() {
+        return Err(
+            "No TTS provider is configured (voice.tts_order is empty). Set it to e.g. \
+             \"edge,google,piper\"."
+                .into(),
+        );
+    }
+    let total = chain.len();
+    let mut failures: Vec<String> = Vec::new();
+
+    for (index, resolved) in chain.iter().enumerate() {
+        if is_cancelled(shared) {
+            return Ok(());
+        }
+        let provider = resolved.provider();
+        let voice_label = resolved.describe();
+        let attempt = provider_attempt(shared, paths, voice, audio, clean_text, language, resolved);
+        match attempt.outcome {
+            Ok(()) => {
+                if tts_debug() {
+                    eprintln!(
+                        "xyrion tts: provider {} produced audio (+{}ms, {}, {}/{})",
+                        provider.as_str(),
+                        started.elapsed().as_millis(),
+                        voice_label,
+                        index + 1,
+                        total
+                    );
+                }
+                // Keep the v0.12 info toast when the local Piper voice rescued a reply
+                // that an online provider could not speak.
+                if index > 0 && provider == TtsProvider::Piper {
+                    crate::state::with_shared(shared, |s| {
+                        s.toast("TTS online gagal; beralih ke suara lokal Piper", false);
+                    });
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                if is_cancelled(shared) {
+                    return Ok(());
+                }
+                log_provider_failure(paths, provider, &voice_label, &err);
+                failures.push(format!(
+                    "{} {}: {err}",
+                    provider_label(provider),
+                    voice_label
+                ));
+                if attempt.played {
+                    // Audio already played: replaying the reply through the next
+                    // provider would double-speak it, so surface the failure instead.
+                    let message = format!(
+                        "{} playback failed after audio started; not replaying the reply \
+                         through another provider: {err}",
+                        provider_label(provider)
+                    );
                     if tts_debug() {
-                        eprintln!(
-                            "xyrion tts: edge failed: {edge_err}; trying local Piper fallback"
-                        );
+                        eprintln!("xyrion tts: {message}");
                     }
-                    crate::backend::log_tool_error(paths, "tts-edge-failed", &edge_err);
-                    match try_piper_fallback(shared, paths, voice, audio, clean_text) {
-                        Ok(true) => Ok(()),
-                        Ok(false) => Err(edge_err),
-                        Err(piper_err) => {
-                            let combined = format!(
-                                "{edge_err} | fallback Piper lokal juga gagal: {piper_err}"
-                            );
-                            crate::backend::log_tool_error(paths, "tts-fallback-failed", &combined);
-                            Err(combined)
-                        }
-                    }
+                    crate::backend::log_tool_error(paths, "tts-fallback-failed", &message);
+                    return Err(message);
+                }
+                if !should_try_next(attempt.played, index + 1) {
+                    break;
+                }
+                if tts_debug() {
+                    eprintln!(
+                        "xyrion tts: provider {} failed before audio started ({}): {err}; trying the next provider",
+                        provider.as_str(),
+                        voice_label
+                    );
                 }
             }
         }
     }
+
+    let combined = format!("Semua provider TTS gagal — {}", failures.join(" | "));
+    crate::backend::log_tool_error(paths, "tts-fallback-failed", &combined);
+    Err(combined)
 }
 
-/// Google → Edge → local Piper fallback chain for `google:*` voices.
+/// One provider attempt inside [`speak_inner`]'s chain walk.
+struct ProviderAttempt {
+    /// `Err` means this provider could not speak the text.
+    outcome: Result<(), String>,
+    /// `true` once audio from this provider reached the output device. A failure
+    /// after that point stops the chain so the reply is never spoken twice.
+    ///
+    /// The streaming providers report this exactly: Google through
+    /// [`GoogleSpeakError::played`] (from the streaming playback attempt, which
+    /// knows how many samples the device consumed) and Edge by contract — its
+    /// `Err` means the *first* chunk failed, because a failure after audio started
+    /// is reported as `Ok(())`. Piper synthesises the whole reply to a WAV before
+    /// playing it, so an `Err` there means nothing was audible.
+    played: bool,
+}
+
+/// Whether the chain should move on to the next provider.
 ///
-/// Fallback only happens when nothing was played. [`speak_google`] returns `Err`
-/// only when the first chunk could not be fetched/decoded, or when playback failed
-/// before any audio reached the device (`played == false`). Once the first chunk is
-/// playing, a later chunk failure ends playback gracefully with `Ok(())`, so the
-/// reply is never restarted or spoken twice by a fallback provider.
-fn speak_google_with_fallback(
+/// Retrying is only safe while nothing has been spoken: once any audio played, the
+/// next provider must not repeat the reply. `attempted` is the number of providers
+/// already tried (always at least 1 while walking a chain).
+fn should_try_next(played: bool, attempted: usize) -> bool {
+    !played && attempted > 0
+}
+
+/// Run one resolved voice and report whether it produced audio.
+fn provider_attempt(
     shared: &Shared,
     paths: &AppPaths,
     voice: &VoiceConfig,
     audio: &AudioConfig,
     clean_text: &str,
     language: &str,
-    fixed_lang: Option<&str>,
-) -> Result<(), String> {
-    let google_lang = google_language_for(fixed_lang, language);
-    let reply_lang = if language.trim().is_empty() {
-        "und"
-    } else {
-        language.trim()
-    };
-    match speak_google(shared, paths, voice, audio, clean_text, &google_lang) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            if is_cancelled(shared) {
-                return Ok(());
-            }
-            let google_detail = format!(
-                "lang={google_lang} reply_lang={reply_lang} voice=google:{}: {}",
-                fixed_lang.unwrap_or("auto"),
-                err.message
-            );
-            crate::backend::log_tool_error(paths, "tts-google-failed", &google_detail);
-            if err.played {
-                // Some audio already reached the device: replaying the reply through
-                // Edge/Piper would double-speak it, so surface the failure instead.
-                if tts_debug() {
-                    eprintln!(
-                        "xyrion tts: google playback failed after audio started; not falling back: {}",
-                        err.message
-                    );
-                }
-                return Err(format!(
-                    "Google TTS playback failed after audio started: {}",
-                    err.message
-                ));
-            }
-            if tts_debug() {
-                eprintln!(
-                    "xyrion tts: google failed: {}; trying Edge fallback (reply lang={reply_lang})",
-                    err.message
-                );
-            }
-            // Pick the Edge fallback for the language actually being spoken: for
-            // google:auto that is the normalized reply language; for a fixed voice
-            // (e.g. google:en-US) it is the voice's pinned language, so an English
-            // reply is not handed to an Indonesian fallback voice.
-            let edge_voice = edge_fallback_voice(&google_lang);
-            match speak_edge(shared, paths, voice, audio, clean_text, &edge_voice) {
-                Ok(()) => Ok(()),
-                Err(edge_err) => {
-                    if is_cancelled(shared) {
-                        return Ok(());
-                    }
-                    let edge_detail = format!(
-                        "fallback after Google failure: voice=edge:{edge_voice} reply_lang={reply_lang}: {edge_err}"
-                    );
-                    crate::backend::log_tool_error(paths, "tts-edge-failed", &edge_detail);
-                    if tts_debug() {
-                        eprintln!(
-                            "xyrion tts: edge fallback failed ({edge_voice}): {edge_err}; trying local Piper fallback"
-                        );
-                    }
-                    match try_piper_fallback(shared, paths, voice, audio, clean_text) {
-                        Ok(true) => Ok(()),
-                        Ok(false) => {
-                            let combined = format!(
-                                "Google TTS gagal (lang={google_lang}): {} | Edge TTS ({edge_voice}) juga gagal: {edge_err} | suara lokal Piper tidak tersedia",
-                                err.message
-                            );
-                            crate::backend::log_tool_error(paths, "tts-fallback-failed", &combined);
-                            Err(combined)
-                        }
-                        Err(piper_err) => {
-                            let combined = format!(
-                                "Google TTS gagal (lang={google_lang}): {} | Edge TTS ({edge_voice}) juga gagal: {edge_err} | fallback Piper lokal juga gagal: {piper_err}",
-                                err.message
-                            );
-                            crate::backend::log_tool_error(paths, "tts-fallback-failed", &combined);
-                            Err(combined)
-                        }
-                    }
-                }
+    resolved: &ResolvedVoice,
+) -> ProviderAttempt {
+    match resolved {
+        ResolvedVoice::Piper(model) => ProviderAttempt {
+            outcome: speak_piper(shared, voice, audio, clean_text, model),
+            played: false,
+        },
+        ResolvedVoice::Google(fixed_lang) => {
+            let google_lang = google_language_for(fixed_lang.as_deref(), language);
+            match speak_google(shared, paths, voice, audio, clean_text, &google_lang) {
+                Ok(()) => ProviderAttempt {
+                    outcome: Ok(()),
+                    played: true,
+                },
+                Err(err) => ProviderAttempt {
+                    played: err.played,
+                    outcome: Err(err.message),
+                },
             }
         }
+        ResolvedVoice::Edge(name) => ProviderAttempt {
+            outcome: speak_edge(shared, paths, voice, audio, clean_text, name),
+            played: false,
+        },
     }
 }
 
-/// Try the local Piper voice after online TTS failed. Returns `Ok(true)` when
-/// Piper spoke the text (and shows the info toast), `Ok(false)` when no local
-/// Piper binary/model is available, and `Err` when Piper was attempted and failed.
-fn try_piper_fallback(
-    shared: &Shared,
-    paths: &AppPaths,
-    voice: &VoiceConfig,
-    audio: &AudioConfig,
-    clean_text: &str,
-) -> Result<bool, String> {
-    let model = tts_model_path(paths, voice);
-    if !(model.is_file() && find_piper(&voice.tts_binary).is_some()) {
-        return Ok(false);
+/// Short user-facing provider name for errors and debug lines.
+fn provider_label(provider: TtsProvider) -> &'static str {
+    match provider {
+        TtsProvider::Edge => "Edge TTS",
+        TtsProvider::Google => "Google TTS",
+        TtsProvider::Piper => "Piper TTS",
     }
-    match speak_piper(shared, voice, audio, clean_text, &model) {
-        Ok(()) => {
-            if tts_debug() {
-                eprintln!("xyrion tts: local Piper fallback OK");
-            }
-            crate::state::with_shared(shared, |s| {
-                s.toast("TTS online gagal; beralih ke suara lokal Piper", false);
-            });
-            Ok(true)
-        }
-        Err(piper_err) => Err(piper_err),
-    }
+}
+
+/// Record a per-provider failure in the backend error log, keeping the v0.13 keys
+/// (`tts-edge-failed`, `tts-google-failed`) so existing logs/greps keep working.
+fn log_provider_failure(paths: &AppPaths, provider: TtsProvider, voice_label: &str, err: &str) {
+    let kind = match provider {
+        TtsProvider::Edge => "tts-edge-failed",
+        TtsProvider::Google => "tts-google-failed",
+        // Piper was already logged through the combined `tts-fallback-failed`
+        // entry; keep the error log free of a new key.
+        TtsProvider::Piper => return,
+    };
+    crate::backend::log_tool_error(paths, kind, &format!("{voice_label}: {err}"));
 }
 
 fn speak_piper(
@@ -1908,7 +1929,9 @@ fn play_mono_with_fallback(
 // Multi-provider voice resolution (Piper local / edge-tts online / Google TTS)
 // ===========================================================================
 
-enum ResolvedVoice {
+/// One resolved TTS voice (public because [`resolve_chain`] returns a list of
+/// them so callers/tests can inspect which voices a chain would use).
+pub enum ResolvedVoice {
     Piper(PathBuf),
     Edge(String),
     /// Google Translate TTS. `Some(tl)` is a fixed Google language code
@@ -1917,6 +1940,10 @@ enum ResolvedVoice {
     Google(Option<String>),
 }
 
+/// Resolve the single voice `voice.default_voice` / `language_voices` selects
+/// (the pre-v0.14 single-provider path). Kept for the resolution tests; actual
+/// speech goes through [`resolve_chain`], which resolves one voice per provider.
+#[cfg(test)]
 fn resolve_voice(voice: &VoiceConfig, paths: &AppPaths, language: &str) -> ResolvedVoice {
     let lang = language.trim().to_ascii_lowercase();
     let short = lang.split(['-', '_']).next().unwrap_or("");
@@ -1971,6 +1998,142 @@ fn parse_google_voice_id(spec: &str) -> ResolvedVoice {
         ResolvedVoice::Google(None)
     } else {
         ResolvedVoice::Google(Some(normalize_google_language(spec)))
+    }
+}
+
+/// Resolve the ordered provider chain for `language`, sharing the same
+/// [`ResolvedVoice`] type the single-provider path (`resolve_voice`) uses.
+///
+/// The order comes from [`VoiceConfig::effective_tts_order`] (v0.14 default:
+/// `edge,google,piper`). Each provider gets a voice for the language being spoken:
+///
+/// * a `default_voice` pinned to that provider (`edge:…`, `google:…`, `piper:…`)
+///   wins, so the user's chosen voice is used wherever its provider is tried;
+/// * otherwise a `language_voices` override for the language, when it targets that
+///   provider (`language_voices = { en = "edge:en-US-GuyNeural" }`);
+/// * otherwise the provider's language default: [`edge_default_voice`] for Edge,
+///   `google:<normalized language>` for Google, and the configured Piper model
+///   (`tts_model`, else the default model) for Piper.
+///
+/// Providers are never dropped here: a missing binary/model is reported at speak
+/// time by that provider, which lets the chain fall through in order.
+pub fn resolve_chain(voice: &VoiceConfig, paths: &AppPaths, language: &str) -> Vec<ResolvedVoice> {
+    voice
+        .effective_tts_order()
+        .into_iter()
+        .map(|provider| match provider {
+            TtsProvider::Edge => ResolvedVoice::Edge(edge_voice_for(voice, language)),
+            TtsProvider::Google => google_voice_for(voice, language),
+            TtsProvider::Piper => ResolvedVoice::Piper(piper_model_for(voice, paths, language)),
+        })
+        .collect()
+}
+
+/// Raw `language_voices` entry for `language`, using the same precedence as
+/// `resolve_voice`: exact tag (`id-id`), then base language (`id`), then `*`.
+fn language_voice_id<'a>(voice: &'a VoiceConfig, language: &str) -> Option<&'a str> {
+    let lang = language.trim().to_ascii_lowercase();
+    let short = lang.split(['-', '_']).next().unwrap_or("");
+    let mut id = "";
+    if !lang.is_empty() {
+        if let Some(v) = voice.language_voices.get(&lang) {
+            id = v.trim();
+        }
+    }
+    if id.is_empty() && !short.is_empty() {
+        if let Some(v) = voice.language_voices.get(short) {
+            id = v.trim();
+        }
+    }
+    if id.is_empty() {
+        if let Some(v) = voice.language_voices.get("*") {
+            id = v.trim();
+        }
+    }
+    (!id.is_empty()).then_some(id)
+}
+
+/// The Edge voice for `language` inside the chain: a pinned `edge:` default voice,
+/// else a `language_voices` override that targets Edge, else [`edge_default_voice`].
+fn edge_voice_for(voice: &VoiceConfig, language: &str) -> String {
+    if let Some(name) = pinned_voice_name(voice.default_voice.trim(), "edge:") {
+        return name;
+    }
+    if let Some(id) = language_voice_id(voice, language) {
+        if let Some(name) = pinned_voice_name(id, "edge:") {
+            return name;
+        }
+    }
+    edge_default_voice(language)
+}
+
+/// The Google voice for `language`: a pinned `google:` default voice, else a
+/// `language_voices` override that targets Google, else `google:<language>`.
+fn google_voice_for(voice: &VoiceConfig, language: &str) -> ResolvedVoice {
+    if voice.default_voice.trim().starts_with("google:") {
+        return parse_google_voice_id(&voice.default_voice.trim()["google:".len()..]);
+    }
+    if let Some(id) = language_voice_id(voice, language) {
+        if let Some(spec) = id.strip_prefix("google:") {
+            return parse_google_voice_id(spec);
+        }
+    }
+    // Same normalization `google:auto` applies at speak time, resolved eagerly for
+    // the reply language (unknown/empty languages follow the `id` default).
+    ResolvedVoice::Google(Some(normalize_google_language(language)))
+}
+
+/// The Piper model path for `language` inside the chain: a `piper:` default voice,
+/// a bare Piper voice id/path in `default_voice` (legacy configs), a `piper:`
+/// `language_voices` override, else the configured/default model (`tts_model`).
+fn piper_model_for(voice: &VoiceConfig, paths: &AppPaths, language: &str) -> PathBuf {
+    let default = voice.default_voice.trim();
+    if let Some(name) = pinned_voice_name(default, "piper:") {
+        return piper_voice_path(paths, &name);
+    }
+    // A bare id (path, `~/...`, `*.onnx` or voice name) is a Piper voice, exactly as
+    // `parse_voice_id` treats it; online ids belong to their own provider.
+    if !default.is_empty()
+        && !default.starts_with("edge:")
+        && !default.starts_with("google:")
+        && !default.starts_with("piper:")
+    {
+        if let ResolvedVoice::Piper(model) = parse_voice_id(default, paths) {
+            return model;
+        }
+    }
+    if let Some(id) = language_voice_id(voice, language) {
+        if let Some(name) = pinned_voice_name(id, "piper:") {
+            return piper_voice_path(paths, &name);
+        }
+    }
+    tts_model_path(paths, voice)
+}
+
+/// Trimmed voice name after `prefix`, when non-empty.
+fn pinned_voice_name(id: &str, prefix: &str) -> Option<String> {
+    let name = id.strip_prefix(prefix)?.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+impl ResolvedVoice {
+    /// The provider this voice belongs to (used for logging and chains).
+    fn provider(&self) -> TtsProvider {
+        match self {
+            ResolvedVoice::Piper(_) => TtsProvider::Piper,
+            ResolvedVoice::Edge(_) => TtsProvider::Edge,
+            ResolvedVoice::Google(_) => TtsProvider::Google,
+        }
+    }
+
+    /// Compact `provider:voice` label for debug/error lines.
+    fn describe(&self) -> String {
+        match self {
+            ResolvedVoice::Piper(model) => format!("piper:{}", model.display()),
+            ResolvedVoice::Edge(name) => format!("edge:{name}"),
+            ResolvedVoice::Google(Some(lang)) => format!("google:{lang}"),
+            ResolvedVoice::Google(None) => "google:auto".to_string(),
+        }
     }
 }
 
@@ -2098,36 +2261,36 @@ try:
 except Exception as e:
     print(json.dumps({"ok": False, "error": "import failed: %s" % e}), flush=True)
     raise SystemExit(1)
-async def _attempt(text, voice, out):
-    try:
-        os.unlink(out)
-    except FileNotFoundError:
-        pass
-    await edge_tts.Communicate(text, voice).save(out)
 async def _synth(req):
     text = req.get("text") or ""
     voice = req.get("voice") or ""
     out = req.get("out") or ""
-    last = None
-    for attempt in range(2):
-        try:
-            await asyncio.wait_for(_attempt(text, voice, out), timeout=10)
-            return
-        except Exception as e:
-            last = e
-            if attempt == 0:
-                await asyncio.sleep(0.6)
-    raise RuntimeError("2 attempts failed: %s: %s" % (type(last).__name__, last))
+    rate = req.get("rate")  # optional, e.g. "+10%"
+    kwargs = {}
+    if rate:
+        kwargs["rate"] = rate
+    comm = edge_tts.Communicate(text, voice, **kwargs)
+    # Streaming API: the blocking save() helper stalls (measured 32.31 s once).
+    # Writing each audio chunk as it arrives keeps the first audio latency ~1 s.
+    with open(out, "wb") as f:
+        async for chunk in comm.stream():
+            if chunk.get("type") == "audio" and chunk.get("data"):
+                f.write(chunk["data"])
+                f.flush()
+    if not os.path.getsize(out):
+        raise RuntimeError("empty audio")
 async def main():
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
         try:
-            await _synth(json.loads(line))
+            # One attempt, hard 15 s budget: a stalled socket is reported fast so the
+            # Rust side can fall back to the one-shot CLI instead of waiting 20+ s.
+            await asyncio.wait_for(_synth(json.loads(line)), timeout=15)
             print(json.dumps({"ok": True}), flush=True)
         except Exception as e:
-            print(json.dumps({"ok": False, "error": str(e)}), flush=True)
+            print(json.dumps({"ok": False, "error": "%s: %s" % (type(e).__name__, e)}), flush=True)
 asyncio.run(main())
 "#;
 
@@ -2185,12 +2348,14 @@ fn edge_python_for(edge_bin: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(prog))
 }
 
-/// Budget for one helper request (the helper itself retries twice with a 10 s
-/// per-attempt timeout, so this also covers backoff/protocol overhead).
-const EDGE_HELPER_TIMEOUT: Duration = Duration::from_secs(26);
-/// Budget for the one-shot `edge-tts` CLI fallback (used when the helper cannot
-/// be started/imported; slow service failures fall back to local Piper instead).
-const EDGE_CLI_TIMEOUT: Duration = Duration::from_secs(25);
+/// Budget for one helper request. The helper makes a single attempt with a 15 s
+/// `asyncio.wait_for` timeout; this leaves a little slack for reading the reply.
+/// One sentence chunk (~180 chars, ~0.4–0.8 s of synthesis) never gets close.
+const EDGE_HELPER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Budget for the one-shot `edge-tts` CLI fallback. It is tried whenever the
+/// helper failed (including a timeout): with short per-sentence chunks the CLI's
+/// Python import cost is acceptable, and a stuck helper must not lose the reply.
+const EDGE_CLI_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn spawn_edge_bridge(python: &Path) -> Result<EdgeBridge, String> {
     let mut child = Command::new(python)
@@ -2258,11 +2423,15 @@ fn ensure_edge_bridge(python: &Path) -> Result<(), String> {
 
 /// Synthesize with the persistent helper. `Err(Cancelled)` means the caller
 /// asked to stop; `Err(Failed)` lets `speak_edge` fall back to the CLI.
+///
+/// `shared` is `None` for the prewarm request: there is no session to cancel and
+/// nothing to interrupt, so the recv loop simply waits out the timeout.
 fn edge_bridge_synth(
-    shared: &Shared,
+    shared: Option<&Shared>,
     python: &Path,
     voice: &str,
     text: &str,
+    rate: &str,
     out: &Path,
     timeout: Duration,
 ) -> Result<(), PolledCommandError> {
@@ -2270,6 +2439,7 @@ fn edge_bridge_synth(
         "voice": voice,
         "text": text,
         "out": out.to_string_lossy(),
+        "rate": rate,
     });
     let mut guard = EDGE_BRIDGE.lock().unwrap_or_else(|p| p.into_inner());
     let alive = guard
@@ -2329,7 +2499,7 @@ fn edge_bridge_synth(
                 return Err(PolledCommandError::Failed(e));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if is_cancelled(shared) {
+                if shared.is_some_and(is_cancelled) {
                     if let Some(mut b) = guard.take() {
                         let _ = b.child.kill();
                         let _ = b.child.wait();
@@ -2357,59 +2527,519 @@ fn edge_bridge_synth(
     }
 }
 
-/// Start the persistent edge-tts helper in the background at app start (and
-/// after settings changes) so the first spoken reply does not pay Python's
-/// import cost. Safe to call repeatedly; does nothing when no online voice is
-/// configured or the edge binary is unavailable.
+/// Maximum characters per Edge TTS helper request. Edge tolerates long input,
+/// but short chunks are what makes streaming possible: the first sentence is
+/// synthesized and played while the rest is still being synthesized.
+const EDGE_TTS_MAX_CHARS: usize = 180;
+/// Edge returns 24 kHz mono MP3; ffmpeg resamples every chunk to this rate.
+const EDGE_TTS_SAMPLE_RATE: u32 = 22_050;
+/// Budget for ffmpeg decoding one chunk (measured 0.17–0.18 s warm).
+const EDGE_TTS_DECODE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Convert `voice.tts_speed` into the Edge TTS `rate` string.
 ///
-/// The helper is also warmed when a `google:*` voice is selected: Google is the
-/// primary online voice and Edge is its fallback, so a warm helper keeps
-/// Google-failure fallback fast. Google itself needs no prewarm (the HTTP client
-/// is built lazily and its connection is reused across chunks/replies).
-pub fn prewarm_edge(voice: &VoiceConfig) {
-    if !voice.enabled {
-        return;
-    }
-    let uses_google = voice.default_voice.trim().starts_with("google:")
-        || voice
-            .language_voices
-            .values()
-            .any(|v| v.trim().starts_with("google:"));
-    let wants_edge = uses_google
-        || voice.default_voice.trim().starts_with("edge:")
-        || voice
-            .language_voices
-            .values()
-            .any(|v| v.trim().starts_with("edge:"))
-        || voice.tts_model.trim().starts_with("edge:");
-    if !wants_edge {
-        return;
-    }
-    let wanted = if voice.edge_binary.trim().is_empty() {
-        "edge-tts"
+/// Edge takes a percentage delta from normal speed (`"+0%"`, `"+10%"`, `"-10%"`).
+/// The speed multiplier is clamped to 0.5..=2.0 and rounded to whole percent, so
+/// `1.0 → "+0%"`, `1.1 → "+10%"`, `0.9 → "-10%"`, `2.0 → "+100%"`.
+fn edge_rate_for_speed(speed: f32) -> String {
+    let speed = if speed.is_finite() && speed > 0.0 {
+        speed.clamp(0.5, 2.0)
     } else {
-        voice.edge_binary.trim()
+        1.0
     };
-    let Some(edge_bin) = find_piper(wanted) else {
-        return;
-    };
-    let Some(python) = edge_python_for(&edge_bin) else {
-        return;
-    };
-    let _ = std::thread::Builder::new()
-        .name("xyrion-edge-prewarm".into())
-        .spawn(move || {
-            if let Err(e) = ensure_edge_bridge(&python) {
-                if tts_debug() {
-                    eprintln!("xyrion tts: edge prewarm failed: {e}");
-                }
-            }
-        });
+    let pct = ((speed - 1.0) * 100.0).round() as i32;
+    format!("{pct:+}%")
 }
 
+/// Chunks for Edge TTS (<= [`EDGE_TTS_MAX_CHARS`] chars each).
+fn split_edge_tts_chunks(text: &str) -> Vec<String> {
+    split_tts_chunks(text, EDGE_TTS_MAX_CHARS)
+}
+
+/// One decoded Edge chunk: mono samples at `rate` plus timing metadata for the
+/// `XYRION_TTS_DEBUG` log lines.
+struct EdgeChunkAudio {
+    chars: usize,
+    samples: Vec<f32>,
+    rate: u32,
+    synth_ms: u128,
+    decode_ms: u128,
+    ready_at_ms: u128,
+}
+
+enum EdgeChunkMsg {
+    Audio(EdgeChunkAudio),
+    Failed {
+        index: usize,
+        chars: usize,
+        error: String,
+    },
+}
+
+/// A chunk failure observed after playback already started.
+struct EdgeChunkFailure {
+    index: usize,
+    chars: usize,
+    error: String,
+}
+
+/// Synthesise one sentence chunk into `mp3`.
+///
+/// Order: persistent helper → one-shot `edge-tts` CLI. The CLI is always tried
+/// when the helper fails (including a timeout): chunks are short, so the CLI's
+/// import cost is cheap compared to losing the reply. Only a missing Python
+/// interpreter skips the helper (the CLI is the only option then).
+fn edge_synth_chunk(
+    shared: &Shared,
+    edge_bin: &Path,
+    python: Option<&Path>,
+    edge_voice: &str,
+    rate: &str,
+    text: &str,
+    mp3: &Path,
+) -> Result<(), PolledCommandError> {
+    let _ = fs::remove_file(mp3);
+    let mut bridge_failure: Option<String> = None;
+    if let Some(py) = python {
+        match edge_bridge_synth(
+            Some(shared),
+            py,
+            edge_voice,
+            text,
+            rate,
+            mp3,
+            EDGE_HELPER_TIMEOUT,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(PolledCommandError::Cancelled) => return Err(PolledCommandError::Cancelled),
+            Err(PolledCommandError::Failed(e)) => {
+                if tts_debug() {
+                    eprintln!("xyrion tts: edge helper failed ({e}); trying edge-tts CLI");
+                }
+                bridge_failure = Some(e);
+            }
+        }
+    }
+
+    let txt = TempPath::new("xyrion-edge", "txt");
+    fs::write(txt.path(), text)
+        .map_err(|e| PolledCommandError::Failed(format!("could not write edge-tts text: {e}")))?;
+    let _ = fs::remove_file(mp3);
+    let edge_args: Vec<OsString> = vec![
+        "-v".into(),
+        edge_voice.into(),
+        "-f".into(),
+        txt.path().as_os_str().to_os_string(),
+        "--write-media".into(),
+        mp3.as_os_str().to_os_string(),
+        "--rate".into(),
+        rate.into(),
+        "--no-progress".into(),
+    ];
+    match run_polled_command(shared, edge_bin, &edge_args, EDGE_CLI_TIMEOUT, "edge-tts") {
+        Ok(()) => Ok(()),
+        Err(PolledCommandError::Cancelled) => Err(PolledCommandError::Cancelled),
+        Err(PolledCommandError::Failed(e)) => {
+            let detail = match bridge_failure {
+                Some(bridge) => format!("helper: {bridge}; CLI: {e}"),
+                None => format!("CLI: {e}"),
+            };
+            Err(PolledCommandError::Failed(detail))
+        }
+    }
+}
+
+/// Fetch + decode one Edge chunk: helper/CLI MP3 → temp file → ffmpeg mono WAV →
+/// samples. Runs on the producer thread, never after the first audio started.
+fn edge_chunk_audio(
+    shared: &Shared,
+    edge_bin: &Path,
+    python: Option<&Path>,
+    ffmpeg: &Path,
+    edge_voice: &str,
+    rate: &str,
+    text: &str,
+    started: Instant,
+) -> Result<EdgeChunkAudio, PolledCommandError> {
+    let chunk_started = Instant::now();
+    let mp3 = TempPath::new("xyrion-edge", "mp3");
+    let wav = TempPath::new("xyrion-edge", "wav");
+    edge_synth_chunk(shared, edge_bin, python, edge_voice, rate, text, mp3.path())?;
+    let synth_ms = chunk_started.elapsed().as_millis();
+    if is_cancelled(shared) {
+        return Err(PolledCommandError::Cancelled);
+    }
+    let written = fs::metadata(mp3.path())
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false);
+    if !written {
+        return Err(PolledCommandError::Failed(format!(
+            "edge-tts produced no audio for voice '{edge_voice}'"
+        )));
+    }
+
+    let decode_started = Instant::now();
+    let ff_args: Vec<OsString> = vec![
+        "-v".into(),
+        "error".into(),
+        "-y".into(),
+        "-i".into(),
+        mp3.path().as_os_str().to_os_string(),
+        "-ac".into(),
+        "1".into(),
+        "-ar".into(),
+        EDGE_TTS_SAMPLE_RATE.to_string().into(),
+        "-f".into(),
+        "wav".into(),
+        wav.path().as_os_str().to_os_string(),
+    ];
+    match run_polled_command(shared, ffmpeg, &ff_args, EDGE_TTS_DECODE_TIMEOUT, "ffmpeg") {
+        Ok(()) => {}
+        Err(PolledCommandError::Cancelled) => return Err(PolledCommandError::Cancelled),
+        Err(PolledCommandError::Failed(e)) => {
+            return Err(PolledCommandError::Failed(format!(
+                "ffmpeg could not decode edge-tts audio: {e}"
+            )));
+        }
+    }
+    let (samples, chunk_rate) = decode_wav_mono(wav.path()).map_err(|e| {
+        PolledCommandError::Failed(format!(
+            "edge-tts audio could not be decoded after ffmpeg: {e}"
+        ))
+    })?;
+    if samples.is_empty() || chunk_rate == 0 {
+        return Err(PolledCommandError::Failed(
+            "edge-tts returned an empty audio chunk".to_string(),
+        ));
+    }
+    Ok(EdgeChunkAudio {
+        chars: text.chars().count(),
+        samples,
+        rate: chunk_rate,
+        synth_ms,
+        decode_ms: decode_started.elapsed().as_millis(),
+        ready_at_ms: started.elapsed().as_millis(),
+    })
+}
+
+/// Spawn the producer that synthesises + decodes Edge chunks sequentially and
+/// sends each decoded chunk as soon as it is ready. On the first failure it
+/// sends `Failed` and stops, so nothing after a gap is spoken.
+fn spawn_edge_producer(
+    shared: Shared,
+    edge_bin: PathBuf,
+    python: Option<PathBuf>,
+    ffmpeg: PathBuf,
+    edge_voice: String,
+    rate: String,
+    chunks: Vec<String>,
+    started: Instant,
+) -> Result<mpsc::Receiver<EdgeChunkMsg>, String> {
+    let (tx, rx) = mpsc::channel::<EdgeChunkMsg>();
+    let total = chunks.len();
+    std::thread::Builder::new()
+        .name("xyrion-edge-tts".into())
+        .spawn(move || {
+            for (index, chunk) in chunks.into_iter().enumerate() {
+                if is_cancelled(&shared) {
+                    return;
+                }
+                let chars = chunk.chars().count();
+                match edge_chunk_audio(
+                    &shared,
+                    &edge_bin,
+                    python.as_deref(),
+                    &ffmpeg,
+                    &edge_voice,
+                    &rate,
+                    &chunk,
+                    started,
+                ) {
+                    Ok(audio) => {
+                        if tts_debug() {
+                            eprintln!(
+                                "xyrion tts: edge chunk {}/{}: {} chars, synth {}ms, decode {}ms, {:.2}s audio, ready at +{}ms",
+                                index + 1,
+                                total,
+                                chars,
+                                audio.synth_ms,
+                                audio.decode_ms,
+                                audio.samples.len() as f64 / audio.rate as f64,
+                                audio.ready_at_ms
+                            );
+                        }
+                        if tx.send(EdgeChunkMsg::Audio(audio)).is_err() {
+                            return; // consumer stopped (cancel / playback error)
+                        }
+                    }
+                    Err(PolledCommandError::Cancelled) => return,
+                    Err(PolledCommandError::Failed(error)) => {
+                        if tts_debug() {
+                            eprintln!(
+                                "xyrion tts: edge chunk {}/{} ({} chars) failed at +{}ms: {}",
+                                index + 1,
+                                total,
+                                chars,
+                                started.elapsed().as_millis(),
+                                error
+                            );
+                        }
+                        let _ = tx.send(EdgeChunkMsg::Failed {
+                            index,
+                            chars,
+                            error,
+                        });
+                        return;
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("could not start edge-tts worker thread: {e}"))?;
+    Ok(rx)
+}
+
+/// One streaming Edge playback attempt over cpal. Mirrors `StreamAttempt` for
+/// Google: `samples`/`rate` hold every chunk decoded so far for the external
+/// player fallback, and `played` says whether audio reached the device.
+struct EdgeStreamAttempt {
+    outcome: Result<PlaybackOutcome, PlaybackError>,
+    samples: Vec<f32>,
+    rate: u32,
+    received: usize,
+    producer_done: bool,
+    played: bool,
+    later_failure: Option<EdgeChunkFailure>,
+}
+
+/// Stream Edge TTS chunks through a single cpal output stream.
+///
+/// The first chunk starts playing immediately; later chunks are appended to the
+/// same playback buffer while the previous sentence plays, so there is no pause
+/// or stream restart between sentences. A later-chunk failure ends playback
+/// gracefully once the chunks already received have been spoken.
+fn play_edge_stream_via_cpal(
+    shared: &Shared,
+    audio: &AudioConfig,
+    volume: f32,
+    rx: &mpsc::Receiver<EdgeChunkMsg>,
+    first: EdgeChunkAudio,
+    total_chunks: usize,
+    started: Instant,
+) -> EdgeStreamAttempt {
+    let volume = normalize_volume(volume);
+    let first_rate = first.rate.max(1);
+    let total_chunks = total_chunks.max(1);
+    let mut collected = Vec::with_capacity(first.samples.len());
+    collected.extend_from_slice(&first.samples);
+
+    let session =
+        match open_output_session(audio, first_rate, volume, &first.samples, total_chunks <= 1) {
+            Ok(session) => session,
+            Err(error) => {
+                return EdgeStreamAttempt {
+                    outcome: Err(error),
+                    samples: collected,
+                    rate: first_rate,
+                    received: 1,
+                    producer_done: total_chunks <= 1,
+                    played: false,
+                    later_failure: None,
+                };
+            }
+        };
+
+    let mut received = 1usize;
+    let mut producer_done = total_chunks <= 1;
+    let mut later_failure: Option<EdgeChunkFailure> = None;
+    let mut cancelled = false;
+    let mut outcome: Result<PlaybackOutcome, PlaybackError> = Ok(PlaybackOutcome::Completed);
+    let mut last_pos = 0usize;
+    let mut last_progress = Instant::now();
+    let mut done_at: Option<Instant> = None;
+    let mut smoothed_level = 0.0f32;
+
+    if tts_debug() {
+        eprintln!(
+            "xyrion tts: edge playback started at +{}ms (device {}Hz, {} chunk(s), {:.2}s buffered)",
+            started.elapsed().as_millis(),
+            session.device_rate,
+            total_chunks,
+            first.samples.len() as f64 / first_rate as f64
+        );
+    }
+
+    loop {
+        // Append any chunks that finished decoding while the previous buffer plays.
+        while !producer_done {
+            match rx.try_recv() {
+                Ok(EdgeChunkMsg::Audio(chunk)) => {
+                    if chunk.rate == 0 || chunk.samples.is_empty() {
+                        continue;
+                    }
+                    append_playback_samples(
+                        &session.state,
+                        &chunk.samples,
+                        chunk.rate,
+                        session.device_rate,
+                        volume,
+                    );
+                    collected.extend_from_slice(&chunk.samples);
+                    received += 1;
+                    if tts_debug() {
+                        eprintln!(
+                            "xyrion tts: edge chunk {}/{} appended to playback at +{}ms ({:.2}s audio, synth {}ms, decode {}ms)",
+                            received,
+                            total_chunks,
+                            started.elapsed().as_millis(),
+                            chunk.samples.len() as f64 / chunk.rate as f64,
+                            chunk.synth_ms,
+                            chunk.decode_ms
+                        );
+                    }
+                    if received >= total_chunks {
+                        producer_done = true;
+                        break;
+                    }
+                }
+                Ok(EdgeChunkMsg::Failed {
+                    index,
+                    chars,
+                    error,
+                }) => {
+                    producer_done = true;
+                    later_failure = Some(EdgeChunkFailure {
+                        index,
+                        chars,
+                        error,
+                    });
+                    if tts_debug() {
+                        eprintln!(
+                            "xyrion tts: edge chunk {}/{} failed at +{}ms after playback started; ending after the already-received audio",
+                            index + 1,
+                            total_chunks,
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    producer_done = true;
+                    if later_failure.is_none() && received < total_chunks {
+                        later_failure = Some(EdgeChunkFailure {
+                            index: received,
+                            chars: 0,
+                            error: "edge-tts worker stopped unexpectedly".to_string(),
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+
+        if producer_done {
+            let mut guard = session
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.finished = true;
+        }
+
+        // Orb level from the RMS of the last output block; smoothed for a nicer pulse.
+        let block_rms = f32::from_bits(session.level_bits.load(Ordering::Relaxed));
+        let target = rms_to_level(block_rms);
+        smoothed_level = smoothed_level * 0.55 + target * 0.45;
+        if set_level_and_check_cancel(shared, smoothed_level) {
+            cancelled = true;
+            break;
+        }
+
+        let fatal = session
+            .stream_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(err) = fatal {
+            outcome = Err(PlaybackError::recoverable(format!(
+                "audio output stream error: {err}"
+            )));
+            break;
+        }
+
+        let (pos_now, total_frames, finished) = {
+            let guard = session
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (guard.pos, guard.samples.len(), guard.finished)
+        };
+        if pos_now > last_pos {
+            last_pos = pos_now;
+            last_progress = Instant::now();
+        }
+        if done_at.is_none() && finished && pos_now >= total_frames {
+            done_at = Some(Instant::now());
+        }
+        if let Some(drained_at) = done_at {
+            // Keep the stream alive briefly so the device can flush its queued buffer.
+            if drained_at.elapsed() >= PLAYBACK_DRAIN_GRACE {
+                break;
+            }
+        }
+
+        // Budget: audio buffered so far plus 45 s of slack, capped at 600 s. Each
+        // Edge chunk is bounded by EDGE_HELPER_TIMEOUT/EDGE_CLI_TIMEOUT + decode.
+        let audio_secs = total_frames as f64 / session.device_rate.max(1) as f64;
+        let budget = (audio_secs.ceil() as u64).saturating_add(45).clamp(15, 600);
+        if started.elapsed() >= Duration::from_secs(budget) {
+            outcome = Err(PlaybackError::fatal(format!(
+                "audio playback timed out after {budget}s"
+            )));
+            break;
+        }
+        if finished && done_at.is_none() && last_progress.elapsed() >= PLAYBACK_STALL_TIMEOUT {
+            outcome = Err(PlaybackError::recoverable(
+                "audio playback stalled: the output device consumed no audio",
+            ));
+            break;
+        }
+
+        std::thread::sleep(Duration::from_millis(PLAYBACK_POLL_MS));
+    }
+
+    let played = {
+        let guard = session
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.pos > 0
+    };
+    // Dropping the session stops the audio thread.
+    drop(session);
+    if cancelled {
+        outcome = Ok(PlaybackOutcome::Cancelled);
+    }
+    EdgeStreamAttempt {
+        outcome,
+        samples: collected,
+        rate: first_rate,
+        received,
+        producer_done,
+        played,
+        later_failure,
+    }
+}
+
+/// Speak `clean_text` with Edge TTS: split into sentence chunks, synthesise +
+/// decode them in a producer thread, and stream them through one continuous cpal
+/// output stream. The first sentence starts playing as soon as it is ready.
+///
+/// Returns `Err` (meaning "nothing was played, fall back to the next provider")
+/// only when the *first* chunk fails; a failure after audio started ends
+/// playback gracefully with `Ok(())` so the reply is never spoken twice.
 fn speak_edge(
     shared: &Shared,
-    _paths: &AppPaths,
+    paths: &AppPaths,
     voice: &VoiceConfig,
     audio: &AudioConfig,
     clean_text: &str,
@@ -2428,143 +3058,298 @@ fn speak_edge(
             "edge-tts binary '{requested}' was not found. Run ./install.sh (it installs edge-tts via uv/pip) or set voice.edge_binary in ~/.config/xyrion/config.toml."
         )
     })?;
+    let chunks = split_edge_tts_chunks(clean_text);
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    if is_cancelled(shared) {
+        return Ok(());
+    }
     let ffmpeg = find_piper("ffmpeg").ok_or_else(|| {
         "ffmpeg was not found; it is needed to decode edge-tts MP3 audio. Install ffmpeg (./install.sh can do it) and retry.".to_string()
     })?;
 
-    let txt = TempPath::new("xyrion-edge", "txt");
-    let mp3 = TempPath::new("xyrion-edge", "mp3");
-    let wav = TempPath::new("xyrion-edge", "wav");
-    let _ = fs::remove_file(mp3.path());
-    fs::write(txt.path(), clean_text)
-        .map_err(|e| format!("Could not write edge-tts text file: {e}"))?;
-
-    let synth_started = Instant::now();
+    let started = Instant::now();
     let python = edge_python_for(&edge_bin);
-    let mut bridge_used = false;
-    let mut bridge_failure: Option<String> = None;
-    if let Some(py) = &python {
-        match edge_bridge_synth(
-            shared,
-            py,
-            edge_voice,
-            clean_text,
-            mp3.path(),
-            EDGE_HELPER_TIMEOUT,
-        ) {
-            Ok(()) => bridge_used = true,
-            Err(PolledCommandError::Cancelled) => return Ok(()),
-            Err(PolledCommandError::Failed(e)) => {
-                if tts_debug() {
-                    eprintln!("xyrion tts: edge helper failed: {e}");
-                }
-                bridge_failure = Some(e);
-            }
-        }
+    let rate = edge_rate_for_speed(voice.tts_speed);
+    let total = chunks.len();
+    let total_chars: usize = chunks.iter().map(|c| c.chars().count()).sum();
+    if tts_debug() {
+        let sizes: Vec<String> = chunks
+            .iter()
+            .map(|c| c.chars().count().to_string())
+            .collect();
+        eprintln!(
+            "xyrion tts: edge: voice={edge_voice}, rate={rate}, {total_chars} chars in {total} chunk(s) [{}]",
+            sizes.join(", ")
+        );
     }
-    // When the helper already retried and still got a service error (or timed out),
-    // the CLI would hit the same flaky service and add another long wait. Let the
-    // caller fall back to local Piper instead. If the helper simply could not be
-    // started/imported/parsed, the one-shot CLI is still worth trying.
-    let skip_cli = bridge_failure
-        .as_deref()
-        .map(|e| e.starts_with("edge-tts helper error:") || e.contains("timed out"))
-        .unwrap_or(false);
-    if !bridge_used && !skip_cli {
-        let _ = fs::remove_file(mp3.path());
-        let edge_args: Vec<OsString> = vec![
-            "-v".into(),
-            edge_voice.into(),
-            "-f".into(),
-            txt.path().as_os_str().to_os_string(),
-            "--write-media".into(),
-            mp3.path().as_os_str().to_os_string(),
-            "--no-progress".into(),
-        ];
-        match run_polled_command(shared, &edge_bin, &edge_args, EDGE_CLI_TIMEOUT, "edge-tts") {
-            Ok(()) => {}
-            Err(PolledCommandError::Cancelled) => return Ok(()),
-            Err(PolledCommandError::Failed(e)) => {
+    let rx = spawn_edge_producer(
+        shared.clone(),
+        edge_bin,
+        python,
+        ffmpeg,
+        edge_voice.to_string(),
+        rate,
+        chunks,
+        started,
+    )?;
+
+    // Wait for the first decoded chunk. Nothing has been played before this point,
+    // so an error here is safe to fall back on (the caller moves to the next
+    // provider in the chain).
+    let first = loop {
+        if is_cancelled(shared) {
+            return Ok(());
+        }
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(EdgeChunkMsg::Audio(chunk)) => break chunk,
+            Ok(EdgeChunkMsg::Failed {
+                index,
+                chars,
+                error,
+            }) => {
                 return Err(format!(
-                    "edge-tts synthesis failed: {e}. Check the internet connection and the voice name '{edge_voice}'."
+                    "edge-tts failed on chunk {}/{} ({} chars): {error}. Check the internet connection and the voice name '{edge_voice}'.",
+                    index + 1,
+                    total,
+                    chars
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if is_cancelled(shared) {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "edge-tts stopped before producing audio (chunk 1/{total})"
                 ));
             }
         }
-    }
-    if !bridge_used && skip_cli {
-        let detail = bridge_failure
-            .take()
-            .unwrap_or_else(|| "edge-tts service error".to_string());
-        return Err(format!(
-            "edge-tts synthesis failed: {detail}. The online Edge TTS service did not respond after retries."
-        ));
+    };
+    if is_cancelled(shared) {
+        return Ok(());
     }
     if tts_debug() {
         eprintln!(
-            "xyrion tts: edge synth via {} in {}ms{}",
-            if bridge_used { "helper" } else { "CLI" },
-            synth_started.elapsed().as_millis(),
-            bridge_failure
-                .as_deref()
-                .map(|e| format!(" (helper error: {e})"))
-                .unwrap_or_default()
+            "xyrion tts: edge first audio ready at +{}ms (chunk 1/{total}, {} chars, {:.2}s audio, synth {}ms, decode {}ms)",
+            started.elapsed().as_millis(),
+            first.chars,
+            first.samples.len() as f64 / first.rate.max(1) as f64,
+            first.synth_ms,
+            first.decode_ms
         );
-    }
-    if !mp3.path().is_file() {
-        return Err(format!(
-            "edge-tts exited without producing audio for voice '{edge_voice}'."
-        ));
-    }
-    if is_cancelled(shared) {
-        return Ok(());
     }
 
-    let ff_started = Instant::now();
-    let ff_args: Vec<OsString> = vec![
-        "-v".into(),
-        "error".into(),
-        "-y".into(),
-        "-i".into(),
-        mp3.path().as_os_str().to_os_string(),
-        "-ac".into(),
-        "1".into(),
-        "-ar".into(),
-        "22050".into(),
-        "-f".into(),
-        "wav".into(),
-        wav.path().as_os_str().to_os_string(),
-    ];
-    match run_polled_command(shared, &ffmpeg, &ff_args, PIPER_SYNTHESIS_TIMEOUT, "ffmpeg") {
-        Ok(()) => {}
-        Err(PolledCommandError::Cancelled) => return Ok(()),
-        Err(PolledCommandError::Failed(e)) => {
-            return Err(format!(
-                "Could not decode edge-tts audio with ffmpeg: {e}. Run ./install.sh to install ffmpeg."
-            ));
+    // Play the first chunk immediately; later chunks are appended to the same
+    // output stream as they finish decoding.
+    let attempt =
+        play_edge_stream_via_cpal(shared, audio, voice.volume, &rx, first, total, started);
+    let cancelled = matches!(&attempt.outcome, Ok(PlaybackOutcome::Cancelled));
+    let mut samples = attempt.samples;
+    let mut received = attempt.received;
+    let rate = attempt.rate;
+    let producer_done = attempt.producer_done;
+    let mut later_failure = attempt.later_failure;
+    let played_before_fallback = attempt.played;
+
+    let outcome: Result<PlaybackOutcome, String> = match attempt.outcome {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => {
+            // cpal could not play (or stopped mid-stream). When the external player
+            // fallback is allowed, collect any remaining chunks first so it gets the
+            // whole reply, then replay the combined buffer through pw-play/paplay/aplay.
+            if error.allow_fallback && !producer_done {
+                loop {
+                    if is_cancelled(shared) {
+                        return Ok(());
+                    }
+                    match rx.recv_timeout(Duration::from_millis(25)) {
+                        Ok(EdgeChunkMsg::Audio(chunk)) => {
+                            if chunk.rate != 0 && !chunk.samples.is_empty() {
+                                samples.extend_from_slice(&chunk.samples);
+                                received += 1;
+                            }
+                        }
+                        Ok(EdgeChunkMsg::Failed {
+                            index,
+                            chars,
+                            error,
+                        }) => {
+                            later_failure = Some(EdgeChunkFailure {
+                                index,
+                                chars,
+                                error,
+                            });
+                            break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            }
+            if !error.allow_fallback {
+                Err(format!(
+                    "TTS audio playback failed (after {} chunk(s) received): {}",
+                    received, error.message
+                ))
+            } else {
+                if tts_debug() {
+                    eprintln!(
+                        "xyrion tts: edge cpal playback failed: {}; replaying the collected audio via external player",
+                        error.message
+                    );
+                }
+                let wav = TempPath::new("xyrion-edge", "wav");
+                let volume = normalize_volume(voice.volume);
+                rewrite_wav_mono16(wav.path(), &samples, rate, volume).map_err(|e| {
+                    format!("could not write Edge TTS WAV for external playback: {e}")
+                })?;
+                match play_via_external(shared, wav.path(), &samples, rate, 1.0) {
+                    Ok(()) => {
+                        if tts_debug() {
+                            eprintln!("xyrion tts: edge external player fallback OK");
+                        }
+                        Ok(PlaybackOutcome::Completed)
+                    }
+                    Err(fallback_error) => Err(format!(
+                        "TTS audio playback failed: {} External player fallback also failed: {fallback_error}.",
+                        error.message
+                    )),
+                }
+            }
+        }
+    };
+
+    if !cancelled {
+        if let Some(failure) = &later_failure {
+            let detail = format!(
+                "chunk {}/{} ({} chars) failed after playback started; ended gracefully without replaying earlier chunks: {}",
+                failure.index + 1,
+                total,
+                failure.chars,
+                failure.error
+            );
+            if tts_debug() {
+                eprintln!("xyrion tts: edge {detail}");
+            }
+            crate::backend::log_tool_error(paths, "tts-edge-failed", &detail);
         }
     }
-    if is_cancelled(shared) {
-        return Ok(());
+    // A failure after audio reached the device must not be reported as "nothing
+    // played", or the caller would replay the same reply with another provider.
+    // It is still logged so a broken output device is diagnosable.
+    if played_before_fallback && outcome.is_err() {
+        if let Err(error) = &outcome {
+            if tts_debug() {
+                eprintln!(
+                    "xyrion tts: edge playback failed after audio started; not falling back: {error}"
+                );
+            }
+            crate::backend::log_tool_error(
+                paths,
+                "tts-edge-failed",
+                &format!("playback failed after {received} chunk(s) played: {error}"),
+            );
+            return Ok(());
+        }
     }
-    if tts_debug() {
-        eprintln!(
-            "xyrion tts: ffmpeg decode in {}ms",
-            ff_started.elapsed().as_millis()
-        );
+    match outcome {
+        Ok(PlaybackOutcome::Cancelled) => Ok(()),
+        Ok(PlaybackOutcome::Completed) => {
+            if tts_debug() {
+                eprintln!(
+                    "xyrion tts: edge done at +{}ms ({} chunk(s) played, {:.2}s audio, {} chars requested)",
+                    started.elapsed().as_millis(),
+                    received,
+                    samples.len() as f64 / rate.max(1) as f64,
+                    total_chars
+                );
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
     }
-    let (mono, rate) = decode_wav_mono(wav.path())
-        .map_err(|e| format!("edge-tts audio could not be decoded after ffmpeg: {e}"))?;
-    if mono.is_empty() || rate == 0 {
-        return Ok(());
+}
+
+/// Start the persistent edge-tts helper in the background at app start (and
+/// after settings changes) so the first spoken reply does not pay Python's
+/// import cost. Safe to call repeatedly; does nothing when the configured provider
+/// chain (v0.14 `voice.tts_order`) does not include Edge or the edge binary is
+/// unavailable.
+///
+/// The helper is also warmed when a `google:*` voice is selected with Edge in the
+/// chain: Google is a primary online voice and Edge is its fallback, so a warm
+/// helper keeps the fallback fast. Google itself needs no prewarm (the HTTP client
+/// is built lazily and its connection is reused across chunks/replies).
+pub fn prewarm_edge(voice: &VoiceConfig) {
+    if !voice.enabled {
+        return;
     }
-    play_mono_with_fallback(
-        shared,
-        audio,
-        wav.path(),
-        &mono,
-        rate,
-        normalize_volume(voice.volume),
-    )
+    // v0.14: only warm the helper when the configured chain can actually reach Edge
+    // (a `piper`-only or `google,piper` order must not spawn Python at all).
+    let chain = voice.effective_tts_order();
+    if !chain.contains(&TtsProvider::Edge) {
+        return;
+    }
+    let wanted = if voice.edge_binary.trim().is_empty() {
+        "edge-tts"
+    } else {
+        voice.edge_binary.trim()
+    };
+    let Some(edge_bin) = find_piper(wanted) else {
+        return;
+    };
+    let Some(python) = edge_python_for(&edge_bin) else {
+        return;
+    };
+    // Warm with the voice a real reply would use: the configured `edge:*` default
+    // when present, else the Indonesian locale default ("Halo." is Indonesian).
+    let warm_voice = if let Some(name) = voice.default_voice.trim().strip_prefix("edge:") {
+        name.trim().to_string()
+    } else {
+        edge_default_voice("id")
+    };
+    let _ = std::thread::Builder::new()
+        .name("xyrion-edge-prewarm".into())
+        .spawn(move || {
+            if let Err(e) = ensure_edge_bridge(&python) {
+                if tts_debug() {
+                    eprintln!("xyrion tts: edge prewarm failed: {e}");
+                }
+                return;
+            }
+            // Warm the TLS/WSS session too: the first real request otherwise pays
+            // 1.7–4 s of connection setup. Throwaway text, temp file, all errors
+            // ignored (a warm process is still a win even when this fails).
+            let out = TempPath::new("xyrion-edge-prewarm", "mp3");
+            let started = Instant::now();
+            if let Err(e) = edge_bridge_synth(
+                None,
+                &python,
+                &warm_voice,
+                "Halo.",
+                "+0%",
+                out.path(),
+                EDGE_HELPER_TIMEOUT,
+            ) {
+                if tts_debug() {
+                    match e {
+                        PolledCommandError::Cancelled => {
+                            eprintln!("xyrion tts: edge prewarm synthesis cancelled")
+                        }
+                        PolledCommandError::Failed(detail) => {
+                            eprintln!("xyrion tts: edge prewarm synthesis skipped: {detail}")
+                        }
+                    }
+                }
+            } else if tts_debug() {
+                eprintln!(
+                    "xyrion tts: edge prewarm synthesis warm in +{}ms",
+                    started.elapsed().as_millis()
+                );
+            }
+        });
 }
 
 /// Build the ordered Piper command lines to try:
@@ -3317,8 +4102,8 @@ fn play_via_external(
 // decoded chunk is already playing through one continuous cpal stream, so later
 // chunks arrive while the current audio plays and there is no download pause
 // between chunks. `google:auto` maps the answer's language to the Google `tl`
-// code; failures fall back Google → Edge → Piper (see
-// [`speak_google_with_fallback`]).
+// code; a failure before any audio is spoken lets [`resolve_chain`]'s next
+// provider take over.
 
 /// Maximum characters per Google Translate TTS request. The endpoint accepts up
 /// to 200; 180 leaves headroom and lets whole short sentences be packed.
@@ -3400,10 +4185,11 @@ fn google_language_for(fixed_lang: Option<&str>, reply_language: &str) -> String
     }
 }
 
-/// Pick an Edge voice for the Google-failure fallback: curated picks for the
-/// spoken language (`id` → Ardi, `en` → Aria), otherwise the first matching
-/// entry in [`EDGE_VOICES`], and Indonesian when the language is unknown.
-fn edge_fallback_voice(language: &str) -> String {
+/// The Edge voice used when the chain reaches the Edge provider for `language`:
+/// curated picks for the spoken language (`id`/`id-ID` → Ardi, `en` → Aria),
+/// otherwise the first matching entry in [`EDGE_VOICES`] for the language prefix,
+/// and English (Aria) when the language has no curated voice.
+pub fn edge_default_voice(language: &str) -> String {
     let tl = normalize_google_language(language);
     match tl.as_str() {
         "id" => return "id-ID-ArdiNeural".to_string(),
@@ -3415,7 +4201,7 @@ fn edge_fallback_voice(language: &str) -> String {
         .iter()
         .find(|(_, _, lang)| *lang == base)
         .map(|(name, _, _)| (*name).to_string())
-        .unwrap_or_else(|| "id-ID-ArdiNeural".to_string())
+        .unwrap_or_else(|| "en-US-AriaNeural".to_string())
 }
 
 /// Normalize text for speech: collapse any whitespace run (newlines, tabs,
@@ -4942,23 +5728,23 @@ mod tests {
         assert_eq!(google_language_for(Some("id"), "en-US"), "id");
         assert_eq!(google_language_for(Some("en-US"), "id-ID"), "en");
 
-        // Edge fallback picks a curated voice per reply language.
-        assert_eq!(edge_fallback_voice("id"), "id-ID-ArdiNeural");
-        assert_eq!(edge_fallback_voice("id-ID"), "id-ID-ArdiNeural");
-        assert_eq!(edge_fallback_voice("en"), "en-US-AriaNeural");
-        assert_eq!(edge_fallback_voice("en-US"), "en-US-AriaNeural");
-        assert_eq!(edge_fallback_voice("ja-JP"), "ja-JP-NanamiNeural");
-        assert_eq!(edge_fallback_voice("zh-CN"), "zh-CN-XiaoxiaoNeural");
-        assert_eq!(edge_fallback_voice("zh-TW"), "zh-CN-XiaoxiaoNeural");
-        assert_eq!(edge_fallback_voice("ms-MY"), "ms-MY-YasminNeural");
-        assert_eq!(edge_fallback_voice(""), "id-ID-ArdiNeural");
-        assert_eq!(edge_fallback_voice("und"), "id-ID-ArdiNeural");
+        // Edge picks a curated voice per reply language.
+        assert_eq!(edge_default_voice("id"), "id-ID-ArdiNeural");
+        assert_eq!(edge_default_voice("id-ID"), "id-ID-ArdiNeural");
+        assert_eq!(edge_default_voice("en"), "en-US-AriaNeural");
+        assert_eq!(edge_default_voice("en-US"), "en-US-AriaNeural");
+        assert_eq!(edge_default_voice("ja-JP"), "ja-JP-NanamiNeural");
+        assert_eq!(edge_default_voice("zh-CN"), "zh-CN-XiaoxiaoNeural");
+        assert_eq!(edge_default_voice("zh-TW"), "zh-CN-XiaoxiaoNeural");
+        assert_eq!(edge_default_voice("ms-MY"), "ms-MY-YasminNeural");
+        assert_eq!(edge_default_voice(""), "id-ID-ArdiNeural");
+        assert_eq!(edge_default_voice("und"), "id-ID-ArdiNeural");
         // Every mapped reply language picks a real curated Edge voice.
         for lang in [
             "id", "en", "ja", "zh-CN", "zh-TW", "ko", "fr", "de", "es", "ru", "pt", "hi", "th",
             "vi", "ar", "tr", "ms",
         ] {
-            let voice = edge_fallback_voice(lang);
+            let voice = edge_default_voice(lang);
             assert!(
                 EDGE_VOICES.iter().any(|(name, _, _)| *name == voice),
                 "{lang} -> {voice}"
@@ -5146,6 +5932,215 @@ mod tests {
         let shared = crate::state::new_shared(Config::default());
         assert!(download_voice(&shared, &paths, &voice, "google:auto").is_ok());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    // ── v0.14 provider chain ───────────────────────────────────────────────
+
+    #[test]
+    fn edge_default_voice_maps_known_languages() {
+        // Curated picks: Indonesian → Ardi (male), English → Aria.
+        assert_eq!(edge_default_voice("id"), "id-ID-ArdiNeural");
+        assert_eq!(edge_default_voice("id-ID"), "id-ID-ArdiNeural");
+        assert_eq!(edge_default_voice("id_ID"), "id-ID-ArdiNeural");
+        assert_eq!(edge_default_voice("  ID-id  "), "id-ID-ArdiNeural");
+        assert_eq!(edge_default_voice("en"), "en-US-AriaNeural");
+        assert_eq!(edge_default_voice("en-US"), "en-US-AriaNeural");
+        assert_eq!(edge_default_voice("en-GB"), "en-US-AriaNeural");
+        // Other languages use the first EDGE_VOICES entry for the language prefix.
+        assert_eq!(edge_default_voice("ja-JP"), "ja-JP-NanamiNeural");
+        assert_eq!(edge_default_voice("ms"), "ms-MY-YasminNeural");
+        // Unknown / unmapped languages fall back to English Aria (not Ardi).
+        assert_eq!(edge_default_voice("xx-YY"), "en-US-AriaNeural");
+        assert_eq!(edge_default_voice("tlh"), "en-US-AriaNeural");
+        // Languages without a curated pick use the first EDGE_VOICES entry for the
+        // language prefix (`id`/`en` are the two with curated picks above).
+        for (name, _, lang) in EDGE_VOICES {
+            let got = edge_default_voice(lang);
+            assert!(
+                EDGE_VOICES.iter().any(|(n, _, _)| *n == got),
+                "{lang} -> {got} is not a curated Edge voice"
+            );
+            if *lang != "id" && *lang != "en" {
+                assert_eq!(&got, name, "{lang} should use the first entry");
+            }
+        }
+        // `id`/`en` deliberately prefer the curated pick over the first entry
+        // (`id-ID-GadisNeural` / `en-US-GuyNeural` respectively are not used).
+        assert_eq!(edge_default_voice("id"), EDGE_VOICES[1].0);
+        assert_eq!(edge_default_voice("en"), "en-US-AriaNeural");
+    }
+
+    #[test]
+    fn resolve_chain_follows_tts_order() {
+        let (paths, base) = temp_paths("chain-order");
+        let providers = |voice: &VoiceConfig| -> Vec<&'static str> {
+            resolve_chain(voice, &paths, "id-ID")
+                .iter()
+                .map(|v| v.provider().as_str())
+                .collect()
+        };
+
+        // Default config: edge → google → piper, in that order.
+        let mut voice = VoiceConfig::default();
+        assert_eq!(voice.tts_order.as_deref(), Some("edge,google,piper"));
+        assert_eq!(providers(&voice), vec!["edge", "google", "piper"]);
+
+        // Explicit single provider.
+        voice.tts_order = Some("piper".into());
+        assert_eq!(providers(&voice), vec!["piper"]);
+
+        // Two-provider order is preserved exactly.
+        voice.tts_order = Some("google,piper".into());
+        assert_eq!(providers(&voice), vec!["google", "piper"]);
+
+        // Unknown/duplicate values are dropped, order kept.
+        voice.tts_order = Some(" Google , nope, piper,google ".into());
+        assert_eq!(providers(&voice), vec!["google", "piper"]);
+
+        // Empty/unparseable order falls back to the v0.14 default.
+        voice.tts_order = Some("nope".into());
+        assert_eq!(providers(&voice), vec!["edge", "google", "piper"]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_chain_none_order_piper_voice_is_piper_only() {
+        let (paths, base) = temp_paths("chain-none");
+        let mut voice = VoiceConfig::default();
+        // Pre-v0.14 config: no tts_order, user clearly pinned a local Piper voice.
+        voice.tts_order = None;
+        voice.default_voice = "piper:foo".into();
+        let chain = resolve_chain(&voice, &paths, "id-ID");
+        assert_eq!(
+            chain
+                .iter()
+                .map(|v| v.provider().as_str())
+                .collect::<Vec<_>>(),
+            vec!["piper"]
+        );
+        match &chain[0] {
+            ResolvedVoice::Piper(model) => {
+                assert_eq!(model, &paths.piper_voices_dir().join("foo.onnx"))
+            }
+            _ => panic!("expected Piper voice"),
+        }
+
+        // A pre-v0.14 config with an online default voice migrates to the default
+        // chain (the migration itself happens in Config::migrate, but the resolver
+        // must already behave correctly before that runs).
+        voice.default_voice = "google:auto".into();
+        assert_eq!(
+            resolve_chain(&voice, &paths, "id-ID")
+                .iter()
+                .map(|v| v.provider().as_str())
+                .collect::<Vec<_>>(),
+            vec!["edge", "google", "piper"]
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_chain_picks_a_voice_per_provider() {
+        let (paths, base) = temp_paths("chain-voices");
+        let mut voice = VoiceConfig::default();
+        voice.default_voice = "google:auto".into();
+
+        // Edge gets the curated default for the reply language.
+        let chain = resolve_chain(&voice, &paths, "id-ID");
+        match &chain[0] {
+            ResolvedVoice::Edge(name) => assert_eq!(name, "id-ID-ArdiNeural"),
+            other => panic!("expected Edge, got {}", other.describe()),
+        }
+        // `default_voice = google:auto` pins Google to auto, i.e. it follows the
+        // reply language at speak time (`Google(None)`).
+        assert!(
+            matches!(&chain[1], ResolvedVoice::Google(None)),
+            "google:auto should stay auto, got {}",
+            chain[1].describe()
+        );
+        assert_eq!(chain[1].describe(), "google:auto");
+
+        // Without a Google-pinned default voice, Google gets an eagerly normalized
+        // `google:<language>` for the reply language.
+        voice.default_voice = "piper:en_US-amy-medium".into();
+        match &resolve_chain(&voice, &paths, "id-ID")[1] {
+            ResolvedVoice::Google(Some(lang)) => assert_eq!(lang, "id"),
+            other => panic!("expected Google(id), got {}", other.describe()),
+        }
+        assert_eq!(
+            resolve_chain(&voice, &paths, "en-US")[1].describe(),
+            "google:en"
+        );
+        assert_eq!(
+            resolve_chain(&voice, &paths, "zh-TW")[1].describe(),
+            "google:zh-TW"
+        );
+        assert_eq!(
+            resolve_chain(&voice, &paths, "und")[1].describe(),
+            "google:id"
+        );
+        // Piper uses the configured/default model.
+        match &chain[2] {
+            ResolvedVoice::Piper(model) => assert_eq!(model, &tts_model_path(&paths, &voice)),
+            other => panic!("expected Piper, got {}", other.describe()),
+        }
+
+        // A default voice pinned to one provider is used for that provider only;
+        // the others still get their own language defaults.
+        voice.default_voice = "edge:en-US-GuyNeural".into();
+        let chain = resolve_chain(&voice, &paths, "id-ID");
+        assert_eq!(chain[0].describe(), "edge:en-US-GuyNeural");
+        assert_eq!(chain[1].describe(), "google:id", "google still follows id");
+        voice.default_voice = "piper:en_US-amy-medium".into();
+        let chain = resolve_chain(&voice, &paths, "id-ID");
+        assert_eq!(
+            chain[2].describe(),
+            format!(
+                "piper:{}",
+                paths
+                    .piper_voices_dir()
+                    .join("en_US-amy-medium.onnx")
+                    .display()
+            )
+        );
+
+        // Per-language overrides only apply to the provider they target.
+        voice.default_voice = "piper:en_US-amy-medium".into();
+        voice
+            .language_voices
+            .insert("en".into(), "edge:en-US-GuyNeural".into());
+        let en = resolve_chain(&voice, &paths, "en-US");
+        assert_eq!(en[0].describe(), "edge:en-US-GuyNeural");
+        assert_eq!(en[1].describe(), "google:en");
+        // `id` has no override: both providers use their curated defaults.
+        let id = resolve_chain(&voice, &paths, "id-ID");
+        assert_eq!(id[0].describe(), "edge:id-ID-ArdiNeural");
+        assert_eq!(id[1].describe(), "google:id");
+
+        // A `google:` override for a language pins Google's voice there.
+        voice
+            .language_voices
+            .insert("ja".into(), "google:ja-JP".into());
+        assert_eq!(
+            resolve_chain(&voice, &paths, "ja-JP")[1].describe(),
+            "google:ja"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn should_try_next_only_before_audio_played() {
+        // Nothing played and at least one provider tried → keep walking.
+        assert!(should_try_next(false, 1));
+        assert!(should_try_next(false, 2));
+        // Audio already reached the device → never replay through the next provider.
+        assert!(!should_try_next(true, 1));
+        assert!(!should_try_next(true, 3));
+        // Defensive: a chain walk always has attempted >= 1 provider.
+        assert!(!should_try_next(false, 0));
     }
 }
 
@@ -8625,5 +9620,129 @@ mod wake_capture_tests {
         assert!(wake_verify_model_paths(&empty, "base").is_empty());
         let _ = fs::remove_dir_all(&p.data_dir);
         let _ = fs::remove_dir_all(&empty.data_dir);
+    }
+}
+
+// ===========================================================================
+// Edge TTS streaming regression tests (v0.14)
+// ===========================================================================
+//
+// Kept in a separate module (instead of `mod tests`) so the provider-chain work
+// in `mod tests` can evolve without merge churn here.
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    #[test]
+    fn rate_argument_formatting() {
+        assert_eq!(edge_rate_for_speed(1.0), "+0%");
+        assert_eq!(edge_rate_for_speed(1.1), "+10%");
+        assert_eq!(edge_rate_for_speed(0.9), "-10%");
+        assert_eq!(edge_rate_for_speed(2.0), "+100%");
+        assert_eq!(edge_rate_for_speed(0.5), "-50%");
+        // Out-of-range values clamp to Edge's sane 0.5x..=2.0x window.
+        assert_eq!(edge_rate_for_speed(0.1), "-50%");
+        assert_eq!(edge_rate_for_speed(5.0), "+100%");
+        // Non-finite / non-positive input means "normal speed".
+        assert_eq!(edge_rate_for_speed(f32::NAN), "+0%");
+        assert_eq!(edge_rate_for_speed(0.0), "+0%");
+        assert_eq!(edge_rate_for_speed(-1.0), "+0%");
+        // Rounding is by whole percent (no decimals in the Edge argument).
+        // 1.005 f32 is slightly below 1.005, so the delta rounds down to 0%.
+        assert_eq!(edge_rate_for_speed(1.005), "+0%");
+        assert_eq!(edge_rate_for_speed(1.0049), "+0%");
+        assert_eq!(edge_rate_for_speed(1.006), "+1%");
+        assert_eq!(edge_rate_for_speed(1.049), "+5%");
+    }
+
+    #[test]
+    fn edge_bridge_script_streams() {
+        // Regression guard: `.save()` stalled for 32.31 s once (measured).
+        assert!(
+            EDGE_BRIDGE_SCRIPT.contains(".stream()"),
+            "helper must use Communicate.stream()"
+        );
+        assert!(
+            !EDGE_BRIDGE_SCRIPT.contains(".save("),
+            "helper must not call Communicate.save() (the 32 s stall)"
+        );
+        // Chunks must be written as they arrive, not buffered to the end.
+        assert!(EDGE_BRIDGE_SCRIPT.contains("f.write(chunk[\"data\"])"));
+        assert!(EDGE_BRIDGE_SCRIPT.contains("f.flush()"));
+        assert!(EDGE_BRIDGE_SCRIPT.contains("os.path.getsize(out)"));
+        // Rate support for voice.tts_speed.
+        assert!(EDGE_BRIDGE_SCRIPT.contains("kwargs[\"rate\"] = rate"));
+    }
+
+    #[test]
+    fn edge_bridge_script_single_attempt_timeout() {
+        assert!(
+            EDGE_BRIDGE_SCRIPT.contains("timeout=15"),
+            "one attempt with a 15 s budget"
+        );
+        assert!(
+            !EDGE_BRIDGE_SCRIPT.contains("range(2)"),
+            "the helper must not retry twice (2 x 10 s stall)"
+        );
+        assert!(
+            !EDGE_BRIDGE_SCRIPT.contains("timeout=10"),
+            "the old 10 s per-attempt timeout is gone"
+        );
+        // The JSON-line protocol is unchanged apart from the added `rate` field.
+        assert!(
+            EDGE_BRIDGE_SCRIPT.contains("\"out\": out")
+                || EDGE_BRIDGE_SCRIPT.contains("req.get(\"out\")")
+        );
+    }
+
+    #[test]
+    fn edge_timeouts_are_fifteen_seconds() {
+        assert_eq!(EDGE_HELPER_TIMEOUT, Duration::from_secs(15));
+        assert_eq!(EDGE_CLI_TIMEOUT, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn edge_chunks_split_sentences_within_limit() {
+        let text = "Kalimat pertama cukup pendek. Kalimat kedua juga pendek! \
+                    Apakah kalimat ketiga ini sebuah pertanyaan? Ya, tentu saja. \
+                    Dan ini kalimat kelima yang membuat total teks melewati batas \
+                    satu chunk Edge TTS sehingga pemisahan benar benar terjadi.";
+        assert!(text.chars().count() > EDGE_TTS_MAX_CHARS);
+        let chunks = split_edge_tts_chunks(text);
+        assert!(chunks.len() >= 2, "expected several chunks: {chunks:?}");
+        for chunk in &chunks {
+            assert!(!chunk.is_empty());
+            assert!(
+                chunk.chars().count() <= EDGE_TTS_MAX_CHARS,
+                "chunk over limit: {chunk:?}"
+            );
+        }
+        // Joining the chunks reproduces the normalized text.
+        assert_eq!(chunks.join(" "), normalize_tts_text(text));
+    }
+
+    #[test]
+    fn edge_long_reply_is_split_into_many_chunks() {
+        // 300+ chars of natural prose must not become one huge synthesis request.
+        let text = "Ini adalah balasan panjang yang terdiri dari beberapa kalimat. \
+                    Setiap kalimat harus dipisahkan agar audio pertama bisa mulai \
+                    diputar secepat mungkin tanpa menunggu seluruh balasan selesai \
+                    disintesis oleh layanan Edge TTS. Kalimat terakhir menutup \
+                    balasan ini dengan ringkas. Terima kasih sudah mendengarkan \
+                    penjelasan singkat ini sampai selesai.";
+        assert!(text.chars().count() > 300);
+        let chunks = split_edge_tts_chunks(text);
+        assert!(chunks.len() >= 2, "expected 2+ chunks: {chunks:?}");
+        for chunk in &chunks {
+            assert!(chunk.chars().count() <= EDGE_TTS_MAX_CHARS);
+        }
+        assert_eq!(chunks.join(" "), normalize_tts_text(text));
+    }
+
+    #[test]
+    fn edge_chunks_empty_text_is_no_op() {
+        assert!(split_edge_tts_chunks("").is_empty());
+        assert!(split_edge_tts_chunks("   \n\t ").is_empty());
     }
 }

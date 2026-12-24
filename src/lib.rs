@@ -8,6 +8,7 @@ pub mod doctor;
 pub mod files;
 pub mod i18n;
 pub mod ipc;
+pub mod live;
 pub mod media;
 pub mod overlay;
 pub mod redaction;

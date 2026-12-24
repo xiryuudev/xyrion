@@ -563,6 +563,7 @@ impl Worker {
             wake_origin_listening: false,
             wake_false_triggers: Vec::new(),
             pending_images: Vec::new(),
+            live: None,
             turn_screen: serde_json::Value::Null,
             turn_reasoning_tokens: 0,
             turn_kind: "user",
@@ -2037,17 +2038,45 @@ impl Worker {
         let (tx, rx) = mpsc::channel();
         let shared = self.shared.clone();
         let paths = self.paths.clone();
+        // v0.15: when the Live brain is the conversational engine, stream the
+        // microphone straight into the warm session instead of running a
+        // separate Live/batch STT pass afterwards. The recording thread tees
+        // 16 kHz mono chunks into the engine; the captured samples are still
+        // returned so the batch-STT fallback can run if Live fails.
+        let live_voice = self.live_brain_enabled();
+        let live_cmd = if live_voice {
+            match self.begin_live_voice_turn() {
+                Ok(()) => self.live.as_ref().map(|h| h.command_sender()),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let (live_pcm_tx, live_pcm_rx) = mpsc::channel::<Vec<f32>>();
+        let live_recording = live_cmd
+            .clone()
+            .map(|cmd| crate::backend::live_voice::LiveRecording::spawn(live_pcm_rx, cmd));
         let spawned = thread::Builder::new()
             .name("xyrion-record".into())
             .spawn(move || {
-                let r = crate::voice::record_utterance_live_until(
-                    &shared,
-                    &paths,
-                    &voice_cfg,
-                    &audio,
-                    finish,
-                    &preroll_for_live,
-                );
+                let r: Result<crate::voice::LiveCapture, String> = if live_cmd.is_some() {
+                    crate::voice::record_utterance_for_live(&shared, &audio, finish, live_pcm_tx)
+                        .map(|samples| crate::voice::LiveCapture {
+                            samples,
+                            live: None,
+                            live_ms: 0,
+                        })
+                } else {
+                    drop(live_pcm_tx);
+                    crate::voice::record_utterance_live_until(
+                        &shared,
+                        &paths,
+                        &voice_cfg,
+                        &audio,
+                        finish,
+                        &preroll_for_live,
+                    )
+                };
                 let _ = tx.send(r);
             });
         if spawned.is_err() {
@@ -2056,6 +2085,9 @@ impl Worker {
             return;
         }
         let recorded = self.wait_result(&rx, false);
+        if let Some(recording) = live_recording {
+            recording.finish();
+        }
         let record_ms = voice_t0.elapsed().as_millis() as u64;
         self.finish_listening = None;
         if voice_debug {
@@ -2131,6 +2163,41 @@ impl Worker {
                 s.status = "Tidak ada suara terdeteksi".into();
             });
             return;
+        }
+        // v0.15: the Live brain owns the whole conversational turn. Audio already
+        // reached the engine while recording, so end the utterance and let the
+        // model answer; batch STT only runs when Live is unavailable/fails.
+        if live_voice && self.live.is_some() {
+            match self.run_live_voice_turn(samples.len()) {
+                Ok(result) => {
+                    let user_text = if result.user_text.trim().is_empty() {
+                        "(ucapan)".to_string()
+                    } else {
+                        result.user_text.clone()
+                    };
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.add_chat(ChatRole::User, user_text.clone(), Vec::new());
+                        s.voice_interim.clear();
+                    });
+                    if let Err(e) = self.db.insert_message(&self.session_id, "user", &user_text) {
+                        eprintln!("xyrion: gagal menyimpan pesan user Live ke DB: {e}");
+                    }
+                    self.finish_live_turn(
+                        &user_text,
+                        result.text,
+                        result.playback_ms,
+                        result.first_audio_ms,
+                    );
+                    return;
+                }
+                Err(failure) => {
+                    let fallback_text = String::new();
+                    if !self.live_fallback(&failure, &fallback_text) {
+                        return;
+                    }
+                    // Fall through to batch STT + the text-model turn.
+                }
+            }
         }
         // 2) transcribe the command recording. A wake-origin turn with no
         // command audio (user only called the wake word) skips command STT: the
@@ -2625,6 +2692,27 @@ impl Worker {
         if let Err(e) = self.db.insert_message(&self.session_id, "user", &text) {
             eprintln!("xyrion: gagal menyimpan pesan user ke DB: {e}");
         }
+        // v0.15: conversational turns go to Gemini Live when configured.
+        // Background jobs and memory extraction stay on the HTTP profile.
+        if self.live_brain_enabled() {
+            match self.run_live_turn(&[], Some(&text)) {
+                Ok(result) => {
+                    self.finish_live_turn(
+                        &text,
+                        result.text,
+                        result.playback_ms,
+                        result.first_audio_ms,
+                    );
+                    return;
+                }
+                Err(failure) => {
+                    if !self.live_fallback(&failure, &text) {
+                        return;
+                    }
+                    // Fallback path continues into `run_turn` below.
+                }
+            }
+        }
         match self.run_turn(&text, TurnMode::User) {
             Ok(outcome) => {
                 let reply = outcome.text;
@@ -2697,7 +2785,7 @@ impl Worker {
         }
     }
 
-    fn log_tool_activity(
+    pub(crate) fn log_tool_activity(
         &mut self,
         name: &str,
         args: &Value,
@@ -3323,7 +3411,7 @@ impl Worker {
 
     // ── auto memory extraction ──────────────────────────────────────────────
 
-    fn maybe_extract_memory(&self, user_text: &str, assistant_text: &str) {
+    pub(crate) fn maybe_extract_memory(&self, user_text: &str, assistant_text: &str) {
         let cfg = self.config();
         if !(cfg.memory.enabled && cfg.memory.auto_extract) {
             return;

@@ -53,9 +53,11 @@ pub fn choose_strategy(has_wayland: bool, has_tools: bool) -> Strategy {
 }
 
 fn wayland_session() -> bool {
-    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
-        .iter()
-        .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false))
+    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"].iter().any(|k| {
+        std::env::var(k)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    })
 }
 
 fn binary_available(name: &str) -> bool {
@@ -185,10 +187,7 @@ pub fn copy_text(egui_ctx: &egui::Context, text: &str) -> CopyOutcome {
     // Privacy: never log clipboard contents, only the size and the path taken.
     let strategy = choose_strategy(wayland_session(), clipboard_tools_available());
     if strategy == Strategy::Wayland && write_wayland(text) {
-        eprintln!(
-            "xyrion clipboard: wl-copy verified ({} bytes)",
-            text.len()
-        );
+        eprintln!("xyrion clipboard: wl-copy verified ({} bytes)", text.len());
         return CopyOutcome::WaylandVerified;
     }
     if strategy == Strategy::Wayland {

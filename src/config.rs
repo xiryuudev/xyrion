@@ -345,7 +345,9 @@ impl LiveConfig {
                 String::new()
             }
             other => {
-                warnings.push(format!("thinking_level '{other}' tidak dikenal; dipakai default."));
+                warnings.push(format!(
+                    "thinking_level '{other}' tidak dikenal; dipakai default."
+                ));
                 String::new()
             }
         };
@@ -353,7 +355,9 @@ impl LiveConfig {
             "core" => "core".into(),
             _ => "all".into(),
         };
-        let desc = self.tool_desc_chars.clamp(LIVE_TOOL_DESC_MIN_CHARS, LIVE_TOOL_DESC_MAX_CHARS);
+        let desc = self
+            .tool_desc_chars
+            .clamp(LIVE_TOOL_DESC_MIN_CHARS, LIVE_TOOL_DESC_MAX_CHARS);
         if desc != self.tool_desc_chars {
             self.tool_desc_chars = desc;
         }
