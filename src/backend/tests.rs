@@ -4487,3 +4487,520 @@ fn screen_config_defaults_and_clamps_roundtrip() {
     assert!(parsed.screen.auto_context);
     assert_eq!(parsed.screen.max_width, 1280);
 }
+
+// ── v0.15: Gemini Live brain ────────────────────────────────────────────────
+//
+// Guard offline untuk otak Live: deklarasi tool yang aman bagi server, prompt
+// voice-first, normalisasi `[llm.live]`, migrasi TTS, dan keputusan fallback.
+// Semua test di bawah offline (tanpa socket/API key). Perilaku jaringan
+// (handshake, resumption, audio, barge-in) diuji lewat `examples/live_smoke.rs`.
+
+use crate::config::{LiveConfig, TtsProvider};
+use crate::live::speaker;
+
+/// Kirim `f` dengan GEMINI_API_KEY/GOOGLE_API_KEY dilepas, lalu pulihkan.
+/// Mutasi env bersifat process-global: serialkan lewat mutex supaya test Live
+/// lain tidak melihat keadaan setengah jadi.
+fn live_without_gemini_env<T>(f: impl FnOnce() -> T) -> T {
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let saved: Vec<(&'static str, Option<String>)> = ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+        .iter()
+        .map(|name| (*name, std::env::var(name).ok()))
+        .collect();
+    for (name, _) in &saved {
+        std::env::remove_var(name);
+    }
+    let out = f();
+    for (name, value) in saved {
+        match value {
+            Some(v) => std::env::set_var(name, v),
+            None => std::env::remove_var(name),
+        }
+    }
+    out
+}
+
+/// Bangun `Worker` langsung (tanpa thread backend) untuk menguji method yang
+/// butuh `&mut Worker` seperti `live_fallback`.
+fn live_worker(cfg: Config, tag: &str) -> (crate::backend::Worker, Shared, PathBuf) {
+    let (paths, root) = temp_paths(tag);
+    let shared = new_shared(cfg);
+    let (_tx, rx) = std::sync::mpsc::channel::<BackendMsg>();
+    let worker = crate::backend::Worker::new(shared.clone(), paths, rx)
+        .unwrap_or_else(|| panic!("Worker::new gagal untuk {tag}"));
+    (worker, shared, root)
+}
+
+/// Kunci yang ditolak Gemini di mana pun dalam schema.
+const LIVE_FORBIDDEN_KEYS: &[&str] = &[
+    "additionalProperties",
+    "$ref",
+    "$defs",
+    "const",
+    "examples",
+    "patternProperties",
+    "unevaluatedProperties",
+];
+
+/// Kunci yang boleh ada di root `parameters` (lihat `live::tools::ALLOWED_ROOT_KEYS`).
+const LIVE_ALLOWED_ROOT_KEYS: &[&str] = &[
+    "type",
+    "properties",
+    "required",
+    "description",
+    "items",
+    "enum",
+    "format",
+    "default",
+    "nullable",
+    "anyOf",
+    "oneOf",
+    "title",
+];
+
+fn live_walk(value: &Value, name: &str, path: &str) {
+    match value {
+        Value::Object(map) => {
+            for (key, nested) in map {
+                assert!(
+                    !LIVE_FORBIDDEN_KEYS.contains(&key.as_str()),
+                    "tool {name}: key terlarang '{key}' muncul di {path}"
+                );
+                live_walk(nested, name, &format!("{path}.{key}"));
+            }
+            // `type: "array"` tanpa `items` ditolak server.
+            if map.get("type").and_then(|t| t.as_str()) == Some("array") {
+                assert!(
+                    map.contains_key("items"),
+                    "tool {name}: array tanpa items di {path}"
+                );
+            }
+        }
+        Value::Array(list) => {
+            for (i, item) in list.iter().enumerate() {
+                live_walk(item, name, &format!("{path}[{i}]"));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn live_decls(cfg: &LiveConfig) -> Vec<Value> {
+    crate::live::tools::declarations(&crate::backend::tools::builtin_tool_defs(), cfg)
+}
+
+fn live_names(decls: &[Value]) -> Vec<String> {
+    decls
+        .iter()
+        .map(|d| d["name"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+#[test]
+fn live_declarations_for_all_builtins_are_server_safe() {
+    let decls = live_decls(&LiveConfig::default());
+    assert!(decls.len() >= 20, "hanya {} deklarasi", decls.len());
+    let mut names: Vec<String> = Vec::new();
+    for decl in &decls {
+        let obj = decl.as_object().expect("deklarasi harus object");
+        let name = obj.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        assert!(!name.is_empty(), "nama tool kosong");
+        assert!(
+            name.chars().count() <= 64,
+            "nama tool > 64 karakter: {name}"
+        );
+        assert!(!names.contains(&name.to_string()), "nama ganda: {name}");
+        names.push(name.to_string());
+        let Some(params) = obj.get("parameters") else {
+            continue;
+        };
+        let params_obj = params.as_object().expect("parameters harus object");
+        for key in params_obj.keys() {
+            assert!(
+                LIVE_ALLOWED_ROOT_KEYS.contains(&key.as_str()),
+                "tool {name}: key root ilegal '{key}'"
+            );
+        }
+        live_walk(params, name, "parameters");
+    }
+
+    // Regresi v0.15: `target` dulu berada di samping `properties`, sehingga
+    // server menutup socket 1007.
+    let tampilkan = decls
+        .iter()
+        .find(|d| d["name"] == "tampilkan")
+        .expect("deklarasi tampilkan hilang");
+    let params = tampilkan.get("parameters").expect("tampilkan.parameters");
+    assert!(
+        params["properties"].get("target").is_some(),
+        "target harus menjadi properti"
+    );
+    assert!(
+        params.get("target").is_none(),
+        "target tidak boleh jadi key root"
+    );
+
+    // Guard terhadap pembengkakan schema (batas kasar; nyata ~24 KB).
+    let bytes = serde_json::to_string(&decls)
+        .expect("serialize decls")
+        .len();
+    assert!(bytes < 60 * 1024, "deklarasi terlalu besar: {bytes} byte");
+}
+
+#[test]
+fn live_core_mode_exposes_fewer_tools() {
+    let all = live_decls(&LiveConfig::default());
+    let core = live_decls(&LiveConfig {
+        tools: "core".into(),
+        ..LiveConfig::default()
+    });
+    assert!(!all.is_empty(), "mode all tidak boleh kosong");
+    assert!(!core.is_empty(), "mode core tidak boleh kosong");
+    assert!(
+        core.len() < all.len(),
+        "core ({}) harus lebih sedikit dari all ({})",
+        core.len(),
+        all.len()
+    );
+    for name in live_names(&core) {
+        assert!(
+            crate::live::tools::CORE_TOOLS.contains(&name.as_str()),
+            "core membocorkan tool non-core: {name}"
+        );
+    }
+}
+
+#[test]
+fn live_fingerprint_changes_with_toolset() {
+    use crate::live::tools::fingerprint;
+
+    let all = live_decls(&LiveConfig::default());
+    let all_again = live_decls(&LiveConfig::default());
+    let core = live_decls(&LiveConfig {
+        tools: "core".into(),
+        ..LiveConfig::default()
+    });
+    // Stabil antar-build yang identik (dipakai untuk menghindari reconnect).
+    assert_eq!(fingerprint(&all), fingerprint(&all_again));
+    // Berubah saat toolset berubah (memicu sesi Live baru).
+    assert_ne!(fingerprint(&all), fingerprint(&core));
+}
+
+#[test]
+fn live_prompt_has_no_json_contract_and_fits_voice() {
+    use crate::live::prompt::{build_context_update, build_live_prompt};
+
+    let cfg = test_config(18080);
+    let prompt = build_live_prompt(&cfg, &[], &[], &[]);
+    let len = prompt.chars().count();
+    assert!(len >= 800, "prompt terlalu pendek: {len} karakter");
+    assert!(len <= 3_000, "prompt terlalu panjang: {len} karakter");
+
+    // Kontrak JSON jawaban final milik jalur HTTP tidak boleh ikut: model akan
+    // membacakan JSON-nya dengan suara.
+    assert!(!prompt.contains("{speech"), "kontrak {{speech}} bocor");
+    assert!(!prompt.contains("\"display\""), "field display bocor");
+    assert!(!prompt.contains("FORMAT JAWABAN"), "kontrak HTTP bocor");
+
+    assert!(prompt.contains("Xyrion"), "persona hilang");
+    assert!(prompt.contains("WAJIB"), "penanda disiplin aksi hilang");
+    assert!(prompt.contains("tampilkan"), "aturan konten kaya hilang");
+
+    // contextUpdate dikirim berkali-kali: harus jauh lebih ringkas.
+    let update = build_context_update(&cfg, &[], &[]);
+    assert!(
+        update.len() * 3 < prompt.len(),
+        "context update tidak ringkas (upd={}, full={})",
+        update.len(),
+        prompt.len()
+    );
+}
+
+#[test]
+fn live_brain_disabled_without_key_or_when_brain_api() {
+    // (a) Live dimatikan lewat config.
+    let mut cfg = test_config(18081);
+    cfg.llm.live.enabled = false;
+    let (worker, _shared, root) = live_worker(cfg, "live-off");
+    assert!(!worker.live_brain_enabled(), "enabled=false harus false");
+    drop(worker);
+    let _ = fs::remove_dir_all(root);
+
+    // (b) Brain diarahkan ke HTTP profile.
+    let mut cfg = test_config(18082);
+    cfg.llm.live.brain = "api".into();
+    cfg.llm.live.api_key = "test-key".into();
+    let (worker, _shared, root) = live_worker(cfg, "live-brain-api");
+    assert!(!worker.live_brain_enabled(), "brain=api harus false");
+    drop(worker);
+    let _ = fs::remove_dir_all(root);
+
+    // (c) brain=auto tanpa key di config maupun env.
+    let cfg = test_config(18083);
+    let (worker, _shared, root) = live_worker(cfg, "live-nokey");
+    let enabled = live_without_gemini_env(|| worker.live_brain_enabled());
+    assert!(!enabled, "tanpa key Live harus dinonaktifkan diam-diam");
+    drop(worker);
+    let _ = fs::remove_dir_all(root);
+
+    // (d) Key eksplisit di [llm.live] mengaktifkan Live (brain=auto).
+    let mut cfg = test_config(18084);
+    cfg.llm.live.api_key = "test-key".into();
+    let (worker, _shared, root) = live_worker(cfg, "live-key");
+    assert!(
+        worker.live_brain_enabled(),
+        "api_key eksplisit harus mengaktifkan Live"
+    );
+    drop(worker);
+    let _ = fs::remove_dir_all(root);
+
+    // (e) brain=live (Live-saja) juga memakai key yang sama.
+    let mut cfg = test_config(18085);
+    cfg.llm.live.brain = "live".into();
+    cfg.llm.live.api_key = "test-key".into();
+    let (worker, _shared, root) = live_worker(cfg, "live-only");
+    assert!(worker.live_brain_enabled(), "brain=live harus aktif");
+    drop(worker);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn live_fallback_same_turn_respects_heard_audio() {
+    use crate::backend::live_glue::LiveFailure;
+
+    let failure = |heard_audio: bool| LiveFailure::Transport {
+        message: "close 1011".into(),
+        heard_audio,
+    };
+
+    // User sudah mendengar sebagian jawaban: jangan ulang turn yang sama.
+    let mut cfg = test_config(18086);
+    cfg.llm.live.brain = "auto".into();
+    cfg.llm.live.fallback_same_turn = true;
+    let (mut worker, shared, root) = live_worker(cfg, "live-fallback-heard");
+    assert!(
+        !worker.live_fallback(&failure(true), "halo"),
+        "heard_audio=true tidak boleh fallback same-turn"
+    );
+    let conv = with_shared(&shared, |s| s.conversation.clone());
+    assert!(
+        !conv.iter().any(|m| m.role == ChatRole::Assistant),
+        "fallback tidak boleh menambah balasan asisten: {conv:?}"
+    );
+    // State kembali Idle supaya orb tidak tersangkut Thinking.
+    assert_eq!(with_shared(&shared, |s| s.state), AssistantState::Idle);
+    drop(worker);
+    let _ = fs::remove_dir_all(root);
+
+    // Tidak ada audio yang terdengar: jawab turn yang sama lewat HTTP.
+    let mut cfg = test_config(18087);
+    cfg.llm.live.brain = "auto".into();
+    cfg.llm.live.fallback_same_turn = true;
+    let (mut worker, _shared, root) = live_worker(cfg, "live-fallback-silent");
+    assert!(
+        worker.live_fallback(&failure(false), "halo"),
+        "heard_audio=false harus fallback same-turn"
+    );
+    drop(worker);
+    let _ = fs::remove_dir_all(root);
+
+    // fallback_same_turn=false mematikan fallback meski tak ada audio.
+    let mut cfg = test_config(18088);
+    cfg.llm.live.brain = "auto".into();
+    cfg.llm.live.fallback_same_turn = false;
+    let (mut worker, _shared, root) = live_worker(cfg, "live-fallback-off");
+    assert!(
+        !worker.live_fallback(&failure(false), "halo"),
+        "fallback_same_turn=false harus menolak fallback"
+    );
+    drop(worker);
+    let _ = fs::remove_dir_all(root);
+
+    // brain=live: kegagalan dilaporkan ke chat, bukan dialihkan ke HTTP.
+    let mut cfg = test_config(18089);
+    cfg.llm.live.brain = "live".into();
+    cfg.llm.live.api_key = "test-key".into();
+    let (mut worker, shared, root) = live_worker(cfg, "live-fallback-live-only");
+    assert!(
+        !worker.live_fallback(&failure(false), "halo"),
+        "brain=live tidak boleh fallback"
+    );
+    let conv = with_shared(&shared, |s| s.conversation.clone());
+    assert!(
+        conv.iter()
+            .any(|m| m.role == ChatRole::System && m.text.contains("Live tidak tersedia")),
+        "brain=live harus melaporkan kegagalan: {conv:?}"
+    );
+    drop(worker);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn live_config_normalization_guards() {
+    // Default sudah valid: tidak ada peringatan.
+    let mut live = LiveConfig::default();
+    assert!(
+        live.normalized().is_empty(),
+        "default LiveConfig tidak boleh memunculkan warning"
+    );
+
+    // LOW/MEDIUM/HIGH mematikan tool calling: ditolak + warning.
+    let mut live = LiveConfig {
+        thinking_level: "low".into(),
+        ..LiveConfig::default()
+    };
+    let warnings = live.normalized();
+    assert_eq!(live.thinking_level, "", "thinking_level low harus direset");
+    assert!(
+        warnings.iter().any(|w| w.contains("thinking_level")),
+        "warning thinking_level hilang: {warnings:?}"
+    );
+
+    // idle_close_s dibatasi di bawah timeout idle server (120 s).
+    let mut live = LiveConfig {
+        idle_close_s: 500,
+        ..LiveConfig::default()
+    };
+    let warnings = live.normalized();
+    assert_eq!(live.idle_close_s, 110, "idle_close_s harus dijepit ke 110");
+    assert!(
+        warnings.iter().any(|w| w.contains("idle_close_s")),
+        "warning idle_close_s hilang: {warnings:?}"
+    );
+
+    // Nilai enum tak dikenal jatuh ke default yang aman.
+    let mut live = LiveConfig {
+        brain: "bogus".into(),
+        tools: "bogus".into(),
+        ..LiveConfig::default()
+    };
+    live.normalized();
+    assert_eq!(live.brain, "auto");
+    assert_eq!(live.tools, "all");
+
+    // Deskripsi tool dibatasi 400 karakter; context window minimal 8000 token.
+    let mut live = LiveConfig {
+        tool_desc_chars: 9_999,
+        context_tokens: 1,
+        ..LiveConfig::default()
+    };
+    live.normalized();
+    assert_eq!(live.tool_desc_chars, 400);
+    assert_eq!(live.context_tokens, 8_000);
+
+    // Batas atas context tetap dipertahankan bila sudah valid.
+    let mut live = LiveConfig {
+        context_tokens: 24_000,
+        ..LiveConfig::default()
+    };
+    assert!(live.normalized().is_empty());
+    assert_eq!(live.context_tokens, 24_000);
+}
+
+#[test]
+fn live_tts_order_migration() {
+    // Default v0.14+: edge -> google -> piper.
+    assert_eq!(
+        Config::default().voice.tts_order.as_deref(),
+        Some("edge,google,piper")
+    );
+
+    // TOML tanpa `tts_order` (config pre-v0.14) harus menghasilkan `None` supaya
+    // migrasi tahu ini config lama. `VoiceConfig` punya `#[serde(default)]` di
+    // level container, jadi ini hanya benar karena `tts_order` membawa
+    // `#[serde(default)]` sendiri (tanpa itu field terisi dari
+    // `VoiceConfig::default()` dan cabang "Piper saja" tak pernah tercapai).
+    let parsed: Config =
+        toml::from_str("[voice]\ndefault_voice = \"google:auto\"\n").expect("parse config");
+    assert_eq!(
+        parsed.voice.tts_order, None,
+        "config lama tanpa key tts_order harus None, bukan default"
+    );
+
+    // Marker pre-v0.14 (`None`) + voice Piper yang dipin user: migrasi harus
+    // menghormati pilihan lokal (piper saja, tanpa panggilan jaringan) dan
+    // menuliskannya ke disk.
+    let (paths, root) = temp_paths("tts-migrate-piper");
+    let mut cfg = Config::default();
+    cfg.voice.tts_order = None;
+    cfg.voice.default_voice = "piper:id_ID-news_tts-medium.onnx".into();
+    cfg.migrate(&paths);
+    assert_eq!(cfg.voice.tts_order.as_deref(), Some("piper"));
+    assert_eq!(
+        cfg.voice.effective_tts_order(),
+        vec![TtsProvider::Piper],
+        "rantai efektif harus Piper saja"
+    );
+    let on_disk = fs::read_to_string(paths.config_file()).expect("config.toml tertulis");
+    assert!(
+        on_disk.contains("tts_order"),
+        "migrasi harus menulis tts_order ke disk"
+    );
+    // Idempoten: migrasi kedua tidak mengubah apa pun.
+    cfg.migrate(&paths);
+    assert_eq!(cfg.voice.tts_order.as_deref(), Some("piper"));
+    let _ = fs::remove_dir_all(root);
+
+    // Marker pre-v0.14 tanpa voice Piper yang dipin: pakai default 3 provider.
+    let (paths, root) = temp_paths("tts-migrate-online");
+    let mut cfg = Config::default();
+    cfg.voice.tts_order = None;
+    cfg.voice.default_voice = "google:auto".into();
+    cfg.migrate(&paths);
+    assert_eq!(cfg.voice.tts_order.as_deref(), Some("edge,google,piper"));
+    let _ = fs::remove_dir_all(root);
+
+    // File pre-v0.14 asli (tanpa key `tts_order`) dengan voice Piper yang dipin:
+    // `Config::ensure` harus mempertahankan pilihan lokal (piper saja).
+    let (paths, root) = temp_paths("tts-ensure-legacy");
+    paths.ensure_dirs().expect("ensure dirs");
+    fs::write(
+        paths.config_file(),
+        "[voice]\ndefault_voice = \"piper:id_ID-news_tts-medium.onnx\"\n",
+    )
+    .expect("tulis config lama");
+    let ensured = Config::ensure(&paths).expect("Config::ensure");
+    assert_eq!(
+        ensured.voice.tts_order.as_deref(),
+        Some("piper"),
+        "config lama dengan Piper yang dipin tidak boleh dipaksa online"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn live_audio_conversion_and_chunking() {
+    use crate::live::{INPUT_CHUNK_SAMPLES, INPUT_SAMPLE_RATE};
+
+    // Konversi s16le -> f32 mengabaikan byte ganjil di ekor buffer.
+    let odd = [0x00, 0x00, 0xFF, 0x7F, 0x00, 0x80, 0x7F];
+    let samples = speaker::pcm_s16le_to_f32(&odd);
+    assert_eq!(samples.len(), 3, "byte ganjil harus diabaikan");
+    assert_eq!(samples[0], 0.0);
+    assert!((samples[1] - 32767.0 / 32768.0).abs() < 1e-6);
+    assert!((samples[2] + 1.0).abs() < 1e-6);
+    assert!(speaker::pcm_s16le_to_f32(&[]).is_empty());
+    assert!(speaker::pcm_s16le_to_f32(&[0x7F]).is_empty());
+
+    // Chunk 100 ms: 16 kHz mono -> 1600 sampel per potongan.
+    assert_eq!(INPUT_CHUNK_SAMPLES, (INPUT_SAMPLE_RATE as usize) / 10);
+    let pcm_250ms = vec![0.0f32; INPUT_CHUNK_SAMPLES * 5 / 2];
+    let sizes: Vec<usize> = pcm_250ms
+        .chunks(INPUT_CHUNK_SAMPLES)
+        .map(|c| c.len())
+        .collect();
+    assert_eq!(sizes, vec![1_600, 1_600, 800], "potongan 250 ms salah");
+
+    // Chunk nol di awal jawaban bukan suara: dipakai untuk memisahkan
+    // "hanya chunk nol pembuka" dari audio sungguhan.
+    let leading = vec![0.0f32; INPUT_CHUNK_SAMPLES];
+    assert!(
+        speaker::is_silent(&leading),
+        "chunk nol harus terdeteksi senyap"
+    );
+    assert!(speaker::is_silent(&[]));
+    let mut audible = leading.clone();
+    audible[INPUT_CHUNK_SAMPLES / 2] = 0.25;
+    assert!(!speaker::is_silent(&audible), "sampel 0.25 bukan senyap");
+}

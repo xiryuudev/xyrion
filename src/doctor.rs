@@ -20,13 +20,15 @@
 
 use crate::backup::is_mount_point;
 use crate::config::{expand_tilde, AppPaths, Config};
+use crate::live::session::LiveSessionConfig;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(not(test))]
+use std::time::Instant;
 use std::time::{Duration, SystemTime};
-
 // ───────────────────────────── thresholds ────────────────────────────────────
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -132,15 +134,20 @@ fn skip(name: &str, detail: impl Into<String>) -> CheckItem {
 
 /// Run all health checks. Fast and read-only; safe while the app is running or
 /// stopped. The returned order is stable (useful for `--json` consumers):
-/// config, reasoning_effort, llm api key, app socket, audio output/input,
-/// tts piper, whisper models, wake venv/helper/model/threshold/gate,
-/// overlay qs/qml/socket/mode/state, niri, ydotool, absptr, playerctl,
+/// config, reasoning_effort, llm api key, live api key, live connection,
+/// live tool declarations, wayland clipboard tools, app socket, audio
+/// output/input, tts piper, whisper models, wake venv/helper/model/threshold/
+/// gate, overlay qs/qml/socket/mode/state, niri, ydotool, absptr, playerctl,
 /// disk /, disk /mnt/xiryuudrive, size cache, size target, battery, version.
 pub fn run(paths: &AppPaths, cfg: &Config) -> Vec<CheckItem> {
     let mut items: Vec<CheckItem> = Vec::new();
     items.push(check_config(paths, cfg));
     items.push(check_reasoning_effort(cfg));
     items.push(check_llm_key(cfg));
+    items.push(check_live_key(cfg));
+    items.push(check_live_connect(cfg));
+    items.push(check_live_tools(cfg));
+    items.push(check_clipboard());
     items.push(check_app_socket(paths));
     items.extend(check_audio());
     items.push(check_piper(paths, cfg));
@@ -347,6 +354,406 @@ fn check_llm_key(cfg: &Config) -> CheckItem {
             }
         }
     }
+}
+
+// ───────────────────────────── Live brain (v0.15) ────────────────────────────
+
+/// Handshake bound passed to [`LiveSessionConfig::setup_timeout`].
+const LIVE_SETUP_TIMEOUT: Duration = Duration::from_secs(8);
+/// Hard budget for the whole probe, including DNS/TLS: doctor must never hang.
+const LIVE_CONNECT_BUDGET: Duration = Duration::from_secs(10);
+
+/// `[llm.live]` API key presence. Like [`check_llm_key`], only "present" /
+/// "missing" and the source are reported — never the key or its length.
+fn check_live_key(cfg: &Config) -> CheckItem {
+    let live = &cfg.llm.live;
+    let key = live.resolved_api_key(&cfg.voice);
+    let source = if !live.api_key.trim().is_empty() {
+        Some("[llm.live] api_key")
+    } else if !cfg.voice.stt_gemini_api_key.trim().is_empty() {
+        Some("voice.stt_gemini_api_key")
+    } else if !key.is_empty() {
+        Some("environment (GEMINI_API_KEY / GOOGLE_API_KEY)")
+    } else {
+        None
+    };
+    live_key_item(source, &live.brain, live.enabled)
+}
+
+/// Pure presence evaluation for [`check_live_key`] (unit-tested).
+///
+/// `source` is `Some(where the key came from)` when a key resolved, `None` when
+/// it is missing. The key value is deliberately not a parameter: nothing here
+/// can leak it.
+fn live_key_item(source: Option<&str>, brain: &str, enabled: bool) -> CheckItem {
+    let brain = brain.trim();
+    match source {
+        None => warn(
+            "live api key",
+            format!(
+                "missing — brain={brain}, live {}; the text model answers instead",
+                live_state(enabled)
+            ),
+        )
+        .with_hint(
+            "set [llm.live] api_key (or voice.stt_gemini_api_key), or export GEMINI_API_KEY / GOOGLE_API_KEY; Live speaks natively without the text model",
+        ),
+        Some(source) => ok(
+            "live api key",
+            format!(
+                "present — brain={brain}, live {}, source: {source}",
+                live_state(enabled)
+            ),
+        ),
+    }
+}
+
+fn live_state(enabled: bool) -> &'static str {
+    if enabled {
+        "enabled"
+    } else {
+        "disabled"
+    }
+}
+
+/// Real setup handshake against the Live API with an empty tool list.
+///
+/// Runs on a worker thread behind a hard 10 s budget so a stuck DNS/TLS/socket
+/// can never block `xyrion doctor`; the session is closed as soon as the
+/// handshake ACKs. Errors are already key-redacted by the session module.
+fn check_live_connect(cfg: &Config) -> CheckItem {
+    let key = cfg.llm.live.resolved_api_key(&cfg.voice);
+    if key.is_empty() {
+        return skip("live connection", "no Live API key — handshake skipped")
+            .with_hint("set the Gemini key first (see `live api key`)");
+    }
+    if !cfg.llm.live.enabled {
+        return skip(
+            "live connection",
+            "live disabled in [llm.live] — handshake skipped",
+        )
+        .with_hint("set [llm.live] enabled = true to use the Live brain");
+    }
+    let session_cfg = LiveSessionConfig {
+        api_key: key,
+        model: cfg.llm.live.model.clone(),
+        voice: cfg.llm.live.voice.clone(),
+        language_code: cfg.llm.live.language_code.clone(),
+        thinking_level: cfg.llm.live.thinking_level.clone(),
+        system_instruction: "Balas sangat singkat.".to_string(),
+        // Empty tools + no compression keeps the handshake as small as possible.
+        tools: Vec::new(),
+        context_tokens: 0,
+        history_turns: 0,
+        ws_url: None,
+        setup_timeout: LIVE_SETUP_TIMEOUT,
+    };
+    live_handshake(session_cfg, &cfg.llm.live.model)
+}
+
+/// Dial the Live API and report the measured setup round-trip.
+///
+/// Isolated behind `cfg(not(test))`: unit tests must never depend on network
+/// availability or on a Gemini key being present in the environment.
+#[cfg(not(test))]
+fn live_handshake(session_cfg: LiveSessionConfig, model: &str) -> CheckItem {
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        let result = match crate::live::session::LiveSession::connect(session_cfg) {
+            Ok(mut session) => {
+                session.close();
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(LIVE_CONNECT_BUDGET) {
+        Ok(Ok(())) => ok(
+            "live connection",
+            format!(
+                "handshake OK in {} ms (model {model}, tools withheld)",
+                started.elapsed().as_millis()
+            ),
+        ),
+        Ok(Err(error)) => fail("live connection", error).with_hint(
+            "check network/firewall access to generativelanguage.googleapis.com and that [llm.live] model is available to this key",
+        ),
+        Err(_) => fail(
+            "live connection",
+            format!(
+                "no setup ACK within {}s (model {model})",
+                LIVE_CONNECT_BUDGET.as_secs()
+            ),
+        )
+        .with_hint("the Live endpoint did not answer the setup frame; check network/DNS or retry later"),
+    }
+}
+
+/// Test build: the handshake is not attempted (no network in tests).
+#[cfg(test)]
+fn live_handshake(_session_cfg: LiveSessionConfig, _model: &str) -> CheckItem {
+    skip(
+        "live connection",
+        "network handshake not attempted under `cargo test`",
+    )
+}
+
+/// Keys the Gemini Live API rejects anywhere in a declaration schema.
+const LIVE_REJECTED_KEYS: &[&str] = &[
+    "additionalProperties",
+    "$ref",
+    "$defs",
+    "const",
+    "examples",
+    "patternProperties",
+    "unevaluatedProperties",
+];
+
+/// Keys allowed at the root of a parameter object (mirrors `live::tools`; kept
+/// as a local copy so doctor validates the *output* independently).
+const LIVE_ALLOWED_ROOT_KEYS: &[&str] = &[
+    "type",
+    "properties",
+    "required",
+    "description",
+    "items",
+    "enum",
+    "format",
+    "default",
+    "nullable",
+    "anyOf",
+    "oneOf",
+    "title",
+];
+
+/// One way a declaration can make the Live API close the session (1007).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DeclIssue {
+    /// A construct Gemini does not understand (`additionalProperties`, `$ref`, …).
+    RejectedKey(String),
+    /// `type: "array"` without `items` ("items: missing field").
+    ArrayWithoutItems,
+    /// A non-schema key next to `properties` at the parameter root.
+    IllegalRootKey(String),
+}
+
+impl DeclIssue {
+    fn describe(&self) -> String {
+        match self {
+            DeclIssue::RejectedKey(key) => format!("rejected construct '{key}'"),
+            DeclIssue::ArrayWithoutItems => "type \"array\" without \"items\"".to_string(),
+            DeclIssue::IllegalRootKey(key) => format!("illegal root key '{key}'"),
+        }
+    }
+}
+
+/// Validate the final declaration JSON against the Live API's restrictions.
+///
+/// Pure: no network, no environment. Returns the offending tool name plus the
+/// issue, so doctor can name the tool instead of a generic failure.
+fn validate_live_declarations(decls: &[serde_json::Value]) -> Result<(), (String, DeclIssue)> {
+    for decl in decls {
+        let name = decl
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("(unnamed)")
+            .to_string();
+        if let Some(params) = decl.get("parameters") {
+            if let Some(issue) = declaration_issue(params) {
+                return Err((name, issue));
+            }
+        }
+        if let Some(issue) = rejected_key_issue(decl) {
+            return Err((name, issue));
+        }
+    }
+    Ok(())
+}
+
+/// Walk a parameter schema looking for rejected keys, arrays without items and
+/// root keys outside the allowlist.
+fn declaration_issue(params: &serde_json::Value) -> Option<DeclIssue> {
+    let obj = params.as_object()?;
+    for key in obj.keys() {
+        if !LIVE_ALLOWED_ROOT_KEYS.contains(&key.as_str()) {
+            return Some(DeclIssue::IllegalRootKey(key.clone()));
+        }
+    }
+    schema_issue(params)
+}
+
+fn schema_issue(value: &serde_json::Value) -> Option<DeclIssue> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, nested) in map {
+                if LIVE_REJECTED_KEYS.contains(&key.as_str()) {
+                    return Some(DeclIssue::RejectedKey(key.clone()));
+                }
+                if let Some(issue) = schema_issue(nested) {
+                    return Some(issue);
+                }
+            }
+            // `type: "array"` without `items` makes the server reject the setup.
+            if map.get("type").and_then(|t| t.as_str()) == Some("array")
+                && !map.contains_key("items")
+            {
+                return Some(DeclIssue::ArrayWithoutItems);
+            }
+            None
+        }
+        serde_json::Value::Array(list) => list.iter().find_map(schema_issue),
+        _ => None,
+    }
+}
+
+/// Recursive rejected-key scan over the whole declaration (not just parameters),
+/// so a stray construct outside `parameters` is caught too.
+fn rejected_key_issue(value: &serde_json::Value) -> Option<DeclIssue> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, nested) in map {
+                if LIVE_REJECTED_KEYS.contains(&key.as_str()) {
+                    return Some(DeclIssue::RejectedKey(key.clone()));
+                }
+                if let Some(issue) = rejected_key_issue(nested) {
+                    return Some(issue);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(list) => list.iter().find_map(rejected_key_issue),
+        _ => None,
+    }
+}
+
+/// Sanity-check the Live `function_declarations` doctor will actually send.
+///
+/// Reports which tools are exposed (`core` vs `all`), the declaration count,
+/// the JSON byte size and the stable fingerprint used for warm-session reuse.
+fn check_live_tools(cfg: &Config) -> CheckItem {
+    let live = &cfg.llm.live;
+    let mode = if live.tools.trim().eq_ignore_ascii_case("core") {
+        "core"
+    } else {
+        "all"
+    };
+    let defs = crate::backend::tools::builtin_tool_defs();
+    let decls = crate::live::tools::declarations(&defs, live);
+    if decls.is_empty() {
+        return fail(
+            "live tool declarations",
+            format!("0 declarations (tools={mode}) — Live cannot call any tool"),
+        )
+        .with_hint(
+            "check [llm.live] tools; with tools=\"core\" only the core tool set is exposed",
+        );
+    }
+    if let Err((tool, issue)) = validate_live_declarations(&decls) {
+        return fail(
+            "live tool declarations",
+            format!(
+                "tool \"{tool}\": {} — the Live API rejects the whole session (WebSocket 1007)",
+                issue.describe()
+            ),
+        )
+        .with_hint(
+            "sanitise the tool schema in live::tools::sanitize_schema (union types, additionalProperties, $ref, array without items, unknown root keys are rejected)",
+        );
+    }
+    let bytes = serde_json::to_string(&decls).map(|s| s.len()).unwrap_or(0);
+    let fingerprint = crate::live::tools::fingerprint(&decls);
+    ok(
+        "live tool declarations",
+        format!(
+            "{} declarations, {bytes} bytes, fingerprint {fingerprint:016x} (tools={mode}; {} builtin defs)",
+            decls.len(),
+            defs.len()
+        ),
+    )
+}
+
+// ───────────────────────────── clipboard / Wayland ───────────────────────────
+
+/// Wayland clipboard helpers (`wl-clipboard` package).
+const CLIPBOARD_TOOLS: &[&str] = &["wl-copy", "wl-paste"];
+
+/// True when every name in `names` resolves to a file on `search_path`.
+///
+/// Pure over the given `PATH` value (no env read, no spawning) so tests can
+/// probe with an empty search path without mutating the process environment.
+fn binaries_on_path(names: &[&str], search_path: Option<&std::ffi::OsStr>) -> bool {
+    let Some(path) = search_path else {
+        return false;
+    };
+    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+    !dirs.is_empty()
+        && names.iter().all(|name| {
+            dirs.iter().any(|dir| {
+                let candidate = dir.join(name);
+                fs::metadata(&candidate)
+                    .map(|meta| meta.is_file())
+                    .unwrap_or(false)
+            })
+        })
+}
+
+/// `WAYLAND_DISPLAY` or `WAYLAND_SOCKET` set (we are inside a Wayland session).
+fn wayland_session() -> bool {
+    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"].iter().any(|key| {
+        std::env::var(key)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+    })
+}
+
+/// Pure status evaluation for the clipboard check (unit-tested).
+///
+/// Missing `wl-copy`/`wl-paste` → Warn (egui fallback still copies, but may not
+/// reach native Wayland clipboard managers). Tools present but no Wayland
+/// session → Warn too: the binaries cannot talk to a compositor that is not
+/// there.
+fn clipboard_check_item(has_tools: bool, wayland: bool) -> CheckItem {
+    let upstream = "install `wl-clipboard` (e.g. `sudo pacman -S wl-clipboard`); copying still works through the egui fallback but may not reach Wayland clipboard managers";
+    if !has_tools {
+        return warn(
+            "wayland clipboard tools",
+            format!(
+                "{} not found in PATH — copying falls back to egui",
+                CLIPBOARD_TOOLS.join(" / ")
+            ),
+        )
+        .with_hint(upstream);
+    }
+    if wayland {
+        ok(
+            "wayland clipboard tools",
+            "wl-copy + wl-paste ready, Wayland session detected",
+        )
+    } else {
+        warn(
+            "wayland clipboard tools",
+            "wl-copy + wl-paste found but no WAYLAND_DISPLAY/WAYLAND_SOCKET — writes fall back to egui",
+        )
+        .with_hint(
+            "run Xyrion inside the Wayland session (niri); the X11/XWayland clipboard bridge is unreliable for long text",
+        )
+    }
+}
+
+/// Run the clipboard check against an explicit `PATH` value (the CLI passes the
+/// process `PATH`; tests pass an empty directory for a deterministic probe).
+fn clipboard_check_at(search_path: Option<&std::ffi::OsStr>) -> CheckItem {
+    clipboard_check_item(
+        binaries_on_path(CLIPBOARD_TOOLS, search_path),
+        wayland_session(),
+    )
+}
+
+/// Wayland clipboard tooling (`wl-copy`/`wl-paste`) + session availability.
+fn check_clipboard() -> CheckItem {
+    clipboard_check_at(std::env::var_os("PATH").as_deref())
 }
 
 // ───────────────────────────── process / PATH helpers ────────────────────────
@@ -2820,6 +3227,10 @@ mod tests {
             "config",
             "reasoning_effort",
             "llm api key",
+            "live api key",
+            "live connection",
+            "live tool declarations",
+            "wayland clipboard tools",
             "app socket",
             "audio output",
             "audio input",
@@ -2997,5 +3408,160 @@ mod tests {
         assert!(root.detail.contains("GB free of"));
         // Formatting works on disk_report too.
         assert!(format_text(&items).contains("Summary: "));
+    }
+
+    // ── Live brain (key / declarations / connection skip) ──
+
+    #[test]
+    fn live_key_presence_check() {
+        // No key anywhere: Warn, and the detail never carries key material.
+        let it = live_key_item(None, "auto", true);
+        assert_eq!(it.status, CheckStatus::Warn);
+        assert!(it.detail.contains("missing"), "detail: {}", it.detail);
+        assert!(it.detail.contains("brain=auto"));
+        assert!(it.hint.as_deref().unwrap().contains("GEMINI_API_KEY"));
+
+        // Key present: Ok and names only where it came from.
+        let it = live_key_item(Some("[llm.live] api_key"), "live", false);
+        assert_eq!(it.status, CheckStatus::Ok);
+        assert!(it.detail.contains("present"));
+        assert!(it.detail.contains("source: [llm.live] api_key"));
+        assert!(it.detail.contains("live disabled"));
+
+        // A configured key must not leak into the output, not even its length.
+        let mut cfg = Config::default();
+        cfg.llm.live.api_key = "AIzaSy_SECRET_LIVE_KEY_9f31".into();
+        let it = check_live_key(&cfg);
+        assert_eq!(it.status, CheckStatus::Ok);
+        assert!(!it.detail.contains("AIzaSy"));
+        assert!(!it.detail.contains("9f31"));
+        assert!(!it
+            .detail
+            .contains(&format!("{}", "AIzaSy_SECRET_LIVE_KEY_9f31".len())));
+
+        // `resolved_api_key` falls through to voice.stt_gemini_api_key.
+        let mut cfg = Config::default();
+        cfg.voice.stt_gemini_api_key = "VOICE_FALLBACK_KEY".into();
+        let it = check_live_key(&cfg);
+        assert_eq!(it.status, CheckStatus::Ok);
+        assert!(it.detail.contains("voice.stt_gemini_api_key"));
+        assert!(!it.detail.contains("VOICE_FALLBACK_KEY"));
+    }
+
+    #[test]
+    fn live_tool_declarations_are_clean() {
+        // The builtins must pass the same validator doctor runs.
+        let cfg = Config::default();
+        let defs = crate::backend::tools::builtin_tool_defs();
+        let decls = crate::live::tools::declarations(&defs, &cfg.llm.live);
+        assert!(!decls.is_empty(), "no Live declarations produced");
+        assert!(
+            validate_live_declarations(&decls).is_ok(),
+            "builtin declarations are not Live-clean: {:?}",
+            validate_live_declarations(&decls)
+        );
+
+        let it = check_live_tools(&cfg);
+        assert_eq!(it.status, CheckStatus::Ok, "detail: {}", it.detail);
+        assert!(it.detail.contains("declarations"));
+        assert!(it.detail.contains("bytes"));
+        assert!(it.detail.contains("fingerprint"));
+        // The exposed count must say which mode produced it.
+        assert!(it.detail.contains("tools=all"), "detail: {}", it.detail);
+
+        // tools="core" exposes a strict subset and reports the mode.
+        let mut core = Config::default();
+        core.llm.live.tools = "core".into();
+        let core_decls = crate::live::tools::declarations(&defs, &core.llm.live);
+        assert!(!core_decls.is_empty());
+        assert!(core_decls.len() < decls.len());
+        let it = check_live_tools(&core);
+        assert_eq!(it.status, CheckStatus::Ok, "detail: {}", it.detail);
+        assert!(it.detail.contains("tools=core"), "detail: {}", it.detail);
+
+        // Nested unsupported constructs are caught and name the tool.
+        let mut bad = decls.clone();
+        bad[0]["parameters"] = serde_json::json!({
+            "type": "object",
+            "properties": {"x": {"type": "array"}},
+        });
+        let tool = bad[0]["name"].as_str().unwrap().to_string();
+        match validate_live_declarations(&bad) {
+            Err((name, issue)) => {
+                assert_eq!(name, tool);
+                assert_eq!(issue, DeclIssue::ArrayWithoutItems);
+            }
+            Ok(()) => panic!("array without items must be rejected"),
+        }
+        bad[0]["parameters"] = serde_json::json!({
+            "type": "object",
+            "properties": {"x": {"type": "string", "additionalProperties": true}},
+        });
+        assert!(matches!(
+            validate_live_declarations(&bad),
+            Err((_, DeclIssue::RejectedKey(key))) if key == "additionalProperties"
+        ));
+        // Non-schema root key (the `tampilkan.target` regression shape).
+        bad[0]["parameters"] = serde_json::json!({
+            "type": "object",
+            "properties": {},
+            "target": "window",
+        });
+        assert!(matches!(
+            validate_live_declarations(&bad),
+            Err((_, DeclIssue::IllegalRootKey(key))) if key == "target"
+        ));
+        // $ref anywhere is rejected.
+        bad[0]["parameters"] = serde_json::json!({
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/X"}},
+        });
+        assert!(matches!(
+            validate_live_declarations(&bad),
+            Err((_, DeclIssue::RejectedKey(key))) if key == "$ref"
+        ));
+    }
+
+    #[test]
+    fn live_connect_skips_without_key_or_when_disabled() {
+        // No key → Skip (no thread, no network).
+        let cfg = Config::default();
+        let it = check_live_connect(&cfg);
+        assert_eq!(it.status, CheckStatus::Skip);
+        assert!(it.detail.contains("no Live API key"));
+
+        // Key but disabled → Skip.
+        let mut cfg = Config::default();
+        cfg.llm.live.api_key = "AIza_TEST_ONLY".into();
+        cfg.llm.live.enabled = false;
+        let it = check_live_connect(&cfg);
+        assert_eq!(it.status, CheckStatus::Skip);
+        assert!(it.detail.contains("live disabled"));
+    }
+
+    #[test]
+    fn clipboard_check_reports_missing_tools() {
+        // An empty search directory: neither wl-copy nor wl-paste resolves, so
+        // the check warns regardless of the host's real PATH / Wayland state.
+        let t = TestDir::new("clipboard");
+        let empty = t.path.to_string_lossy().to_string();
+        let it = clipboard_check_at(Some(std::ffi::OsStr::new(&empty)));
+        assert_eq!(it.status, CheckStatus::Warn, "detail: {}", it.detail);
+        assert!(it.detail.contains("wl-copy"), "detail: {}", it.detail);
+        assert!(it.detail.contains("wl-paste"), "detail: {}", it.detail);
+        assert!(
+            it.hint.as_deref().unwrap().contains("wl-clipboard"),
+            "hint: {:?}",
+            it.hint
+        );
+
+        // Unset PATH → no tools either.
+        assert!(!binaries_on_path(CLIPBOARD_TOOLS, None));
+        // Pure evaluation: tools present + Wayland session → Ok.
+        assert_eq!(clipboard_check_item(true, true).status, CheckStatus::Ok);
+        // Tools present but no Wayland session → Warn with the niri hint.
+        let it = clipboard_check_item(true, false);
+        assert_eq!(it.status, CheckStatus::Warn);
+        assert!(it.detail.contains("WAYLAND_DISPLAY"));
     }
 }

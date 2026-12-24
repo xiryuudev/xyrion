@@ -1661,7 +1661,21 @@ mod tests {
         assert!(err.contains("sedang berjalan"), "unexpected error: {err}");
         drop(listener);
         // Stale socket file (no listener) no longer counts as running.
-        assert!(!app_is_running(&paths));
+        //
+        // `app_is_running` connects; right after the listener is dropped the
+        // kernel may still complete a connect from the closed listener's accept
+        // backlog, which made this assertion flaky when the backup tests ran in
+        // parallel. The property is eventually true, so poll briefly instead of
+        // asserting on the immediate state. (A conservative false positive is
+        // safe in production: it only declines to restore over a live app.)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app_is_running(&paths) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !app_is_running(&paths),
+            "a stale socket without a listener must not count as a running app"
+        );
         let _ = fs::remove_file(&paths.socket_path);
     }
 

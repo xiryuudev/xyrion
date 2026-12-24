@@ -14,7 +14,7 @@ use crate::backend::live_glue::{LiveFailure, LiveTurnResult};
 use crate::backend::Worker;
 use crate::state::AssistantState;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -97,10 +97,5 @@ impl Worker {
             })?;
         }
         Ok(())
-    }
-
-    /// Channel pair for the Live audio tee during recording.
-    pub(crate) fn live_audio_channel(&self) -> (Sender<Vec<f32>>, Receiver<Vec<f32>>) {
-        mpsc::channel()
     }
 }

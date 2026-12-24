@@ -13,12 +13,11 @@
 //!   [`LiveTurnResult`] the worker can persist and speak about;
 //! - decide when to fall back to the HTTP profile.
 
-use crate::backend::tools::ToolDef;
 use crate::backend::Worker;
 use crate::live::engine::{LiveEvent, LiveHandle, ToolReply};
 use crate::live::session::LiveToolCall;
 use crate::live::{prompt as live_prompt, tools as live_tools};
-use crate::state::{AssistantState, ChatRole, Shared};
+use crate::state::{AssistantState, ChatRole};
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -29,6 +28,14 @@ pub(crate) struct LiveTurnResult {
     pub text: String,
     /// User text from `inputTranscription` (may be empty for typed turns).
     pub user_text: String,
+    pub playback_ms: u64,
+    pub first_audio_ms: Option<u64>,
+    pub tool_rounds: usize,
+}
+
+/// Everything the worker needs to present a finished Live turn.
+pub(crate) struct LiveTurnDetail {
+    pub text: String,
     pub playback_ms: u64,
     pub first_audio_ms: Option<u64>,
     pub tool_rounds: usize,
@@ -404,22 +411,20 @@ impl Worker {
     ///
     /// The model already spoke, so no TTS runs here; `speak` is intentionally
     /// ignored for Live turns.
-    pub(crate) fn finish_live_turn(
-        &mut self,
-        user_text: &str,
-        reply: String,
-        playback_ms: u64,
-        first_audio_ms: Option<u64>,
-    ) {
-        let reply = reply.trim().to_string();
+    pub(crate) fn finish_live_turn(&mut self, user_text: &str, detail: LiveTurnDetail) {
+        let reply = detail.text.trim().to_string();
         if reply.is_empty() {
             return;
         }
-        let steps = vec![format!(
+        let mut step = format!(
             "Otak: Gemini Live (audio {:.1} dtk, suara pertama {} ms)",
-            playback_ms as f64 / 1000.0,
-            first_audio_ms.unwrap_or(0)
-        )];
+            detail.playback_ms as f64 / 1000.0,
+            detail.first_audio_ms.unwrap_or(0)
+        );
+        if detail.tool_rounds > 0 {
+            step.push_str(&format!(", {} putaran tool", detail.tool_rounds));
+        }
+        let steps = vec![step];
         crate::state::with_shared(&self.shared, |s| {
             s.add_chat(ChatRole::Assistant, reply.clone(), steps);
         });
@@ -517,19 +522,4 @@ fn truncate_json_value(text: &str, max: usize) -> String {
     let mut truncated: String = text.chars().take(max).collect();
     truncated.push_str("… (dipotong)");
     truncated
-}
-
-/// Byte-size of the JSON declarations for logging/tests.
-pub(crate) fn declarations_size(defs: &[ToolDef], cfg: &crate::config::LiveConfig) -> usize {
-    serde_json::to_string(&live_tools::declarations(defs, cfg))
-        .map(|s| s.len())
-        .unwrap_or(0)
-}
-
-/// Convenience used by tests: the shared-state field the engine writes.
-pub(crate) fn clear_interim(shared: &Shared) {
-    crate::state::with_shared(shared, |s| {
-        s.assistant_interim.clear();
-        s.voice_interim.clear();
-    });
 }

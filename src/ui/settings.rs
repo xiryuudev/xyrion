@@ -3,6 +3,8 @@
 //! editing; the draft is only refreshed by "Reload from disk" or "Reset".
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui::{
@@ -10,7 +12,11 @@ use eframe::egui::{
     TextEdit, TextWrapMode, Ui, Vec2,
 };
 
-use crate::config::{Config, LlmProfile, McpServerConfig, PermissionMode};
+use crate::config::{
+    Config, LlmProfile, McpServerConfig, PermissionMode, TtsProvider, LIVE_IDLE_CLOSE_MAX_S,
+    LIVE_IDLE_CLOSE_MIN_S,
+};
+use crate::live::session::{LiveSession, LiveSessionConfig};
 use crate::state::{with_shared, BackendMsg, VoiceOption};
 
 use super::{theme, wake_train, widgets, Ctx};
@@ -33,6 +39,13 @@ pub struct SettingsUi {
     /// Per-key "show" toggles for cloud STT keys.
     pub show_gemini_key: bool,
     pub show_groq_key: bool,
+    /// "Show" toggle for the Live API key override (masked field).
+    pub show_live_key: bool,
+    /// Live "Test connection" is in flight (drives the spinner + disabled button).
+    pub brain_testing: bool,
+    /// Shared with the background Live probe so a completion is noticed
+    /// without blocking the UI thread (and double-clicks are refused).
+    pub brain_test_running: Arc<AtomicBool>,
     /// Wake-word training: phrase input (seeded once from the saved model
     /// phrase or "Hei Xyrion"; never reset while the user is typing).
     pub wake_train_phrase: String,
@@ -68,6 +81,9 @@ impl SettingsUi {
             stt_vocab_text: String::new(),
             show_gemini_key: false,
             show_groq_key: false,
+            show_live_key: false,
+            brain_testing: false,
+            brain_test_running: Arc::new(AtomicBool::new(false)),
             wake_train_phrase: String::new(),
             wake_train_synthetic: true,
             wake_train_confirm_delete: false,
@@ -249,9 +265,27 @@ impl SettingsUi {
                 p.reasoning_effort.clear();
             }
         }
+        // v0.15 Live brain: clamp/reject values the Live API refuses (brain
+        // name, thinking level, idle timeout, ...). The returned warnings are
+        // informational only — the draft is already repaired in place.
+        let _live_warnings = d.llm.live.normalized();
         d.voice.tts_speed = d.voice.tts_speed.clamp(0.25, 4.0);
         d.voice.volume = d.voice.volume.clamp(0.0, 1.0);
         d.voice.default_voice = d.voice.default_voice.trim().to_string();
+        // v0.14 TTS provider chain: a config written before v0.14 has no
+        // `tts_order`; persist the effective default so the UI combos always
+        // have a concrete chain to edit. An explicit but unparseable value is
+        // repaired to the default chain too (never saved as garbage).
+        let chain_present = d
+            .voice
+            .tts_order
+            .as_deref()
+            .map(|raw| !crate::config::parse_tts_order(raw).is_empty())
+            .unwrap_or(false);
+        if !chain_present {
+            let chain = d.voice.effective_tts_order();
+            d.voice.set_tts_order_chain(&chain);
+        }
         // Cloud STT / wake engine normalization (mirrors voice.rs).
         d.voice.stt_provider = match d.voice.stt_provider.trim().to_ascii_lowercase().as_str() {
             "gemini" => "gemini".into(),
@@ -486,6 +520,94 @@ fn voice_option_label(ctx: &Ctx, v: &VoiceOption) -> String {
     )
 }
 
+/// Indonesian Live voices worth surfacing first. Live's prebuilt voices are
+/// named like `id-id-assistant-1`; the catalog is a TTS catalog, so these are
+/// matched by id when present and the rest of the catalog is offered as-is.
+const LIVE_VOICE_PREFERRED: &[&str] = &[
+    "id-id-assistant-1",
+    "id-id-podcaster-1",
+    "id-id-podcaster-2",
+    "id-id-podcaster-3",
+    "id-id-storyteller-1",
+    "id-id-tutor-1",
+];
+
+fn live_voice_option_label(v: &VoiceOption) -> String {
+    format!("{} · {}", v.id, v.label)
+}
+
+/// Options for the Live voice combo: the six Indonesian Live voice ids first
+/// (when the catalog knows them), then every remaining non-Edge voice.
+fn live_voice_options(catalog: &[VoiceOption]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for id in LIVE_VOICE_PREFERRED {
+        if let Some(v) = catalog.iter().find(|v| v.id == *id) {
+            out.push((v.id.clone(), live_voice_option_label(v)));
+        } else {
+            out.push(((*id).to_string(), (*id).to_string()));
+        }
+    }
+    for v in catalog {
+        if v.provider == "edge" || out.iter().any(|(id, _)| id == &v.id) {
+            continue;
+        }
+        out.push((v.id.clone(), live_voice_option_label(v)));
+    }
+    out
+}
+
+/// Number of Gemini function declarations the Live session would open with.
+///
+/// The UI only has the builtin definitions (`build_tool_defs` needs the skill
+/// registry and the MCP client); skills and MCP tools are reported as a suffix
+/// in the label instead of being guessed into the number.
+fn live_tool_count(live: &crate::config::LiveConfig) -> usize {
+    let defs = crate::backend::tools::builtin_tool_defs();
+    crate::live::tools::declarations(&defs, live).len()
+}
+
+/// Localized label for one TTS provider option.
+fn tts_provider_label(ctx: &Ctx, provider: TtsProvider) -> &'static str {
+    match provider {
+        TtsProvider::Edge => ctx.t("tts_provider_edge"),
+        TtsProvider::Google => ctx.t("tts_provider_google"),
+        TtsProvider::Piper => ctx.t("tts_provider_piper"),
+    }
+}
+
+/// `Edge → Google → Piper`, the label used by the fallback-order combo.
+fn tts_chain_label(chain: &[TtsProvider]) -> String {
+    chain
+        .iter()
+        .map(|p| match p {
+            TtsProvider::Edge => "Edge",
+            TtsProvider::Google => "Google",
+            TtsProvider::Piper => "Piper",
+        })
+        .collect::<Vec<_>>()
+        .join(" → ")
+}
+
+/// Preset TTS chains offered by the fallback-order combo, with their labels.
+fn tts_order_presets(ctx: &Ctx) -> Vec<(Vec<TtsProvider>, String)> {
+    use TtsProvider::{Edge, Google, Piper};
+    let full = vec![
+        (vec![Edge, Google, Piper], None),
+        (vec![Google, Edge, Piper], None),
+        (vec![Edge, Piper], None),
+        (vec![Google, Piper], None),
+        (vec![Piper], Some(ctx.t("tts_order_piper_only"))),
+    ];
+    full.into_iter()
+        .map(|(chain, only_label)| {
+            let label = only_label
+                .map(str::to_string)
+                .unwrap_or_else(|| tts_chain_label(&chain));
+            (chain, label)
+        })
+        .collect()
+}
+
 fn grid(id: &str) -> egui::Grid {
     egui::Grid::new(id)
         .num_columns(2)
@@ -647,6 +769,7 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
 
             appearance_section(ui, ctx, state);
             ai_section(ui, ctx, state);
+            brain_section(ui, ctx, state);
             voice_section(ui, ctx, state);
             permissions_section(ui, ctx, state);
             workspace_section(ui, ctx, state);
@@ -1690,6 +1813,441 @@ fn ai_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
     });
 }
 
+// ─────────────────────────────── brain ──────────────────────────────────────
+
+/// v0.15 Gemini Live brain card: brain order, Live model/voice/language, tool
+/// exposure, thinking level, API key override, same-turn fallback and the warm
+/// session idle timeout. The "Test connection" probe runs on a helper thread so
+/// a slow handshake never blocks the UI thread.
+fn brain_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
+    let theme = ctx.theme;
+    // The probe clears the shared flag when it finishes; mirror that into the
+    // local spinner state so the button re-enables on the next frame.
+    state.brain_testing = state.brain_test_running.load(Ordering::SeqCst);
+    let ready = !state
+        .draft
+        .llm
+        .live
+        .resolved_api_key(&state.draft.voice)
+        .is_empty();
+
+    widgets::section_card(ui, theme, ctx.t("sec_brain"), "", |ui| {
+        // ── Status + connection test ─────────────────────────────────────
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if ready {
+                widgets::pill(
+                    ui,
+                    ctx.t("set_brain_test_ok"),
+                    theme.success,
+                    theme::mix(theme.success, theme.bg, 0.86),
+                );
+            } else {
+                widgets::pill(
+                    ui,
+                    ctx.t("set_brain_not_configured"),
+                    theme.warn,
+                    theme::mix(theme.warn, theme.bg, 0.88),
+                );
+            }
+            let testing = state.brain_testing;
+            let test = widgets::ghost_button(ui, theme, ctx.t("set_brain_test"), ready && !testing);
+            if testing {
+                ui.add(egui::Spinner::new().size(13.0));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(120));
+            }
+            if test.clicked() && ready && !testing {
+                spawn_live_test(ctx, state);
+            }
+        });
+        ui.add_space(8.0);
+
+        grid("set_brain_grid").show(ui, |ui| {
+            // ── Brain order ─────────────────────────────────────────────
+            widgets::form_label(
+                ui,
+                theme,
+                ctx.t("set_brain_order"),
+                ctx.t("set_brain_order_hint"),
+            );
+            let brain = state.draft.llm.live.brain.trim().to_ascii_lowercase();
+            let brain_label = match brain.as_str() {
+                "live" => ctx.t("brain_live"),
+                "api" => ctx.t("brain_api"),
+                _ => ctx.t("brain_auto"),
+            };
+            widgets::combo(ui, theme, "set_brain_order", 330.0, brain_label, |ui| {
+                for (value, key) in [
+                    ("auto", "brain_auto"),
+                    ("live", "brain_live"),
+                    ("api", "brain_api"),
+                ] {
+                    ui.selectable_value(
+                        &mut state.draft.llm.live.brain,
+                        value.to_string(),
+                        RichText::new(ctx.t(key)).size(12.5).color(theme.text),
+                    );
+                }
+            });
+            ui.end_row();
+
+            // ── Live model ──────────────────────────────────────────────
+            widgets::form_label(ui, theme, ctx.t("set_brain_model"), "");
+            ui.vertical(|ui| {
+                ui.set_max_width(430.0);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                let current = state.draft.llm.live.model.trim().to_string();
+                let selected = if current.is_empty() {
+                    "gemini-4-live".to_string()
+                } else {
+                    current.clone()
+                };
+                widgets::combo(ui, theme, "set_brain_model", 330.0, &selected, |ui| {
+                    if !current.is_empty()
+                        && current != "gemini-4-live"
+                        && current != "gemini-live-1"
+                    {
+                        ui.selectable_value(
+                            &mut state.draft.llm.live.model,
+                            current.clone(),
+                            RichText::new(&current).size(12.5).color(theme.muted),
+                        );
+                    }
+                    for id in ["gemini-4-live", "gemini-live-1"] {
+                        ui.selectable_value(
+                            &mut state.draft.llm.live.model,
+                            id.to_string(),
+                            RichText::new(id).size(12.5).color(theme.text),
+                        );
+                    }
+                });
+                if selected == "gemini-live-1" {
+                    // No i18n key exists for this one-off cost warning.
+                    let warn = if ctx.lang == crate::i18n::Lang::Id {
+                        "Tier gratis: 20 permintaan/hari."
+                    } else {
+                        "Free tier: 20 requests/day."
+                    };
+                    hint_text(ui, theme, warn);
+                }
+            });
+            ui.end_row();
+
+            // ── Live voice ──────────────────────────────────────────────
+            widgets::form_label(ui, theme, ctx.t("set_brain_voice"), "");
+            let current_voice = state.draft.llm.live.voice.trim().to_string();
+            let voice_options = live_voice_options(&ctx.snap.voice_catalog);
+            let voice_label = voice_options
+                .iter()
+                .find(|(id, _)| id == &current_voice)
+                .map(|(_, label)| label.clone())
+                .unwrap_or_else(|| {
+                    if current_voice.is_empty() {
+                        "id-id-assistant-1".to_string()
+                    } else {
+                        current_voice.clone()
+                    }
+                });
+            widgets::combo(ui, theme, "set_brain_voice", 380.0, &voice_label, |ui| {
+                if !current_voice.is_empty()
+                    && !voice_options.iter().any(|(id, _)| id == &current_voice)
+                {
+                    ui.selectable_value(
+                        &mut state.draft.llm.live.voice,
+                        current_voice.clone(),
+                        RichText::new(&current_voice).size(12.5).color(theme.muted),
+                    );
+                }
+                for (id, label) in &voice_options {
+                    ui.selectable_value(
+                        &mut state.draft.llm.live.voice,
+                        id.clone(),
+                        RichText::new(label).size(12.5).color(theme.text),
+                    );
+                }
+            });
+            ui.end_row();
+
+            // ── Voice language ──────────────────────────────────────────
+            widgets::form_label(ui, theme, ctx.t("set_brain_language"), "");
+            let language = state.draft.llm.live.language_code.trim().to_string();
+            let language_label = if language.is_empty() {
+                ctx.t("set_brain_language_auto").to_string()
+            } else {
+                language.clone()
+            };
+            widgets::combo(
+                ui,
+                theme,
+                "set_brain_language",
+                330.0,
+                &language_label,
+                |ui| {
+                    ui.selectable_value(
+                        &mut state.draft.llm.live.language_code,
+                        String::new(),
+                        RichText::new(ctx.t("set_brain_language_auto"))
+                            .size(12.5)
+                            .color(theme.text),
+                    );
+                    for code in ["id-ID", "en-US", "en-GB"] {
+                        ui.selectable_value(
+                            &mut state.draft.llm.live.language_code,
+                            code.to_string(),
+                            RichText::new(code).size(12.5).color(theme.text),
+                        );
+                    }
+                },
+            );
+            ui.end_row();
+
+            // ── Tool exposure ───────────────────────────────────────────
+            widgets::form_label(
+                ui,
+                theme,
+                ctx.t("set_brain_tools"),
+                ctx.t("set_brain_tools_all"),
+            );
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 9.0;
+                let tools = state.draft.llm.live.tools.trim().to_ascii_lowercase();
+                let tools_label = if tools == "core" {
+                    ctx.t("set_brain_tools_core")
+                } else {
+                    ctx.t("set_brain_tools_all")
+                };
+                widgets::combo(ui, theme, "set_brain_tools", 330.0, tools_label, |ui| {
+                    for (value, key) in [
+                        ("all", "set_brain_tools_all"),
+                        ("core", "set_brain_tools_core"),
+                    ] {
+                        ui.selectable_value(
+                            &mut state.draft.llm.live.tools,
+                            value.to_string(),
+                            RichText::new(ctx.t(key)).size(12.5).color(theme.text),
+                        );
+                    }
+                });
+                // Only builtins can be counted from the UI (skill/MCP defs need
+                // the worker's registry); say exactly that, never a guessed total.
+                let n = live_tool_count(&state.draft.llm.live);
+                let core_only = state
+                    .draft
+                    .llm
+                    .live
+                    .tools
+                    .trim()
+                    .eq_ignore_ascii_case("core");
+                let suffix = if core_only { "" } else { " (+ skills)" };
+                ui.label(
+                    RichText::new(format!("{n} {}{suffix}", ctx.t("set_brain_tools_counts")))
+                        .size(10.5)
+                        .color(theme.faint),
+                );
+            });
+            ui.end_row();
+
+            // ── Thinking level ──────────────────────────────────────────
+            widgets::form_label(
+                ui,
+                theme,
+                ctx.t("set_brain_thinking"),
+                ctx.t("set_brain_thinking_warning"),
+            );
+            ui.vertical(|ui| {
+                ui.set_max_width(430.0);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                let level = state
+                    .draft
+                    .llm
+                    .live
+                    .thinking_level
+                    .trim()
+                    .to_ascii_lowercase();
+                let level_label = if level == "minimal" {
+                    ctx.t("set_brain_thinking_minimal")
+                } else {
+                    ctx.t("set_brain_thinking_default")
+                };
+                widgets::combo(ui, theme, "set_brain_thinking", 330.0, level_label, |ui| {
+                    for (value, key) in [
+                        ("", "set_brain_thinking_default"),
+                        ("minimal", "set_brain_thinking_minimal"),
+                    ] {
+                        ui.selectable_value(
+                            &mut state.draft.llm.live.thinking_level,
+                            value.to_string(),
+                            RichText::new(ctx.t(key)).size(12.5).color(theme.text),
+                        );
+                    }
+                });
+                hint_text(ui, theme, ctx.t("set_brain_thinking_warning"));
+            });
+            ui.end_row();
+
+            // ── API key override (masked) ───────────────────────────────
+            widgets::form_label(
+                ui,
+                theme,
+                ctx.t("set_brain_key"),
+                ctx.t("set_brain_key_hint"),
+            );
+            ui.vertical(|ui| {
+                ui.set_max_width(470.0);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let key_hint = "AIza… (or env GEMINI_API_KEY)";
+                    if state.show_live_key {
+                        text_field(
+                            ui,
+                            theme,
+                            &mut state.draft.llm.live.api_key,
+                            key_hint,
+                            300.0,
+                        );
+                    } else {
+                        widgets::password_input(
+                            ui,
+                            theme,
+                            &mut state.draft.llm.live.api_key,
+                            key_hint,
+                            300.0,
+                        );
+                    }
+                    let toggle_key = if state.show_live_key {
+                        "set_hide_key"
+                    } else {
+                        "set_show_key"
+                    };
+                    ui.checkbox(
+                        &mut state.show_live_key,
+                        RichText::new(ctx.t(toggle_key))
+                            .size(11.5)
+                            .color(theme.muted),
+                    );
+                    let clear =
+                        widgets::ghost_button(ui, theme, ctx.t("set_brain_key_clear"), true);
+                    if clear.clicked() {
+                        state.draft.llm.live.api_key.clear();
+                    }
+                });
+                hint_text(ui, theme, ctx.t("set_brain_key_hint"));
+            });
+            ui.end_row();
+
+            // ── Warm session idle timeout ───────────────────────────────
+            widgets::form_label(ui, theme, ctx.t("set_brain_idle"), "");
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                ui.add(
+                    egui::DragValue::new(&mut state.draft.llm.live.idle_close_s)
+                        .range(LIVE_IDLE_CLOSE_MIN_S..=LIVE_IDLE_CLOSE_MAX_S)
+                        .speed(1.0)
+                        .suffix(" s"),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{}–{} s",
+                        LIVE_IDLE_CLOSE_MIN_S, LIVE_IDLE_CLOSE_MAX_S
+                    ))
+                    .size(10.5)
+                    .color(theme.faint),
+                );
+            });
+            ui.end_row();
+        });
+        ui.add_space(6.0);
+
+        // Same-turn fallback is a sentence, so it gets a full-width checkbox
+        // row instead of a 190 px grid label.
+        ui.vertical(|ui| {
+            ui.set_max_width(620.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            check(
+                ui,
+                theme,
+                &mut state.draft.llm.live.fallback_same_turn,
+                ctx.t("set_brain_fallback"),
+            );
+        });
+        ui.add_space(4.0);
+        hint_text(ui, theme, ctx.t("sec_brain_hint"));
+    });
+}
+
+/// Spawn the Live handshake probe on a helper thread and report the outcome as
+/// a toast. Never blocks the UI thread; refuses a second concurrent probe.
+fn spawn_live_test(ctx: &Ctx, state: &mut SettingsUi) {
+    if state.brain_test_running.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let live = state.draft.llm.live.clone();
+    let api_key = live.resolved_api_key(&state.draft.voice);
+    let shared = ctx.shared.clone();
+    let lang = ctx.lang;
+    let running = state.brain_test_running.clone();
+    let cfg = LiveSessionConfig {
+        api_key,
+        model: live.model.clone(),
+        voice: live.voice.clone(),
+        language_code: live.language_code.clone(),
+        thinking_level: live.thinking_level.clone(),
+        system_instruction: "Kamu Xyrion.".to_string(),
+        tools: Vec::new(),
+        context_tokens: live.context_tokens,
+        history_turns: 0,
+        ws_url: None,
+        setup_timeout: std::time::Duration::from_secs(8),
+    };
+    let spawned = std::thread::Builder::new()
+        .name("xyrion-live-test".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let result = match LiveSession::connect(cfg) {
+                Ok(mut session) => {
+                    session.close();
+                    Ok(started.elapsed().as_millis() as u64)
+                }
+                Err(e) => Err(e),
+            };
+            // Clear the guard before the toast so a fast next click is allowed
+            // and the button re-enables even when the toast is dismissed.
+            running.store(false, Ordering::SeqCst);
+            match result {
+                Ok(ms) => with_shared(&shared, |s| {
+                    s.toast(
+                        format!("{} ({} ms)", crate::i18n::t(lang, "set_brain_test_ok"), ms),
+                        false,
+                    );
+                }),
+                Err(e) => with_shared(&shared, |s| {
+                    s.toast(
+                        format!("{}: {e}", crate::i18n::t(lang, "set_brain_test_fail")),
+                        true,
+                    );
+                }),
+            }
+        });
+    if spawned.is_err() {
+        state.brain_test_running.store(false, Ordering::SeqCst);
+        state.brain_testing = false;
+        with_shared(ctx.shared, |s| {
+            s.toast(
+                format!(
+                    "{}: {}",
+                    crate::i18n::t(ctx.lang, "set_brain_test_fail"),
+                    "could not start the probe thread"
+                ),
+                true,
+            );
+        });
+    } else {
+        state.brain_testing = true;
+    }
+}
+
 // ─────────────────────────────── voice ──────────────────────────────────────
 
 fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
@@ -1793,6 +2351,7 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 );
             });
             hint_text(ui, theme, ctx.t("set_voice_fallback_hint"));
+            hint_text(ui, theme, ctx.t("set_tts_voice_note"));
             if current.is_empty() {
                 // Legacy Piper model path is selected; nothing to warn about.
             } else if catalog.is_empty() {
@@ -2326,7 +2885,75 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
 
             // ── Speech output tuning (TTS) ───────────────────────────────
             ui.add_space(8.0);
+            subhead(ui, theme, ctx.t("set_tts_primary"));
             grid("set_voice_tts_grid").show(ui, |ui| {
+                // Primary engine: choosing one moves it to the front of the
+                // existing chain and keeps the rest of the order.
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_tts_primary"),
+                    ctx.t("set_tts_primary_hint"),
+                );
+                let chain = state.draft.voice.effective_tts_order();
+                let primary = chain.first().copied().unwrap_or(TtsProvider::Edge);
+                let primary_label = tts_provider_label(ctx, primary);
+                let mut picked: Option<TtsProvider> = None;
+                widgets::combo(ui, theme, "set_tts_primary", 300.0, primary_label, |ui| {
+                    for p in [TtsProvider::Edge, TtsProvider::Google, TtsProvider::Piper] {
+                        let selected = p == primary;
+                        let resp = ui.selectable_label(
+                            selected,
+                            RichText::new(tts_provider_label(ctx, p))
+                                .size(12.5)
+                                .color(theme.text),
+                        );
+                        if resp.clicked() {
+                            picked = Some(p);
+                        }
+                    }
+                });
+                if let Some(p) = picked {
+                    let mut chain: Vec<TtsProvider> = state.draft.voice.effective_tts_order();
+                    chain.retain(|x| *x != p);
+                    chain.insert(0, p);
+                    state.draft.voice.set_tts_order_chain(&chain);
+                }
+                ui.end_row();
+
+                // Fallback order presets (plus "custom" when the saved chain
+                // matches none of them).
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_tts_order"),
+                    ctx.t("set_tts_order_hint"),
+                );
+                let chain = state.draft.voice.effective_tts_order();
+                let presets = tts_order_presets(ctx);
+                let selected_label = presets
+                    .iter()
+                    .find(|(preset, _)| *preset == chain)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| ctx.t("tts_order_custom").to_string());
+                let mut chosen: Option<Vec<TtsProvider>> = None;
+                widgets::combo(ui, theme, "set_tts_order", 300.0, &selected_label, |ui| {
+                    for (preset, label) in &presets {
+                        let selected = *preset == chain;
+                        let resp = ui.selectable_label(
+                            selected,
+                            RichText::new(label).size(12.5).color(theme.text),
+                        );
+                        if resp.clicked() {
+                            chosen = Some(preset.clone());
+                        }
+                    }
+                });
+                if let Some(preset) = chosen {
+                    state.draft.voice.set_tts_order_chain(&preset);
+                }
+                ui.end_row();
+
                 widgets::form_label(ui, theme, ctx.t("set_tts_speed"), "");
                 ui.add(
                     egui::Slider::new(&mut state.draft.voice.tts_speed, 0.5..=2.0)
@@ -2358,6 +2985,8 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 );
                 ui.end_row();
             });
+            hint_text(ui, theme, ctx.t("set_tts_primary_hint"));
+            hint_text(ui, theme, ctx.t("set_tts_order_hint"));
 
             // ── Legacy Piper settings ────────────────────────────────────
             ui.add_space(8.0);
@@ -3797,5 +4426,198 @@ mod tests {
         assert!(
             crate::i18n::t(crate::i18n::Lang::Id, "set_wake_verify_cloud_hint").contains("Privasi")
         );
+    }
+
+    // ── v0.15 Live brain + v0.14 TTS provider order ──────────────────────
+
+    #[test]
+    fn brain_order_normalizes() {
+        let mut s = SettingsUi::new(&Config::default());
+        // Default is auto (Live first, then the text model).
+        assert_eq!(s.draft.llm.live.brain, "auto");
+
+        s.draft.llm.live.brain = "".into();
+        s.normalize();
+        assert_eq!(s.draft.llm.live.brain, "auto", "blank falls back to auto");
+
+        s.draft.llm.live.brain = "AUTO".into();
+        s.normalize();
+        assert_eq!(s.draft.llm.live.brain, "auto", "case-insensitive");
+
+        s.draft.llm.live.brain = "bogus".into();
+        s.normalize();
+        assert_eq!(s.draft.llm.live.brain, "auto", "unknown falls back to auto");
+
+        s.draft.llm.live.brain = "api".into();
+        s.normalize();
+        assert_eq!(s.draft.llm.live.brain, "api", "explicit api is kept");
+    }
+
+    #[test]
+    fn brain_thinking_low_is_rejected() {
+        let mut s = SettingsUi::new(&Config::default());
+        assert_eq!(s.draft.llm.live.thinking_level, "");
+        s.draft.llm.live.thinking_level = "low".into();
+        let warnings = s.draft.llm.live.normalized();
+        assert_eq!(
+            s.draft.llm.live.thinking_level, "",
+            "low thinking disables Live tool calling, so it is rejected"
+        );
+        assert!(
+            !warnings.is_empty(),
+            "rejecting a thinking level must report a warning"
+        );
+
+        // The full Settings normalize() path repairs it the same way.
+        s.draft.llm.live.thinking_level = "low".into();
+        s.normalize();
+        assert_eq!(s.draft.llm.live.thinking_level, "");
+
+        // "minimal" stays allowed; it does not disable tool calling on Live.
+        s.draft.llm.live.thinking_level = "minimal".into();
+        s.normalize();
+        assert_eq!(s.draft.llm.live.thinking_level, "minimal");
+    }
+
+    #[test]
+    fn tts_order_primary_moves_to_front() {
+        let mut cfg = Config::default();
+        cfg.voice.set_tts_order_chain(&[
+            TtsProvider::Edge,
+            TtsProvider::Google,
+            TtsProvider::Piper,
+        ]);
+        let mut s = SettingsUi::new(&cfg);
+        assert_eq!(
+            s.draft.voice.effective_tts_order(),
+            vec![TtsProvider::Edge, TtsProvider::Google, TtsProvider::Piper]
+        );
+
+        // What the "Primary voice engine" combo does when Google is picked:
+        // take the current chain, drop the pick, then put it first.
+        let mut chain = s.draft.voice.effective_tts_order();
+        chain.retain(|p| *p != TtsProvider::Google);
+        chain.insert(0, TtsProvider::Google);
+        s.draft.voice.set_tts_order_chain(&chain);
+        assert_eq!(
+            s.draft.voice.effective_tts_order(),
+            vec![TtsProvider::Google, TtsProvider::Edge, TtsProvider::Piper]
+        );
+        assert_eq!(
+            s.draft.voice.tts_order.as_deref(),
+            Some("google,edge,piper")
+        );
+
+        // Picking the current primary keeps the chain unchanged (no dupe).
+        let mut chain = s.draft.voice.effective_tts_order();
+        chain.retain(|p| *p != TtsProvider::Google);
+        chain.insert(0, TtsProvider::Google);
+        s.draft.voice.set_tts_order_chain(&chain);
+        assert_eq!(
+            s.draft.voice.tts_order.as_deref(),
+            Some("google,edge,piper")
+        );
+    }
+
+    #[test]
+    fn tts_order_piper_only_preset() {
+        let mut s = SettingsUi::new(&Config::default());
+        s.draft.voice.set_tts_order_chain(&[TtsProvider::Piper]);
+        assert_eq!(s.draft.voice.tts_order.as_deref(), Some("piper"));
+        assert_eq!(
+            s.draft.voice.effective_tts_order(),
+            vec![TtsProvider::Piper]
+        );
+        // Normalization keeps a valid explicit chain untouched.
+        s.normalize();
+        assert_eq!(s.draft.voice.tts_order.as_deref(), Some("piper"));
+        assert_eq!(
+            s.draft.voice.effective_tts_order(),
+            vec![TtsProvider::Piper]
+        );
+    }
+
+    #[test]
+    fn tts_order_normalize_fills_missing() {
+        let mut s = SettingsUi::new(&Config::default());
+        s.draft.voice.tts_order = None;
+        s.normalize();
+        let order = s
+            .draft
+            .voice
+            .tts_order
+            .as_deref()
+            .expect("normalize must persist an explicit TTS chain");
+        assert_eq!(
+            crate::config::parse_tts_order(order),
+            vec![TtsProvider::Edge, TtsProvider::Google, TtsProvider::Piper],
+            "a pre-v0.14 config migrates to the default chain"
+        );
+
+        // Garbage is repaired rather than saved as an unparseable chain.
+        s.draft.voice.tts_order = Some("".into());
+        s.normalize();
+        assert_eq!(
+            crate::config::parse_tts_order(s.draft.voice.tts_order.as_deref().unwrap()),
+            vec![TtsProvider::Edge, TtsProvider::Google, TtsProvider::Piper]
+        );
+    }
+
+    #[test]
+    fn brain_settings_i18n_keys_resolve() {
+        for key in [
+            // Live brain card.
+            "sec_brain",
+            "sec_brain_hint",
+            "set_brain_order",
+            "set_brain_order_hint",
+            "brain_auto",
+            "brain_live",
+            "brain_api",
+            "set_brain_model",
+            "set_brain_voice",
+            "set_brain_language",
+            "set_brain_language_auto",
+            "set_brain_tools",
+            "set_brain_tools_all",
+            "set_brain_tools_core",
+            "set_brain_tools_counts",
+            "set_brain_thinking",
+            "set_brain_thinking_default",
+            "set_brain_thinking_minimal",
+            "set_brain_thinking_warning",
+            "set_brain_key",
+            "set_brain_key_hint",
+            "set_brain_key_clear",
+            "set_brain_fallback",
+            "set_brain_idle",
+            "set_brain_test",
+            "set_brain_test_ok",
+            "set_brain_test_fail",
+            "set_brain_not_configured",
+            // TTS provider order (Voice card).
+            "set_tts_primary",
+            "set_tts_primary_hint",
+            "tts_provider_edge",
+            "tts_provider_google",
+            "tts_provider_piper",
+            "set_tts_order",
+            "set_tts_order_hint",
+            "tts_order_custom",
+            "tts_order_piper_only",
+            "set_tts_voice_note",
+            // The masked key field reuses the shared show/hide toggle labels.
+            "set_show_key",
+            "set_hide_key",
+        ] {
+            assert!(
+                !crate::i18n::t(crate::i18n::Lang::En, key).is_empty(),
+                "missing EN translation for {key}"
+            );
+            assert!(
+                !crate::i18n::t(crate::i18n::Lang::Id, key).is_empty(),
+                "missing ID translation for {key}"
+            );
+        }
     }
 }

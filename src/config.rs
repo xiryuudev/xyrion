@@ -595,6 +595,13 @@ pub struct VoiceConfig {
     /// v0.14 ordered TTS provider chain, first = primary. Values: `edge`,
     /// `google`, `piper`. `None` on configs written before v0.14 triggers a
     /// one-time migration to the effective default (see `effective_tts_order`).
+    ///
+    /// The field-level `#[serde(default)]` is load-bearing: `VoiceConfig` has a
+    /// container-level `#[serde(default)]`, so without it a missing key would
+    /// inherit `VoiceConfig::default().tts_order` (= `Some(DEFAULT_TTS_ORDER)`)
+    /// and the migration could never tell a fresh config from a pre-v0.14 one —
+    /// which silently broke the "keep a pinned local Piper voice local" promise.
+    #[serde(default)]
     pub tts_order: Option<String>,
     /// Optional per-language voice overrides, e.g. id = "piper:id_ID-news_tts-medium".
     pub language_voices: BTreeMap<String, String>,

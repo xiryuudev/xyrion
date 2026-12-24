@@ -8,6 +8,7 @@ use eframe::egui::{
 
 use std::sync::atomic::Ordering;
 
+use crate::config::Config;
 use crate::i18n::Lang;
 use crate::state::{AssistantState, BackendMsg, ChatMessage, ChatRole};
 
@@ -73,6 +74,75 @@ fn reply_seconds(prev: Option<&ChatMessage>, cur: &ChatMessage) -> Option<i64> {
 
 fn state_hint(lang: Lang, state: AssistantState) -> &'static str {
     crate::i18n::t(lang, super::compact::hint_key(state))
+}
+
+/// Why the chat header chip says "text model" instead of "Live".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrainApiReason {
+    /// `[llm.live] enabled = false`.
+    Disabled,
+    /// `[llm.live] brain = "api"`.
+    ApiOnly,
+    /// No key from any source (config / voice / env).
+    NoKey,
+}
+
+/// Pure brain-chip decision: `(i18n label key, is_live)`.
+///
+/// Mirrors `Worker::live_brain_enabled` so the chip cannot claim Live when the
+/// backend would use the HTTP profile: Live needs `enabled`, a brain other than
+/// `api`, and a resolved key. No network, no environment mutation.
+fn brain_chip(cfg: &Config) -> (&'static str, bool) {
+    match brain_chip_reason(cfg) {
+        None => ("chat_brain_live", true),
+        Some(_) => ("chat_brain_api", false),
+    }
+}
+
+/// Why the chip is on the API brain (`None` = Live).
+fn brain_chip_reason(cfg: &Config) -> Option<BrainApiReason> {
+    if !cfg.llm.live.enabled {
+        return Some(BrainApiReason::Disabled);
+    }
+    if cfg.llm.live.brain.trim().eq_ignore_ascii_case("api") {
+        return Some(BrainApiReason::ApiOnly);
+    }
+    if cfg.llm.live.resolved_api_key(&cfg.voice).is_empty() {
+        return Some(BrainApiReason::NoKey);
+    }
+    None
+}
+
+/// One short hover line explaining the chip state.
+fn brain_chip_hover(lang: Lang, live: bool, reason: Option<BrainApiReason>) -> &'static str {
+    if live {
+        return crate::i18n::t(lang, "chat_brain_live");
+    }
+    match reason {
+        Some(BrainApiReason::NoKey) => crate::i18n::t(lang, "set_brain_not_configured"),
+        Some(BrainApiReason::ApiOnly) => "brain = api",
+        _ => "Live disabled",
+    }
+}
+
+/// Header chip showing which brain answers a conversational turn.
+fn brain_pill(ui: &mut Ui, ctx: &Ctx) {
+    let cfg = &ctx.snap.config;
+    let (label_key, live) = brain_chip(cfg);
+    let theme = ctx.theme;
+    let (fg, bg) = if live {
+        (
+            theme::lighten(theme.accent, 0.18),
+            theme::mix(theme.accent, theme.card, 0.84),
+        )
+    } else {
+        (theme.muted, theme.card)
+    };
+    widgets::pill(ui, ctx.t(label_key), fg, bg).on_hover_text(brain_chip_hover(
+        ctx.lang,
+        live,
+        brain_chip_reason(cfg),
+    ));
 }
 
 /// Maximum width of a message bubble for the available row width.
@@ -422,6 +492,9 @@ pub fn show(
                 theme.card,
             );
         }
+        // Which brain answers: Live (native audio) or the text model. Read from
+        // the active config at render time; never triggers a connection.
+        brain_pill(ui, ctx);
         // Token meter: last prompt size vs. the active profile's context window.
         if let Some(used) = snap.last_prompt_tokens {
             let context = snap
@@ -763,6 +836,60 @@ pub fn show(
 #[cfg(test)]
 mod wrap_tests {
     use super::*;
+
+    #[test]
+    fn brain_chip_label_switches_with_config() {
+        // Defaults: Live enabled, brain=auto, but no key → text model.
+        let mut cfg = Config::default();
+        assert_eq!(brain_chip(&cfg), ("chat_brain_api", false));
+        assert_eq!(brain_chip_reason(&cfg), Some(BrainApiReason::NoKey));
+
+        // A real key makes it Live.
+        cfg.llm.live.api_key = "AIza_TEST_KEY".into();
+        assert_eq!(brain_chip(&cfg), ("chat_brain_live", true));
+        assert_eq!(brain_chip_reason(&cfg), None);
+
+        // Voice key fallback counts too.
+        let mut voice_cfg = Config::default();
+        voice_cfg.voice.stt_gemini_api_key = "AIza_VOICE".into();
+        assert_eq!(brain_chip(&voice_cfg).1, true);
+
+        // brain = "api" forces the text model even with a key.
+        let mut api_cfg = Config::default();
+        api_cfg.llm.live.api_key = "AIza_TEST_KEY".into();
+        api_cfg.llm.live.brain = "api".into();
+        assert_eq!(brain_chip(&api_cfg), ("chat_brain_api", false));
+        assert_eq!(brain_chip_reason(&api_cfg), Some(BrainApiReason::ApiOnly));
+
+        // Disabled wins over brain/key.
+        let mut off_cfg = Config::default();
+        off_cfg.llm.live.api_key = "AIza_TEST_KEY".into();
+        off_cfg.llm.live.enabled = false;
+        assert_eq!(brain_chip(&off_cfg), ("chat_brain_api", false));
+        assert_eq!(brain_chip_reason(&off_cfg), Some(BrainApiReason::Disabled));
+
+        // Hover text names the concrete reason in one line.
+        assert_eq!(
+            brain_chip_hover(Lang::En, false, Some(BrainApiReason::NoKey)),
+            "No Gemini key — Live disabled"
+        );
+        assert_eq!(
+            brain_chip_hover(Lang::En, false, Some(BrainApiReason::ApiOnly)),
+            "brain = api"
+        );
+        assert_eq!(
+            brain_chip_hover(Lang::En, false, Some(BrainApiReason::Disabled)),
+            "Live disabled"
+        );
+        assert_eq!(brain_chip_hover(Lang::En, true, None), "Brain: Live");
+        for reason in [
+            BrainApiReason::Disabled,
+            BrainApiReason::ApiOnly,
+            BrainApiReason::NoKey,
+        ] {
+            assert!(!brain_chip_hover(Lang::En, false, Some(reason)).contains('\n'));
+        }
+    }
 
     #[test]
     fn bubble_width_never_exceeds_the_row_or_600px() {

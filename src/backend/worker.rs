@@ -2188,9 +2188,12 @@ impl Worker {
                     }
                     self.finish_live_turn(
                         &user_text,
-                        result.text,
-                        result.playback_ms,
-                        result.first_audio_ms,
+                        crate::backend::live_glue::LiveTurnDetail {
+                            text: result.text,
+                            playback_ms: result.playback_ms,
+                            first_audio_ms: result.first_audio_ms,
+                            tool_rounds: result.tool_rounds,
+                        },
                     );
                     return;
                 }
@@ -2703,9 +2706,12 @@ impl Worker {
                 Ok(result) => {
                     self.finish_live_turn(
                         &text,
-                        result.text,
-                        result.playback_ms,
-                        result.first_audio_ms,
+                        crate::backend::live_glue::LiveTurnDetail {
+                            text: result.text,
+                            playback_ms: result.playback_ms,
+                            first_audio_ms: result.first_audio_ms,
+                            tool_rounds: result.tool_rounds,
+                        },
                     );
                     return;
                 }

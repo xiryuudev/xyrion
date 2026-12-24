@@ -23,7 +23,7 @@
 //! `&mut Worker` (config, DB, skills, MCP, confirmations), so the engine only
 //! routes structured requests.
 
-use crate::config::{Config, LiveConfig};
+use crate::config::LiveConfig;
 use crate::live::session::{
     LiveMessage, LiveSession, LiveSessionConfig, LiveToolCall, LiveToolResponse,
 };
