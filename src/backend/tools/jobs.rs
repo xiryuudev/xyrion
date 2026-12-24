@@ -521,7 +521,7 @@ fn parse_schedule_args(
             if n < 0 {
                 return Err("count tidak boleh negatif.".into());
             }
-            if n > 0 && n > 100_000 {
+            if n > 100_000 {
                 return Err("count terlalu besar (maks 100000).".into());
             }
             spec.remaining = if n > 0 { Some(n as u32) } else { None };

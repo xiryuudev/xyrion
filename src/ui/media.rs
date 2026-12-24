@@ -61,7 +61,7 @@ const THUMB_DIM: u32 = 160;
 /// resolutions. A zoom of `1.0` means a 900 pt wide page.
 const PDF_PAGE_W_PT: f32 = 900.0;
 /// Default page aspect ratio (height / width) before the first page renders.
-const PDF_DEFAULT_ASPECT: f32 = 1.4142;
+const PDF_DEFAULT_ASPECT: f32 = std::f32::consts::SQRT_2;
 /// Video render size cap (the software renderer fills the requested size).
 const VIDEO_MAX_W: f32 = 1280.0;
 const VIDEO_MAX_H: f32 = 720.0;
