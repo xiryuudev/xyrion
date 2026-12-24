@@ -13,8 +13,8 @@ use eframe::egui::{
 };
 
 use crate::config::{
-    Config, LlmProfile, McpServerConfig, PermissionMode, TtsProvider, LIVE_IDLE_CLOSE_MAX_S,
-    LIVE_IDLE_CLOSE_MIN_S,
+    Config, LlmProfile, McpServerConfig, PermissionMode, TtsProvider, VoiceConfig,
+    LIVE_IDLE_CLOSE_MAX_S, LIVE_IDLE_CLOSE_MIN_S,
 };
 use crate::live::session::{LiveSession, LiveSessionConfig};
 use crate::state::{with_shared, BackendMsg, VoiceOption};
@@ -300,8 +300,10 @@ impl SettingsUi {
             "off" => "off".into(),
             _ => "auto".into(),
         };
-        // v0.13 cloud wake verification: always (default) / auto / off;
-        // unknown or blank values keep the recommended "always".
+        // Cloud wake verification: cloud-first ("always", default) or local
+        // only ("off"). The legacy "auto" behaved exactly like "always" in
+        // worker dispatch, so it (and any unknown/blank value) normalizes to
+        // "always" — behavior-preserving.
         d.voice.wake_verify_cloud = match d
             .voice
             .wake_verify_cloud
@@ -309,7 +311,6 @@ impl SettingsUi {
             .to_ascii_lowercase()
             .as_str()
         {
-            "auto" => "auto".into(),
             "off" => "off".into(),
             _ => "always".into(),
         };
@@ -566,29 +567,105 @@ fn live_tool_count(live: &crate::config::LiveConfig) -> usize {
     crate::live::tools::declarations(&defs, live).len()
 }
 
-/// Localized label for one TTS provider option.
-fn tts_provider_label(ctx: &Ctx, provider: TtsProvider) -> &'static str {
+/// Short display name for one TTS provider.
+fn tts_provider_short_name(provider: TtsProvider) -> &'static str {
     match provider {
-        TtsProvider::Edge => ctx.t("tts_provider_edge"),
-        TtsProvider::Google => ctx.t("tts_provider_google"),
-        TtsProvider::Piper => ctx.t("tts_provider_piper"),
+        TtsProvider::Edge => "Edge",
+        TtsProvider::Google => "Google",
+        TtsProvider::Piper => "Piper",
     }
 }
 
-/// `Edge → Google → Piper`, the label used by the fallback-order combo.
+/// `Edge → Google → Piper`, the label used by the engine-order combo.
 fn tts_chain_label(chain: &[TtsProvider]) -> String {
     chain
         .iter()
-        .map(|p| match p {
-            TtsProvider::Edge => "Edge",
-            TtsProvider::Google => "Google",
-            TtsProvider::Piper => "Piper",
-        })
+        .map(|&p| tts_provider_short_name(p))
         .collect::<Vec<_>>()
         .join(" → ")
 }
 
-/// Preset TTS chains offered by the fallback-order combo, with their labels.
+/// Move `provider` to the front of `chain`, inserting it when absent and
+/// dropping any duplicates. Pure helper behind "picking a voice makes its
+/// engine the first one tried".
+fn move_provider_to_front(chain: &[TtsProvider], provider: TtsProvider) -> Vec<TtsProvider> {
+    let mut out: Vec<TtsProvider> = Vec::with_capacity(chain.len() + 1);
+    out.push(provider);
+    for &p in chain {
+        if p != provider && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Provider a stored voice id belongs to: `""` (legacy Piper) and bare Piper
+/// names/paths are Piper; the prefix before the first `:` (lowercased) picks
+/// Edge/Google, anything else is Piper.
+fn preferred_voice_provider(voice_id: &str) -> TtsProvider {
+    let id = voice_id.trim();
+    if id.is_empty() {
+        return TtsProvider::Piper;
+    }
+    match id
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "edge" => TtsProvider::Edge,
+        "google" => TtsProvider::Google,
+        _ => TtsProvider::Piper,
+    }
+}
+
+/// Apply a Preferred-voice pick to a draft voice config (draft-only until
+/// Save): store the voice, then move its provider to the front of the
+/// effective chain (inserting it when absent), so it is always tried first.
+fn apply_preferred_voice_pick(voice: &mut VoiceConfig, voice_id: &str) {
+    voice.default_voice = voice_id.trim().to_string();
+    let provider = preferred_voice_provider(voice_id);
+    let chain = move_provider_to_front(&voice.effective_tts_order(), provider);
+    voice.set_tts_order_chain(&chain);
+}
+
+/// One-line live preview of the effective chain, composed from the draft's
+/// chain + preferred voice: the preferred voice's slot carries its id, the
+/// other slots are bare provider names.
+fn tts_chain_preview(ctx: &Ctx, voice: &VoiceConfig) -> String {
+    let default_voice = voice.default_voice.trim();
+    let preferred = preferred_voice_provider(default_voice);
+    let slot = |provider: TtsProvider| -> String {
+        let name = tts_provider_short_name(provider);
+        if provider != preferred || default_voice.is_empty() {
+            return name.to_string();
+        }
+        format!("{name} ({})", widgets::shorten_middle(default_voice, 44))
+    };
+    let mut slots: Vec<String> = voice
+        .effective_tts_order()
+        .iter()
+        .map(|&p| slot(p))
+        .collect();
+    if slots.is_empty() {
+        slots.push(tts_provider_short_name(TtsProvider::Edge).to_string());
+    }
+    let lead = ctx.t("set_tts_chain_preview_lead");
+    if slots.len() == 1 {
+        format!("{lead} {}.", slots[0])
+    } else {
+        let then = ctx.t("set_tts_chain_preview_then");
+        format!(
+            "{lead} {}, {} {}.",
+            slots[0],
+            then,
+            slots[1..].join(&format!(", {then} "))
+        )
+    }
+}
+
+/// Preset TTS chains offered by the engine-order combo, with their labels.
 fn tts_order_presets(ctx: &Ctx) -> Vec<(Vec<TtsProvider>, String)> {
     use TtsProvider::{Edge, Google, Piper};
     let full = vec![
@@ -2268,8 +2345,8 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 widgets::form_label(
                     ui,
                     theme,
-                    ctx.t("set_voice_default"),
-                    ctx.t("set_voice_default_hint"),
+                    ctx.t("set_voice_preferred"),
+                    ctx.t("set_voice_preferred_hint"),
                 );
                 let current = state.draft.voice.default_voice.trim().to_string();
                 let selected_label = if current.is_empty() {
@@ -2279,17 +2356,17 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 } else {
                     format!("{} {}", current, ctx.t("set_voice_current_missing"))
                 };
+                let mut picked_voice: Option<String> = None;
                 widgets::combo(
                     ui,
                     theme,
-                    "set_voice_default",
+                    "set_voice_preferred",
                     430.0,
                     &selected_label,
                     |ui| {
                         if !current.is_empty() && !catalog.iter().any(|v| v.id == current) {
-                            ui.selectable_value(
-                                &mut state.draft.voice.default_voice,
-                                current.clone(),
+                            let resp = ui.selectable_label(
+                                true,
                                 RichText::new(format!(
                                     "{} {}",
                                     current,
@@ -2298,25 +2375,76 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                                 .size(12.5)
                                 .color(theme.muted),
                             );
+                            if resp.clicked() {
+                                picked_voice = Some(current.clone());
+                            }
                         }
-                        ui.selectable_value(
-                            &mut state.draft.voice.default_voice,
-                            String::new(),
+                        let resp = ui.selectable_label(
+                            current.is_empty(),
                             RichText::new(ctx.t("set_voice_none"))
                                 .size(12.5)
                                 .color(theme.text),
                         );
+                        if resp.clicked() {
+                            picked_voice = Some(String::new());
+                        }
                         for v in catalog {
-                            ui.selectable_value(
-                                &mut state.draft.voice.default_voice,
-                                v.id.clone(),
+                            let resp = ui.selectable_label(
+                                v.id == current,
                                 RichText::new(voice_option_label(ctx, v))
                                     .size(12.5)
                                     .color(theme.text),
                             );
+                            if resp.clicked() {
+                                picked_voice = Some(v.id.clone());
+                            }
                         }
                     },
                 );
+                if let Some(picked) = picked_voice {
+                    apply_preferred_voice_pick(&mut state.draft.voice, &picked);
+                }
+                ui.end_row();
+
+                // Engine order presets (plus "custom" when the draft chain
+                // matches none of them). Picking a voice above already moved
+                // its provider first; this combo sets the full fallback chain.
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_tts_engine_order"),
+                    ctx.t("set_tts_order_hint"),
+                );
+                let chain = state.draft.voice.effective_tts_order();
+                let presets = tts_order_presets(ctx);
+                let selected_label = presets
+                    .iter()
+                    .find(|(preset, _)| *preset == chain)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| ctx.t("tts_order_custom").to_string());
+                let mut chosen: Option<Vec<TtsProvider>> = None;
+                widgets::combo(
+                    ui,
+                    theme,
+                    "set_tts_engine_order",
+                    300.0,
+                    &selected_label,
+                    |ui| {
+                        for (preset, label) in &presets {
+                            let selected = *preset == chain;
+                            let resp = ui.selectable_label(
+                                selected,
+                                RichText::new(label).size(12.5).color(theme.text),
+                            );
+                            if resp.clicked() {
+                                chosen = Some(preset.clone());
+                            }
+                        }
+                    },
+                );
+                if let Some(preset) = chosen {
+                    state.draft.voice.set_tts_order_chain(&preset);
+                }
                 ui.end_row();
             });
             ui.add_space(4.0);
@@ -2350,6 +2478,8 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                         .color(theme.muted),
                 );
             });
+            let chain_preview = tts_chain_preview(ctx, &state.draft.voice);
+            hint_text(ui, theme, &chain_preview);
             hint_text(ui, theme, ctx.t("set_voice_fallback_hint"));
             hint_text(ui, theme, ctx.t("set_tts_voice_note"));
             if current.is_empty() {
@@ -2666,46 +2796,6 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 });
                 ui.end_row();
 
-                // ── Wake pre-roll verification via cloud (v0.13) ─────────
-                widgets::form_label(
-                    ui,
-                    theme,
-                    ctx.t("set_wake_verify_cloud"),
-                    ctx.t("set_wake_verify_cloud_hint"),
-                );
-                let wake_cloud = state
-                    .draft
-                    .voice
-                    .wake_verify_cloud
-                    .trim()
-                    .to_ascii_lowercase();
-                let wake_cloud_label = match wake_cloud.as_str() {
-                    "auto" => ctx.t("set_wake_verify_cloud_auto"),
-                    "off" => ctx.t("set_wake_verify_cloud_off"),
-                    _ => ctx.t("set_wake_verify_cloud_always"),
-                };
-                widgets::combo(
-                    ui,
-                    theme,
-                    "set_wake_verify_cloud",
-                    300.0,
-                    wake_cloud_label,
-                    |ui| {
-                        for (value, key) in [
-                            ("always", "set_wake_verify_cloud_always"),
-                            ("auto", "set_wake_verify_cloud_auto"),
-                            ("off", "set_wake_verify_cloud_off"),
-                        ] {
-                            ui.selectable_value(
-                                &mut state.draft.voice.wake_verify_cloud,
-                                value.to_string(),
-                                RichText::new(ctx.t(key)).size(12.5).color(theme.text),
-                            );
-                        }
-                    },
-                );
-                ui.end_row();
-
                 // Gemini key (masked, optional show).
                 widgets::form_label(
                     ui,
@@ -2885,75 +2975,8 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
 
             // ── Speech output tuning (TTS) ───────────────────────────────
             ui.add_space(8.0);
-            subhead(ui, theme, ctx.t("set_tts_primary"));
+            subhead(ui, theme, ctx.t("set_tts_tuning"));
             grid("set_voice_tts_grid").show(ui, |ui| {
-                // Primary engine: choosing one moves it to the front of the
-                // existing chain and keeps the rest of the order.
-                widgets::form_label(
-                    ui,
-                    theme,
-                    ctx.t("set_tts_primary"),
-                    ctx.t("set_tts_primary_hint"),
-                );
-                let chain = state.draft.voice.effective_tts_order();
-                let primary = chain.first().copied().unwrap_or(TtsProvider::Edge);
-                let primary_label = tts_provider_label(ctx, primary);
-                let mut picked: Option<TtsProvider> = None;
-                widgets::combo(ui, theme, "set_tts_primary", 300.0, primary_label, |ui| {
-                    for p in [TtsProvider::Edge, TtsProvider::Google, TtsProvider::Piper] {
-                        let selected = p == primary;
-                        let resp = ui.selectable_label(
-                            selected,
-                            RichText::new(tts_provider_label(ctx, p))
-                                .size(12.5)
-                                .color(theme.text),
-                        );
-                        if resp.clicked() {
-                            picked = Some(p);
-                        }
-                    }
-                });
-                if let Some(p) = picked {
-                    let mut chain: Vec<TtsProvider> = state.draft.voice.effective_tts_order();
-                    chain.retain(|x| *x != p);
-                    chain.insert(0, p);
-                    state.draft.voice.set_tts_order_chain(&chain);
-                }
-                ui.end_row();
-
-                // Fallback order presets (plus "custom" when the saved chain
-                // matches none of them).
-                widgets::form_label(
-                    ui,
-                    theme,
-                    ctx.t("set_tts_order"),
-                    ctx.t("set_tts_order_hint"),
-                );
-                let chain = state.draft.voice.effective_tts_order();
-                let presets = tts_order_presets(ctx);
-                let selected_label = presets
-                    .iter()
-                    .find(|(preset, _)| *preset == chain)
-                    .map(|(_, label)| label.clone())
-                    .unwrap_or_else(|| ctx.t("tts_order_custom").to_string());
-                let mut chosen: Option<Vec<TtsProvider>> = None;
-                widgets::combo(ui, theme, "set_tts_order", 300.0, &selected_label, |ui| {
-                    for (preset, label) in &presets {
-                        let selected = *preset == chain;
-                        let resp = ui.selectable_label(
-                            selected,
-                            RichText::new(label).size(12.5).color(theme.text),
-                        );
-                        if resp.clicked() {
-                            chosen = Some(preset.clone());
-                        }
-                    }
-                });
-                if let Some(preset) = chosen {
-                    state.draft.voice.set_tts_order_chain(&preset);
-                }
-                ui.end_row();
-
                 widgets::form_label(ui, theme, ctx.t("set_tts_speed"), "");
                 ui.add(
                     egui::Slider::new(&mut state.draft.voice.tts_speed, 0.5..=2.0)
@@ -2985,8 +3008,6 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 );
                 ui.end_row();
             });
-            hint_text(ui, theme, ctx.t("set_tts_primary_hint"));
-            hint_text(ui, theme, ctx.t("set_tts_order_hint"));
 
             // ── Legacy Piper settings ────────────────────────────────────
             ui.add_space(8.0);
@@ -3134,7 +3155,7 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 widgets::form_label(
                     ui,
                     theme,
-                    ctx.t("set_wake_verify"),
+                    ctx.t("set_wake_phrase_verify"),
                     ctx.t("set_wake_verify_hint"),
                 );
                 let verify_mode = state.draft.audio.wake_verify.trim().to_ascii_lowercase();
@@ -3143,18 +3164,73 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                     "off" => ctx.t("set_wake_verify_off"),
                     _ => ctx.t("set_wake_verify_strict"),
                 };
-                widgets::combo(ui, theme, "set_wake_verify", 340.0, verify_label, |ui| {
-                    for (value, key) in [
-                        ("strict", "set_wake_verify_strict"),
-                        ("lenient", "set_wake_verify_lenient"),
-                        ("off", "set_wake_verify_off"),
-                    ] {
-                        ui.selectable_value(
-                            &mut state.draft.audio.wake_verify,
-                            value.to_string(),
-                            RichText::new(ctx.t(key)).size(12.5).color(theme.text),
-                        );
-                    }
+                widgets::combo(
+                    ui,
+                    theme,
+                    "set_wake_phrase_verify",
+                    340.0,
+                    verify_label,
+                    |ui| {
+                        for (value, key) in [
+                            ("strict", "set_wake_verify_strict"),
+                            ("lenient", "set_wake_verify_lenient"),
+                            ("off", "set_wake_verify_off"),
+                        ] {
+                            ui.selectable_value(
+                                &mut state.draft.audio.wake_verify,
+                                value.to_string(),
+                                RichText::new(ctx.t(key)).size(12.5).color(theme.text),
+                            );
+                        }
+                    },
+                );
+                ui.end_row();
+
+                // Verify via cloud/local. Only used while phrase verification
+                // runs above; greyed out (with an explanatory hint below the
+                // grid) when verification is Off.
+                widgets::form_label(
+                    ui,
+                    theme,
+                    ctx.t("set_wake_verify_via"),
+                    ctx.t("set_wake_verify_cloud_hint"),
+                );
+                let verify_off = state
+                    .draft
+                    .audio
+                    .wake_verify
+                    .trim()
+                    .eq_ignore_ascii_case("off");
+                let wake_cloud = state
+                    .draft
+                    .voice
+                    .wake_verify_cloud
+                    .trim()
+                    .to_ascii_lowercase();
+                let wake_cloud_label = match wake_cloud.as_str() {
+                    "off" => ctx.t("set_wake_verify_cloud_off"),
+                    _ => ctx.t("set_wake_verify_cloud_always"),
+                };
+                ui.add_enabled_ui(!verify_off, |ui| {
+                    widgets::combo(
+                        ui,
+                        theme,
+                        "set_wake_verify_cloud",
+                        340.0,
+                        wake_cloud_label,
+                        |ui| {
+                            for (value, key) in [
+                                ("always", "set_wake_verify_cloud_always"),
+                                ("off", "set_wake_verify_cloud_off"),
+                            ] {
+                                ui.selectable_value(
+                                    &mut state.draft.voice.wake_verify_cloud,
+                                    value.to_string(),
+                                    RichText::new(ctx.t(key)).size(12.5).color(theme.text),
+                                );
+                            }
+                        },
+                    );
                 });
                 ui.end_row();
 
@@ -3230,6 +3306,7 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 .eq_ignore_ascii_case("off")
             {
                 ui.add_space(4.0);
+                hint_text(ui, theme, ctx.t("set_wake_verify_via_unused"));
                 widgets::banner(
                     ui,
                     theme,
@@ -4286,7 +4363,7 @@ mod tests {
     #[test]
     fn wake_verify_keys_exist_in_en_and_id() {
         for key in [
-            "set_wake_verify",
+            "set_wake_phrase_verify",
             "set_wake_verify_strict",
             "set_wake_verify_lenient",
             "set_wake_verify_off",
@@ -4302,6 +4379,23 @@ mod tests {
                 "missing ID translation for {key}"
             );
         }
+        // Clear group/option labels for the merged verification group.
+        assert_eq!(
+            crate::i18n::t(crate::i18n::Lang::En, "set_wake_phrase_verify"),
+            "Wake-phrase verification"
+        );
+        assert_eq!(
+            crate::i18n::t(crate::i18n::Lang::Id, "set_wake_phrase_verify"),
+            "Verifikasi frasa wake"
+        );
+        assert_eq!(
+            crate::i18n::t(crate::i18n::Lang::En, "set_wake_verify_off"),
+            "Off — accept commands without phrase check"
+        );
+        assert_eq!(
+            crate::i18n::t(crate::i18n::Lang::Id, "set_wake_verify_off"),
+            "Mati — langsung terima perintah tanpa cek frasa"
+        );
     }
 
     #[test]
@@ -4363,11 +4457,18 @@ mod tests {
     }
 
     #[test]
-    fn normalize_wake_verify_cloud_accepts_always_auto_off_and_falls_back() {
+    fn normalize_wake_verify_cloud_is_always_or_off() {
         let mut s = SettingsUi::new(&Config::default());
         assert_eq!(s.draft.voice.wake_verify_cloud, "always");
 
-        for (raw, want) in [(" Auto ", "auto"), ("OFF", "off"), ("always", "always")] {
+        // Legacy "auto" behaved exactly like "always", so it normalizes there.
+        for (raw, want) in [
+            (" Auto ", "always"),
+            ("AUTO", "always"),
+            ("OFF", "off"),
+            ("always", "always"),
+            (" off ", "off"),
+        ] {
             s.draft.voice.wake_verify_cloud = raw.into();
             s.normalize();
             assert_eq!(s.draft.voice.wake_verify_cloud, want, "input {raw:?}");
@@ -4382,6 +4483,22 @@ mod tests {
     }
 
     #[test]
+    fn normalize_wake_verify_cloud_only_yields_always_or_off() {
+        // The combo only ever offers Cloud-first / Local-only, so no other
+        // stored value (including legacy "auto") may survive normalize().
+        let mut s = SettingsUi::new(&Config::default());
+        for raw in ["always", "off", "auto", "", "  ", "on", "AUTO", "cloud"] {
+            s.draft.voice.wake_verify_cloud = raw.into();
+            s.normalize();
+            assert!(
+                matches!(s.draft.voice.wake_verify_cloud.as_str(), "always" | "off"),
+                "input {raw:?} normalized to {:?}",
+                s.draft.voice.wake_verify_cloud
+            );
+        }
+    }
+
+    #[test]
     fn stt_live_and_wake_verify_cloud_keys_exist_in_en_and_id() {
         for key in [
             "set_stt_live",
@@ -4389,10 +4506,10 @@ mod tests {
             "set_stt_live_auto",
             "set_stt_live_on",
             "set_stt_live_off",
-            "set_wake_verify_cloud",
+            "set_wake_verify_via",
+            "set_wake_verify_via_unused",
             "set_wake_verify_cloud_hint",
             "set_wake_verify_cloud_always",
-            "set_wake_verify_cloud_auto",
             "set_wake_verify_cloud_off",
         ] {
             assert!(
@@ -4425,6 +4542,27 @@ mod tests {
         );
         assert!(
             crate::i18n::t(crate::i18n::Lang::Id, "set_wake_verify_cloud_hint").contains("Privasi")
+        );
+        // Verify-via offers exactly Cloud-first / Local-only (no fake "Auto").
+        assert_eq!(
+            crate::i18n::t(crate::i18n::Lang::En, "set_wake_verify_via"),
+            "Verify via"
+        );
+        assert_eq!(
+            crate::i18n::t(crate::i18n::Lang::Id, "set_wake_verify_via"),
+            "Verifikasi via"
+        );
+        assert_eq!(
+            crate::i18n::t(crate::i18n::Lang::En, "set_wake_verify_cloud_always"),
+            "Cloud first"
+        );
+        assert_eq!(
+            crate::i18n::t(crate::i18n::Lang::Id, "set_wake_verify_cloud_off"),
+            "Lokal saja"
+        );
+        assert!(
+            crate::i18n::t(crate::i18n::Lang::En, "set_wake_verify_cloud_auto").is_empty(),
+            "the dropped Auto option must not keep a translation"
         );
     }
 
@@ -4480,7 +4618,7 @@ mod tests {
     }
 
     #[test]
-    fn tts_order_primary_moves_to_front() {
+    fn move_provider_to_front_reorders_and_inserts() {
         let mut cfg = Config::default();
         cfg.voice.set_tts_order_chain(&[
             TtsProvider::Edge,
@@ -4493,11 +4631,10 @@ mod tests {
             vec![TtsProvider::Edge, TtsProvider::Google, TtsProvider::Piper]
         );
 
-        // What the "Primary voice engine" combo does when Google is picked:
-        // take the current chain, drop the pick, then put it first.
-        let mut chain = s.draft.voice.effective_tts_order();
-        chain.retain(|p| *p != TtsProvider::Google);
-        chain.insert(0, TtsProvider::Google);
+        // What picking a voice does: take the current chain and put the
+        // pick's provider first (the rest keep their order).
+        let chain =
+            move_provider_to_front(&s.draft.voice.effective_tts_order(), TtsProvider::Google);
         s.draft.voice.set_tts_order_chain(&chain);
         assert_eq!(
             s.draft.voice.effective_tts_order(),
@@ -4508,14 +4645,95 @@ mod tests {
             Some("google,edge,piper")
         );
 
-        // Picking the current primary keeps the chain unchanged (no dupe).
-        let mut chain = s.draft.voice.effective_tts_order();
-        chain.retain(|p| *p != TtsProvider::Google);
-        chain.insert(0, TtsProvider::Google);
+        // Picking the current front provider keeps the chain unchanged (no dupe).
+        let chain =
+            move_provider_to_front(&s.draft.voice.effective_tts_order(), TtsProvider::Google);
         s.draft.voice.set_tts_order_chain(&chain);
         assert_eq!(
             s.draft.voice.tts_order.as_deref(),
             Some("google,edge,piper")
+        );
+
+        // An absent provider is inserted at the front, never dropped.
+        assert_eq!(
+            move_provider_to_front(
+                &[TtsProvider::Edge, TtsProvider::Piper],
+                TtsProvider::Google
+            ),
+            vec![TtsProvider::Google, TtsProvider::Edge, TtsProvider::Piper]
+        );
+        assert_eq!(
+            move_provider_to_front(&[TtsProvider::Piper], TtsProvider::Edge),
+            vec![TtsProvider::Edge, TtsProvider::Piper]
+        );
+        // Duplicates in the input chain collapse.
+        assert_eq!(
+            move_provider_to_front(
+                &[TtsProvider::Edge, TtsProvider::Edge, TtsProvider::Piper],
+                TtsProvider::Edge
+            ),
+            vec![TtsProvider::Edge, TtsProvider::Piper]
+        );
+    }
+
+    #[test]
+    fn preferred_voice_provider_detection() {
+        for (id, want) in [
+            ("", TtsProvider::Piper),
+            ("   ", TtsProvider::Piper),
+            ("edge:id-ID-ArdiNeural", TtsProvider::Edge),
+            ("EDGE:id-ID-ArdiNeural", TtsProvider::Edge),
+            ("google:auto", TtsProvider::Google),
+            ("google:id-ID", TtsProvider::Google),
+            (" Google:en-US ", TtsProvider::Google),
+            ("piper:foo", TtsProvider::Piper),
+            ("foo.onnx", TtsProvider::Piper),
+            ("foo", TtsProvider::Piper),
+            ("/home/user/voices/foo.onnx", TtsProvider::Piper),
+        ] {
+            assert_eq!(preferred_voice_provider(id), want, "input {id:?}");
+        }
+    }
+
+    #[test]
+    fn preferred_voice_pick_moves_its_provider_first() {
+        let mut s = SettingsUi::new(&Config::default());
+        s.draft.voice.set_tts_order_chain(&[
+            TtsProvider::Edge,
+            TtsProvider::Google,
+            TtsProvider::Piper,
+        ]);
+
+        apply_preferred_voice_pick(&mut s.draft.voice, "google:auto");
+        assert_eq!(s.draft.voice.default_voice, "google:auto");
+        assert_eq!(
+            s.draft.voice.effective_tts_order(),
+            vec![TtsProvider::Google, TtsProvider::Edge, TtsProvider::Piper]
+        );
+
+        // The empty "None — legacy Piper" pick moves Piper to the front.
+        apply_preferred_voice_pick(&mut s.draft.voice, "");
+        assert_eq!(s.draft.voice.default_voice, "");
+        assert_eq!(
+            s.draft.voice.effective_tts_order(),
+            vec![TtsProvider::Piper, TtsProvider::Google, TtsProvider::Edge]
+        );
+
+        // An Edge pick inserts Edge at the front when the chain lacked it.
+        s.draft.voice.set_tts_order_chain(&[TtsProvider::Piper]);
+        apply_preferred_voice_pick(&mut s.draft.voice, "edge:id-ID-ArdiNeural");
+        assert_eq!(s.draft.voice.default_voice, "edge:id-ID-ArdiNeural");
+        assert_eq!(
+            s.draft.voice.effective_tts_order(),
+            vec![TtsProvider::Edge, TtsProvider::Piper]
+        );
+        assert_eq!(s.draft.voice.tts_order.as_deref(), Some("edge,piper"));
+
+        // A bare Piper voice name keeps Piper first.
+        apply_preferred_voice_pick(&mut s.draft.voice, "foo.onnx");
+        assert_eq!(
+            s.draft.voice.effective_tts_order(),
+            vec![TtsProvider::Piper, TtsProvider::Edge]
         );
     }
 
@@ -4596,12 +4814,12 @@ mod tests {
             "set_brain_test_fail",
             "set_brain_not_configured",
             // TTS provider order (Voice card).
-            "set_tts_primary",
-            "set_tts_primary_hint",
-            "tts_provider_edge",
-            "tts_provider_google",
-            "tts_provider_piper",
-            "set_tts_order",
+            "set_tts_engine_order",
+            "set_tts_tuning",
+            "set_tts_chain_preview_lead",
+            "set_tts_chain_preview_then",
+            "set_voice_preferred",
+            "set_voice_preferred_hint",
             "set_tts_order_hint",
             "tts_order_custom",
             "tts_order_piper_only",
@@ -4619,5 +4837,17 @@ mod tests {
                 "missing ID translation for {key}"
             );
         }
+        assert_eq!(
+            crate::i18n::t(crate::i18n::Lang::En, "set_tts_engine_order"),
+            "Engine order (fallback chain)"
+        );
+        assert_eq!(
+            crate::i18n::t(crate::i18n::Lang::En, "set_voice_preferred"),
+            "Preferred voice"
+        );
+        assert_eq!(
+            crate::i18n::t(crate::i18n::Lang::Id, "set_voice_preferred"),
+            "Suara utama"
+        );
     }
 }

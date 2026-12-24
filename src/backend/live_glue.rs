@@ -446,12 +446,39 @@ impl Worker {
 
 /// Decode a `data:image/...;base64,<payload>` URL into raw bytes.
 impl Worker {
+    /// Append one `live_turn` record to `<data_dir>/logs/turn.jsonl`, mirroring
+    /// the `run_turn` diagnostics in `worker.rs`.
+    ///
+    /// Delegates to [`crate::turn_log::append`], which is the single writer for
+    /// that file: it creates the logs dir, rotates at ~5 MB, and appends with
+    /// `OpenOptions::create+append` swallowing errors (`let _ =`), so logging
+    /// can never fail or break a turn. Records carry counts/timings only —
+    /// never user or reply content.
+    fn log_live_turn(&self, record: serde_json::Value) {
+        crate::turn_log::append(&self.paths, &record);
+    }
+
     /// Persist and present a successful Live turn (chat + DB + memory).
     ///
     /// The model already spoke, so no TTS runs here; `speak` is intentionally
     /// ignored for Live turns.
     pub(crate) fn finish_live_turn(&mut self, user_text: &str, detail: LiveTurnDetail) {
         let reply = detail.text.trim().to_string();
+        let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        self.log_live_turn(json!({
+            "event": "live_turn",
+            "turn_id": crate::turn_log::next_turn_id(),
+            "at": at.clone(),
+            "timestamp": at,
+            "kind": self.turn_kind,
+            "ok": !reply.is_empty(),
+            "error": if reply.is_empty() { "empty_reply" } else { "" },
+            "user_chars": user_text.chars().count(),
+            "reply_chars": reply.chars().count(),
+            "playback_ms": detail.playback_ms,
+            "first_audio_ms": detail.first_audio_ms,
+            "tool_rounds": detail.tool_rounds,
+        }));
         if reply.is_empty() {
             // Nothing to show, but the turn is over: clear the interim state and
             // go back to Idle instead of leaving the UI stuck on "Thinking".
@@ -501,13 +528,13 @@ impl Worker {
     /// should continue with the HTTP profile for the same turn.
     pub(crate) fn live_fallback(&mut self, failure: &LiveFailure, user_text: &str) -> bool {
         let cfg = self.config();
-        let (reason, user_heard) = match failure {
-            LiveFailure::Unavailable(reason) => (reason.clone(), false),
+        let (reason, user_heard, failure_kind) = match failure {
+            LiveFailure::Unavailable(reason) => (reason.clone(), false, "unavailable"),
             LiveFailure::Transport {
                 message,
                 heard_audio,
-            } => (message.clone(), *heard_audio),
-            LiveFailure::Empty(message) => (message.clone(), false),
+            } => (message.clone(), *heard_audio, "transport"),
+            LiveFailure::Empty(message) => (message.clone(), false, "empty"),
         };
         // A transport/protocol failure leaves the session unusable: drop it so
         // the next turn starts clean. An empty reply does not — the socket is
@@ -515,7 +542,26 @@ impl Worker {
         if matches!(failure, LiveFailure::Transport { .. }) {
             self.live = None;
         }
-        let _ = user_text;
+        let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        self.log_live_turn(json!({
+            "event": "live_turn",
+            "turn_id": crate::turn_log::next_turn_id(),
+            "at": at.clone(),
+            "timestamp": at,
+            "kind": self.turn_kind,
+            "ok": false,
+            "error": crate::backend::truncate_chars(
+                &crate::redaction::redact_secrets(&reason),
+                240,
+            ),
+            "failure_kind": failure_kind,
+            "heard_audio": user_heard,
+            "user_chars": user_text.chars().count(),
+            "reply_chars": 0,
+            "playback_ms": 0,
+            "first_audio_ms": None::<u64>,
+            "tool_rounds": 0,
+        }));
         eprintln!("xyrion live: gagal ({reason})");
 
         // `brain = live`: the user asked for Live only, so report the failure.
@@ -579,4 +625,96 @@ fn truncate_json_value(text: &str, max: usize) -> String {
     let mut truncated: String = text.chars().take(max).collect();
     truncated.push_str("… (dipotong)");
     truncated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppPaths, Config};
+    use crate::state::{new_shared, BackendMsg};
+    use std::fs;
+
+    /// Success (`finish_live_turn`) and failure (`live_fallback`) both append
+    /// one `live_turn` line to `logs/turn.jsonl` with the expected fields, and
+    /// the failure reason never carries key material (`api_key=...` redacted).
+    #[test]
+    fn live_turns_are_logged_to_turn_jsonl() {
+        let root = std::env::temp_dir().join(format!(
+            "xyrion-liveglue-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&root).expect("buat temp root");
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            socket_path: root.join("xyrion.sock"),
+        };
+        let mut cfg = Config::default();
+        // No background memory-extraction thread / network in the test.
+        cfg.memory.auto_extract = false;
+        cfg.llm.live.brain = "auto".into();
+        cfg.llm.live.fallback_same_turn = true;
+        let shared = new_shared(cfg);
+        let (_tx, rx) = std::sync::mpsc::channel::<BackendMsg>();
+        let mut worker =
+            Worker::new(shared, paths.clone(), rx).expect("Worker::new harus berhasil");
+
+        worker.finish_live_turn(
+            "halo xyrion",
+            LiveTurnDetail {
+                text: "Siap, bos.".into(),
+                playback_ms: 1234,
+                first_audio_ms: Some(321),
+                tool_rounds: 2,
+            },
+        );
+        assert!(
+            worker.live_fallback(
+                &LiveFailure::Transport {
+                    message: "close 1011 api_key=rahasia123".into(),
+                    heard_audio: false,
+                },
+                "halo"
+            ),
+            "brain=auto + fallback_same_turn: kegagalan senyap dialihkan ke HTTP"
+        );
+        drop(worker);
+
+        let text = fs::read_to_string(paths.data_dir.join("logs/turn.jsonl"))
+            .expect("turn.jsonl harus tertulis");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "satu baris per turn Live: {text:?}");
+
+        let ok_line: serde_json::Value =
+            serde_json::from_str(lines[0]).expect("baris sukses valid JSON");
+        assert_eq!(ok_line["event"], "live_turn");
+        assert_eq!(ok_line["ok"], true);
+        assert!(ok_line["turn_id"].as_u64().is_some());
+        assert!(ok_line["at"].as_str().is_some());
+        assert_eq!(ok_line["timestamp"], ok_line["at"]);
+        assert_eq!(ok_line["user_chars"], 11);
+        assert_eq!(ok_line["reply_chars"], 10);
+        assert_eq!(ok_line["playback_ms"], 1234);
+        assert_eq!(ok_line["first_audio_ms"], 321);
+        assert_eq!(ok_line["tool_rounds"], 2);
+
+        let fail_line: serde_json::Value =
+            serde_json::from_str(lines[1]).expect("baris gagal valid JSON");
+        assert_eq!(fail_line["event"], "live_turn");
+        assert_eq!(fail_line["ok"], false);
+        assert_eq!(fail_line["failure_kind"], "transport");
+        assert_eq!(fail_line["heard_audio"], false);
+        assert_eq!(fail_line["user_chars"], 4);
+        assert_eq!(fail_line["reply_chars"], 0);
+        assert!(fail_line["first_audio_ms"].is_null());
+        let error = fail_line["error"].as_str().expect("error harus string");
+        assert!(error.contains("close 1011"), "error: {error}");
+        assert!(!error.contains("rahasia123"), "kunci bocor ke log: {error}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

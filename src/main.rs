@@ -1,4 +1,6 @@
 use std::env;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::process::ExitCode;
 use xyrion::config::{AppPaths, Config};
 use xyrion::state::new_shared;
@@ -30,6 +32,7 @@ CONFIG:
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let paths = AppPaths::discover();
+    install_panic_hook(&paths);
     match args.first().map(String::as_str) {
         Some("-h") | Some("--help") => {
             println!("{HELP}");
@@ -104,6 +107,57 @@ fn main() -> ExitCode {
         }
         None => run_gui(&paths),
     }
+}
+
+/// Best-effort crash observability: append one record per panic to
+/// `<data_dir>/logs/panic.log` (one header line + backtrace) so a desktop
+/// launch with stderr sent to /dev/null still leaves a trace of why the
+/// process died. Chains to the previous hook, so console output is unchanged.
+/// Never panics itself: all file IO is `let _ =` and failures are skipped.
+fn install_panic_hook(paths: &AppPaths) {
+    let log_path = paths.data_dir.join("logs").join("panic.log");
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<?>".to_string()
+        };
+        // Keep the header on one line even if the payload contains newlines.
+        let payload: String = payload
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("<unnamed>")
+            .to_string();
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let header = format!(
+            "=== panic {} thread={thread_name} location={location} payload={payload} ===\n",
+            chrono::Local::now().to_rfc3339()
+        );
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let _ = (|| -> std::io::Result<()> {
+            if let Some(parent) = log_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)?;
+            file.write_all(header.as_bytes())?;
+            file.write_all(format!("{backtrace}\n").as_bytes())?;
+            file.flush()?;
+            Ok(())
+        })();
+        previous(info);
+    }));
 }
 
 fn run_doctor(paths: &AppPaths, args: &[String]) -> ExitCode {
