@@ -100,13 +100,45 @@ impl Worker {
     /// Begin a Live voice turn: create/refresh the session and start it.
     ///
     /// Called before recording starts so the handshake overlaps with speech.
+    /// The automatic turn-start screenshot is captured on a helper thread in
+    /// parallel with recording (capturing synchronously here would clip the
+    /// first syllable); the image is queued to the engine as an incremental
+    /// turn — probed against the real API, the model then answers questions
+    /// about the image over voice, whether it lands before or during the
+    /// streamed audio. Capture failure just means no image this turn.
     pub(crate) fn begin_live_voice_turn(&mut self) -> Result<(), LiveFailure> {
         self.ensure_live_session()?;
+        self.live_shot_sent.store(false, Ordering::SeqCst);
+        let cmd_tx = self.live.as_ref().map(|h| h.command_sender());
         if let Some(live) = self.live.as_mut() {
             live.begin_turn().map_err(|e| LiveFailure::Transport {
                 message: e,
                 heard_audio: false,
             })?;
+        }
+        if let Some(cmd_tx) = cmd_tx {
+            let cfg = self.config();
+            if cfg.screen.auto_context {
+                let shared = self.shared.clone();
+                let sent = self.live_shot_sent.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("xyrion-live-shot".into())
+                    .spawn(move || {
+                        let ctx =
+                            crate::backend::screen_context::capture_for_live_turn(&shared, &cfg);
+                        if let Some((mime, bytes)) = ctx.image_bytes() {
+                            if cmd_tx
+                                .send(crate::live::LiveCmd::Image { mime, data: bytes })
+                                .is_ok()
+                            {
+                                sent.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    });
+                if spawned.is_err() {
+                    eprintln!("xyrion live: gagal membuat thread screenshot turn");
+                }
+            }
         }
         Ok(())
     }

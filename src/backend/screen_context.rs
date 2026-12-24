@@ -57,13 +57,48 @@ impl ScreenContext {
     }
 }
 
+impl ScreenContext {
+    /// Raw `(mime, bytes)` of the captured JPEG for protocols that carry
+    /// binary image parts instead of data URLs (Gemini Live `inlineData`).
+    pub fn image_bytes(&self) -> Option<(String, Vec<u8>)> {
+        let url = self.image_data_url.as_ref()?;
+        let (header, payload) = url.split_once(',')?;
+        let mime = header
+            .strip_prefix("data:")
+            .and_then(|h| h.split(';').next())
+            .filter(|m| !m.is_empty())?
+            .to_string();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload.trim())
+            .ok()?;
+        Some((mime, bytes))
+    }
+}
+
 /// Capture and prepare one foreground-turn screen context. Never panics and
 /// never leaves the temporary PNG behind. The caller decides whether to use
 /// the result; capture failures are reported in [`ScreenContext::error`].
 pub fn capture_for_turn(shared: &Shared, cfg: &Config) -> ScreenContext {
+    capture_for_turn_inner(shared, cfg, None)
+}
+
+/// Like [`capture_for_turn`] but always encodes an image, regardless of the
+/// HTTP profile's `vision` flag. Used by the Gemini Live brain, which is
+/// multimodal natively; the HTTP profile's vision flag must not silently
+/// downgrade Live turns to OCR text.
+pub fn capture_for_live_turn(shared: &Shared, cfg: &Config) -> ScreenContext {
+    capture_for_turn_inner(shared, cfg, Some(true))
+}
+
+fn capture_for_turn_inner(
+    shared: &Shared,
+    cfg: &Config,
+    force_vision: Option<bool>,
+) -> ScreenContext {
     let t0 = Instant::now();
     let mut ctx = ScreenContext::default();
-    let vision = cfg.active_profile().map(|p| p.vision).unwrap_or(false);
+    let vision =
+        force_vision.unwrap_or_else(|| cfg.active_profile().map(|p| p.vision).unwrap_or(false));
 
     let (title, app_id) = layar::focused_window_title().unwrap_or_default();
     let info = layar::screen_info().ok();
@@ -222,6 +257,22 @@ mod tests {
         assert_eq!(log["screen_capture_ms"], 77);
         assert!(log.get("image").is_none(), "log tidak boleh memuat gambar");
         assert!(log.to_string().find("AAAA").is_none());
+    }
+
+    #[test]
+    fn image_bytes_decodes_the_data_url() {
+        use base64::Engine as _;
+        let raw = [10u8, 20, 30, 40];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+        let ctx = ScreenContext {
+            image_data_url: Some(format!("data:image/jpeg;base64,{b64}")),
+            ..Default::default()
+        };
+        let (mime, bytes) = ctx.image_bytes().expect("image bytes");
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(bytes, raw.to_vec());
+        // No image captured -> None (typed/voice Live turns degrade cleanly).
+        assert!(ScreenContext::default().image_bytes().is_none());
     }
 
     #[test]

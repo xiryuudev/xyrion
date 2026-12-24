@@ -31,6 +31,8 @@ pub(crate) struct LiveTurnResult {
     pub playback_ms: u64,
     pub first_audio_ms: Option<u64>,
     pub tool_rounds: usize,
+    /// True when the automatic turn-start screenshot was sent to the model.
+    pub screen_attached: bool,
 }
 
 /// Everything the worker needs to present a finished Live turn.
@@ -39,6 +41,7 @@ pub(crate) struct LiveTurnDetail {
     pub playback_ms: u64,
     pub first_audio_ms: Option<u64>,
     pub tool_rounds: usize,
+    pub screen_attached: bool,
 }
 
 /// Why a Live turn gave up (worker decides between fallback and an error).
@@ -189,6 +192,26 @@ impl Worker {
         typed: Option<&str>,
     ) -> Result<LiveTurnResult, LiveFailure> {
         self.ensure_live_session()?;
+        self.live_shot_sent.store(false, Ordering::SeqCst);
+        // Automatic turn-start screenshot for typed turns (synchronous: the
+        // microphone is not involved, so capture latency cannot clip speech).
+        // Gemini Live is multimodal regardless of the HTTP profile's vision
+        // flag, hence capture_for_live_turn; capture failure degrades to a
+        // plain text turn, never a failed turn.
+        let typed_image: Option<(String, Vec<u8>, String)> = match typed {
+            Some(_) if self.config().screen.auto_context => {
+                let cfg = self.config();
+                let ctx = crate::backend::screen_context::capture_for_live_turn(&self.shared, &cfg);
+                match ctx.image_bytes() {
+                    Some((mime, bytes)) => {
+                        self.live_shot_sent.store(true, Ordering::SeqCst);
+                        Some((ctx.prompt_prefix(), bytes, mime))
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        };
         let handle = self
             .live
             .as_mut()
@@ -198,7 +221,13 @@ impl Worker {
             heard_audio: false,
         })?;
         if let Some(text) = typed {
-            handle.text_turn(text).map_err(|e| LiveFailure::Transport {
+            let send = match &typed_image {
+                Some((prefix, bytes, mime)) => {
+                    handle.text_turn_with_image(&format!("{text}\n\n{prefix}"), mime, bytes)
+                }
+                None => handle.text_turn(text),
+            };
+            send.map_err(|e| LiveFailure::Transport {
                 message: e,
                 heard_audio: false,
             })?;
@@ -303,15 +332,11 @@ impl Worker {
                 }
                 LiveEvent::ToolCancelled(ids) => {
                     self.cancel.store(true, Ordering::SeqCst);
+                    // Hoisted out of the closure: never translate while holding
+                    // the shared-state lock (see overlay::t_global).
+                    let label = crate::overlay::t_global("toast_live_tool_cancelled");
                     crate::state::with_shared(&self.shared, |s| {
-                        s.toast(
-                            format!(
-                                "{}: {}",
-                                crate::overlay::t_global("toast_live_tool_cancelled"),
-                                ids.len()
-                            ),
-                            false,
-                        );
+                        s.toast(format!("{label}: {}", ids.len()), false);
                     });
                 }
                 LiveEvent::Interrupted => {
@@ -374,6 +399,7 @@ impl Worker {
             playback_ms: playback.duration_ms(),
             first_audio_ms: playback.first_audio_ms,
             tool_rounds,
+            screen_attached: self.live_shot_sent.load(Ordering::SeqCst),
         })
     }
 
@@ -478,6 +504,7 @@ impl Worker {
             "playback_ms": detail.playback_ms,
             "first_audio_ms": detail.first_audio_ms,
             "tool_rounds": detail.tool_rounds,
+            "screen_attached": detail.screen_attached,
         }));
         if reply.is_empty() {
             // Nothing to show, but the turn is over: clear the interim state and
@@ -495,6 +522,9 @@ impl Worker {
         );
         if detail.tool_rounds > 0 {
             step.push_str(&format!(", {} putaran tool", detail.tool_rounds));
+        }
+        if detail.screen_attached {
+            step.push_str(", +screenshot layar");
         }
         let steps = vec![step];
         crate::state::with_shared(&self.shared, |s| {
@@ -561,6 +591,7 @@ impl Worker {
             "playback_ms": 0,
             "first_audio_ms": None::<u64>,
             "tool_rounds": 0,
+            "screen_attached": self.live_shot_sent.load(Ordering::SeqCst),
         }));
         eprintln!("xyrion live: gagal ({reason})");
 
@@ -578,8 +609,11 @@ impl Worker {
         // The user already heard the beginning of a Live answer: answering the
         // same turn again would repeat it, so stop here.
         if user_heard {
+            // Hoisted: t_global must never run inside a with_shared closure
+            // (it needs the same lock; that self-deadlocked the app once).
+            let fallback_note = crate::overlay::t_global("toast_live_fallback");
             crate::state::with_shared(&self.shared, |s| {
-                s.toast(crate::overlay::t_global("toast_live_fallback"), false);
+                s.toast(fallback_note, false);
                 if !s.cancel.load(Ordering::SeqCst) {
                     s.set_state(AssistantState::Idle, "Siap");
                 }
@@ -589,8 +623,9 @@ impl Worker {
 
         // A silent connection failure means the user got nothing; answer the
         // same turn with the HTTP profile unless that was explicitly disabled.
+        let fallback_note = crate::overlay::t_global("toast_live_fallback");
         crate::state::with_shared(&self.shared, |s| {
-            s.toast(crate::overlay::t_global("toast_live_fallback"), false);
+            s.toast(fallback_note, false);
         });
         cfg.llm.live.fallback_same_turn
     }
@@ -670,6 +705,7 @@ mod tests {
                 playback_ms: 1234,
                 first_audio_ms: Some(321),
                 tool_rounds: 2,
+                screen_attached: true,
             },
         );
         assert!(
@@ -701,6 +737,7 @@ mod tests {
         assert_eq!(ok_line["playback_ms"], 1234);
         assert_eq!(ok_line["first_audio_ms"], 321);
         assert_eq!(ok_line["tool_rounds"], 2);
+        assert_eq!(ok_line["screen_attached"], true);
 
         let fail_line: serde_json::Value =
             serde_json::from_str(lines[1]).expect("baris gagal valid JSON");

@@ -19,7 +19,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -117,14 +117,38 @@ pub fn toast_global(text: impl Into<String>, error: bool) {
     }
 }
 
+/// Last UI language successfully read by [`t_global`] (0 = En, 1 = Id).
+/// Lets `t_global` answer without ever blocking on the shared-state lock.
+static LANG_CACHE: AtomicU8 = AtomicU8::new(0);
+
 /// Translate a UI string using the language from the globally registered
 /// config (English when the app has not booted yet).
+///
+/// Deliberately uses `try_lock`, never a blocking lock: this helper is called
+/// from backend code that may already hold the shared-state lock, and the
+/// mutex is not re-entrant — a blocking re-lock self-deadlocks the calling
+/// thread (and with it the whole app, since every other thread queues behind
+/// the lock it holds). When the lock is contended — including held by the
+/// calling thread itself — the last successfully read language is used.
 pub fn t_global(key: &str) -> &'static str {
     let lang = global_shared()
-        .map(|shared| {
-            crate::state::with_shared(&shared, |s| crate::i18n::resolve(&s.config.ui.language))
+        .and_then(|shared| {
+            shared.try_lock().ok().map(|s| {
+                let lang = crate::i18n::resolve(&s.config.ui.language);
+                LANG_CACHE.store(
+                    match lang {
+                        crate::i18n::Lang::Id => 1,
+                        crate::i18n::Lang::En => 0,
+                    },
+                    Ordering::SeqCst,
+                );
+                lang
+            })
         })
-        .unwrap_or(crate::i18n::Lang::En);
+        .unwrap_or_else(|| match LANG_CACHE.load(Ordering::SeqCst) {
+            1 => crate::i18n::Lang::Id,
+            _ => crate::i18n::Lang::En,
+        });
     crate::i18n::t(lang, key)
 }
 
@@ -1512,6 +1536,35 @@ pub fn clear_and_hide(shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (2026-12-24 freeze): `t_global` used to take the
+    /// shared-state lock unconditionally, so calling it from inside a
+    /// `with_shared` closure self-deadlocked the backend thread (and froze
+    /// the whole app behind the lock it held). It must answer via the cached
+    /// language instead — and complete promptly.
+    #[test]
+    fn t_global_inside_with_shared_closure_does_not_deadlock() {
+        let mut cfg = crate::config::Config::default();
+        cfg.ui.language = "id".into();
+        let shared = crate::state::new_shared(cfg);
+        store_shared(&shared);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_shared = shared.clone();
+        std::thread::spawn(move || {
+            // Prime the language cache outside any lock first.
+            let _ = t_global("toast_live_fallback");
+            let inside =
+                crate::state::with_shared(&worker_shared, |_s| t_global("toast_live_fallback"));
+            let _ = tx.send(inside);
+        });
+        let got = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("t_global inside with_shared must not deadlock");
+        assert!(
+            got.contains("Live") || got.contains("fallback") || !got.is_empty(),
+            "unexpected translation: {got}"
+        );
+    }
 
     #[test]
     fn single_image_scene_is_interactive() {

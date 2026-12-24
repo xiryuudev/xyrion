@@ -564,6 +564,7 @@ impl Worker {
             wake_false_triggers: Vec::new(),
             pending_images: Vec::new(),
             live: None,
+            live_shot_sent: Arc::new(AtomicBool::new(false)),
             turn_screen: serde_json::Value::Null,
             turn_reasoning_tokens: 0,
             turn_kind: "user",
@@ -2213,6 +2214,7 @@ impl Worker {
                             playback_ms: result.playback_ms,
                             first_audio_ms: result.first_audio_ms,
                             tool_rounds: result.tool_rounds,
+                            screen_attached: result.screen_attached,
                         },
                     );
                     return;
@@ -2731,6 +2733,7 @@ impl Worker {
                             playback_ms: result.playback_ms,
                             first_audio_ms: result.first_audio_ms,
                             tool_rounds: result.tool_rounds,
+                            screen_attached: result.screen_attached,
                         },
                     );
                     return;
@@ -3084,11 +3087,13 @@ impl Worker {
             messages.extend(history_for_call);
             // Attach the screenshot to the first request only; later tool
             // rounds keep the text context (and can call `layar screenshot`
-            // once for verification). Never persist images to history.
-            let screen_ok = screen.as_ref().filter(|c| c.error.is_none());
+            // once for verification). Never persist images to history. A
+            // capture error still sends the text prefix (window title/cursor
+            // context): the builder falls back to a text-only message when
+            // the context carries no image.
             messages.push(Self::build_turn_user_message(
                 user_text,
-                screen_ok,
+                screen.as_ref(),
                 _iter == 0,
             ));
             messages.extend(turn_msgs.iter().cloned());

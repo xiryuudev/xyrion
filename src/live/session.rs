@@ -250,6 +250,52 @@ impl LiveSession {
         self.send_json(&payload)
     }
 
+    /// Send a text turn with an image part first (image, then text).
+    ///
+    /// Shape probed against the real API: a single user turn whose parts are
+    /// `[inlineData, text]` with `turnComplete: true` — the model sees the
+    /// image as context for the text. Used for the automatic turn-start
+    /// screenshot on typed Live turns.
+    pub fn send_text_with_image(
+        &mut self,
+        text: &str,
+        mime_type: &str,
+        image_data: &[u8],
+    ) -> Result<(), String> {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(image_data);
+        let payload = json!({
+            "clientContent": {
+                "turns": [{"role": "user", "parts": [
+                    {"inlineData": {"mimeType": mime_type, "data": encoded}},
+                    {"text": text},
+                ]}],
+                "turnComplete": true,
+            }
+        });
+        self.send_json(&payload)
+    }
+
+    /// Send an image as an incremental (non-completing) user turn.
+    ///
+    /// `turnComplete: false` keeps the turn open so audio streamed afterwards
+    /// (or already streaming) belongs to the same turn; probed against the
+    /// real API, the model answers questions about the image over voice.
+    /// Used for the automatic turn-start screenshot on voice Live turns.
+    pub fn send_image_turn(&mut self, mime_type: &str, image_data: &[u8]) -> Result<(), String> {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(image_data);
+        let payload = json!({
+            "clientContent": {
+                "turns": [{"role": "user", "parts": [
+                    {"inlineData": {"mimeType": mime_type, "data": encoded}},
+                ]}],
+                "turnComplete": false,
+            }
+        });
+        self.send_json(&payload)
+    }
+
     /// Send history/seed turns: role must be `"user"` or `"model"`.
     ///
     /// The caller sends this message once, before the first live turn.
@@ -1236,6 +1282,65 @@ mod tests {
             content["clientContent"]["turns"][0]["parts"][0]["text"],
             "Halo Xyrion"
         );
+
+        session.close();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn send_text_with_image_puts_image_first_and_completes() {
+        use base64::Engine as _;
+        let (tx, rx): FramePairTx = mpsc::channel();
+        let (port, server) = spawn_server(move |mut ws| {
+            let setup = ack_setup(&mut ws);
+            let content = next_frame(&mut ws);
+            tx.send((setup, content)).unwrap();
+            drain_to_close(&mut ws);
+        });
+
+        let png = [0x89u8, b'P', b'N', b'G', 1, 2, 3];
+        let mut session = LiveSession::connect(mock_config(port)).expect("connect");
+        session
+            .send_text_with_image("Apa ini?", "image/png", &png)
+            .expect("send text with image");
+        let (_, content) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("content frame");
+
+        assert_eq!(content["clientContent"]["turnComplete"], true);
+        let parts = &content["clientContent"]["turns"][0]["parts"];
+        assert_eq!(parts[0]["inlineData"]["mimeType"], "image/png");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(parts[0]["inlineData"]["data"].as_str().expect("b64 data"))
+            .expect("decode");
+        assert_eq!(decoded, png.to_vec());
+        assert_eq!(parts[1]["text"], "Apa ini?");
+
+        session.close();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn send_image_turn_does_not_complete_the_turn() {
+        let (tx, rx): FramePairTx = mpsc::channel();
+        let (port, server) = spawn_server(move |mut ws| {
+            let setup = ack_setup(&mut ws);
+            let content = next_frame(&mut ws);
+            tx.send((setup, content)).unwrap();
+            drain_to_close(&mut ws);
+        });
+
+        let mut session = LiveSession::connect(mock_config(port)).expect("connect");
+        session
+            .send_image_turn("image/jpeg", &[9, 8, 7])
+            .expect("send image turn");
+        let (_, content) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("content frame");
+
+        assert_eq!(content["clientContent"]["turnComplete"], false);
+        let parts = &content["clientContent"]["turns"][0]["parts"];
+        assert_eq!(parts[0]["inlineData"]["mimeType"], "image/jpeg");
 
         session.close();
         server.join().unwrap();

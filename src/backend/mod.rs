@@ -151,6 +151,10 @@ pub(crate) struct Worker {
     pub(crate) paths: AppPaths,
     /// v0.15 Gemini Live conversational brain (lazily created, kept warm).
     pub(crate) live: Option<crate::live::LiveHandle>,
+    /// True once the current Live turn's automatic screenshot was queued to
+    /// the engine (set by the capture thread on the voice path). Reset at
+    /// every Live turn start; read into the turn log when the turn ends.
+    pub(crate) live_shot_sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) rx: Receiver<BackendMsg>,
     pub(crate) pending: VecDeque<BackendMsg>,
     pub(crate) db: Database,

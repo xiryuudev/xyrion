@@ -59,6 +59,16 @@ pub enum LiveCmd {
     AudioEnd,
     /// A typed chat turn.
     TextTurn(String),
+    /// A typed chat turn with a screenshot part first (image, then text).
+    TextTurnImage {
+        text: String,
+        mime: String,
+        data: Vec<u8>,
+    },
+    /// An incremental image-only turn (voice turns: the automatic turn-start
+    /// screenshot, sent without completing the turn so streamed audio stays
+    /// part of the same turn).
+    Image { mime: String, data: Vec<u8> },
     /// Result of a tool the model asked for.
     ToolResponse(Vec<ToolReply>),
     /// Barge-in / Stop: stop audio and drop the rest of this turn.
@@ -264,6 +274,28 @@ impl LiveHandle {
 
     pub fn text_turn(&mut self, text: &str) -> Result<(), String> {
         self.send(LiveCmd::TextTurn(text.to_string()))
+    }
+
+    /// Typed turn carrying a screenshot (image part first, then the text).
+    pub fn text_turn_with_image(
+        &mut self,
+        text: &str,
+        mime: &str,
+        data: &[u8],
+    ) -> Result<(), String> {
+        self.send(LiveCmd::TextTurnImage {
+            text: text.to_string(),
+            mime: mime.to_string(),
+            data: data.to_vec(),
+        })
+    }
+
+    /// Incremental image-only turn (turn-start screenshot during a voice turn).
+    pub fn send_image(&mut self, mime: &str, data: &[u8]) -> Result<(), String> {
+        self.send(LiveCmd::Image {
+            mime: mime.to_string(),
+            data: data.to_vec(),
+        })
     }
 
     pub fn tool_response(&mut self, replies: Vec<ToolReply>) -> Result<(), String> {
@@ -537,6 +569,37 @@ impl Engine {
                 self.ensure_session()?;
                 if let Some(session) = self.session.as_mut() {
                     session.send_text(&text)?;
+                }
+                Ok(())
+            }
+            LiveCmd::TextTurnImage { text, mime, data } => {
+                self.turn_text.clear();
+                self.turn_user_text = text.clone();
+                self.turn_active = true;
+                self.tool_pending = false;
+                self.awaiting_answer = false;
+                self.tool_phase_end_seen = false;
+                self.empty_answer_since = None;
+                self.saw_tool_call = false;
+                self.phase_had_content = false;
+                self.pending_phase_end = None;
+                self.audio_failed = false;
+                self.pending_tool_since = None;
+                self.speaker = Some(LiveSpeaker::new(&self.shared));
+                self.last_activity = Instant::now();
+                self.ensure_session()?;
+                if let Some(session) = self.session.as_mut() {
+                    session.send_text_with_image(&text, &mime, &data)?;
+                }
+                Ok(())
+            }
+            LiveCmd::Image { mime, data } => {
+                // Incremental context for the current voice turn (or a warm
+                // session): never completes the turn, never disturbs phase
+                // state — the audio that follows answers in its context.
+                if let Some(session) = self.session.as_mut() {
+                    session.send_image_turn(&mime, &data)?;
+                    self.last_activity = Instant::now();
                 }
                 Ok(())
             }
@@ -1101,6 +1164,83 @@ mod tests {
             Some("Catatan beli kopi sudah dibuat."),
             "turnComplete fase tool setelah toolResponse tidak boleh mengakhiri turn"
         );
+    }
+
+    /// Typed turn-start screenshot: the image part must arrive before the
+    /// text part in the same completed clientContent turn.
+    #[test]
+    fn text_turn_with_image_sends_image_part_first() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let _env_guard = LIVE_WS_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let port = listener.local_addr().expect("addr").port();
+        let (tx, rx) = mpsc::channel::<serde_json::Value>();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut ws = tungstenite::accept(stream).expect("handshake");
+            let setup = mock_read_json(&mut ws);
+            assert!(setup.get("setup").is_some(), "frame pertama harus setup");
+            mock_send(&mut ws, r#"{"setupComplete":{}}"#);
+            let frame = mock_read_json(&mut ws);
+            let _ = tx.send(frame);
+            mock_send(
+                &mut ws,
+                r#"{"serverContent":{"outputTranscription":{"text":"Itu warna merah."}}}"#,
+            );
+            mock_send(&mut ws, r#"{"serverContent":{"turnComplete":true}}"#);
+            for _ in 0..100 {
+                if ws.read().is_err() {
+                    break;
+                }
+            }
+        });
+
+        std::env::set_var("XYRION_LIVE_WS_URL", format!("ws://127.0.0.1:{port}"));
+        let cfg = crate::config::Config::default();
+        let shared = crate::state::new_shared(cfg.clone());
+        let live_cfg = crate::config::LiveConfig {
+            enabled: true,
+            api_key: "test-key".into(),
+            ..Default::default()
+        };
+        let spawn = LiveHandle::spawn(
+            shared,
+            live_cfg,
+            cfg.voice.clone(),
+            "Kamu Xyrion.".into(),
+            Vec::new(),
+            Vec::new(),
+            Duration::from_secs(5),
+        );
+        std::env::remove_var("XYRION_LIVE_WS_URL");
+        let mut handle = spawn.expect("spawn engine");
+        handle
+            .text_turn_with_image("Warna apa ini?", "image/png", &[1, 2, 3, 4])
+            .expect("text turn with image");
+
+        let frame = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("clientContent frame");
+        let parts = &frame["clientContent"]["turns"][0]["parts"];
+        assert_eq!(parts[0]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[1]["text"], "Warna apa ini?");
+        assert_eq!(frame["clientContent"]["turnComplete"], true);
+
+        let start = Instant::now();
+        let mut done: Option<String> = None;
+        while start.elapsed() < Duration::from_secs(5) {
+            if let Some(LiveEvent::TurnDone { text, .. }) =
+                handle.next_event(Duration::from_millis(100))
+            {
+                done = Some(text);
+                break;
+            }
+        }
+        assert_eq!(done.as_deref(), Some("Itu warna merah."));
+        drop(handle);
+        let _ = server.join();
     }
 
     // ── Multi-round narration must be ONE turn (looping regression) ───────
