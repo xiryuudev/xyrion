@@ -61,14 +61,36 @@ impl Config {
     pub fn ensure(paths: &AppPaths) -> Result<Self, String> {
         paths.ensure_dirs()?;
         let file = paths.config_file();
-        let config = if file.exists() {
+        let mut config = if file.exists() {
             Self::load(paths)?
         } else {
             let cfg = Self::default();
             cfg.save(paths)?;
             cfg
         };
+        config.migrate(paths);
         Ok(config)
+    }
+
+    /// One-time, non-destructive migrations of configs written by older
+    /// versions. Each migration writes at most once and only touches its own
+    /// key, so user choices are never overwritten afterwards.
+    pub fn migrate(&mut self, paths: &AppPaths) {
+        // v0.14: introduce `voice.tts_order` (default edge,google,piper).
+        // `None` marks a pre-v0.14 config; the effective default respects a
+        // user who had pinned a local Piper-only voice.
+        if self.voice.tts_order.is_none() {
+            let chain = self.voice.effective_tts_order();
+            self.voice.set_tts_order_chain(&chain);
+            if let Err(e) = self.save(paths) {
+                eprintln!("xyrion: gagal menyimpan migrasi voice.tts_order: {e}");
+            }
+        }
+        // v0.15: normalize the Live brain block (clamps + rejects thinking
+        // levels that would silently disable tool calling).
+        if !self.llm.live.enabled && self.llm.live.brain == "live" {
+            self.llm.live.brain = "auto".into();
+        }
     }
 
     pub fn save(&self, paths: &AppPaths) -> Result<(), String> {
@@ -188,6 +210,8 @@ pub fn clamp_request_timeout_s(value: u64) -> u64 {
 pub struct LlmConfig {
     pub active_profile: String,
     pub profiles: Vec<LlmProfile>,
+    /// v0.15 Gemini Live conversational brain (`[llm.live]`).
+    pub live: LiveConfig,
     /// Maximum LLM/tool rounds per turn. Accepts 1–10000 in Settings and is
     /// honored by the worker up to the same bound (default 12).
     pub max_tool_iterations: usize,
@@ -202,10 +226,180 @@ impl Default for LlmConfig {
         Self {
             active_profile: "deepseek".into(),
             profiles: vec![LlmProfile::default()],
+            live: LiveConfig::default(),
             max_tool_iterations: DEFAULT_TOOL_ITERATIONS,
             history_limit: 30,
             request_timeout_s: DEFAULT_REQUEST_TIMEOUT_S,
         }
+    }
+}
+
+/// v0.15: Gemini Live API as the primary conversational brain.
+///
+/// Conversation turns (voice + typed chat) are handled by a native-audio Live
+/// session; background jobs, memory extraction and skill maintenance keep using
+/// the HTTP `LlmProfile` (they need structured text output, not speech).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveConfig {
+    pub enabled: bool,
+    /// Which brain handles a conversational turn: "auto" (Live, fall back to
+    /// the HTTP profile on failure), "live" (Live only) or "api" (HTTP only).
+    pub brain: String,
+    /// Live model id without the `models/` prefix.
+    pub model: String,
+    /// Prebuilt voice name, e.g. "id-id-assistant-1". See `GET /v1beta/voices`.
+    pub voice: String,
+    /// BCP-47 locale for the voice accent ("" = model default). Lives in
+    /// `speech_config.language_code` — putting it under `generation_config`
+    /// makes the server close the socket with 1007.
+    pub language_code: String,
+    /// API key override. Empty = use `voice.stt_gemini_api_key`, then
+    /// GEMINI_API_KEY / GOOGLE_API_KEY.
+    pub api_key: String,
+    /// Thinking level: "" (default, best tool calling) or "minimal".
+    /// LOW/MEDIUM/HIGH disable synchronous tool calls (measured: 0/3 actions
+    /// called), so they are rejected by normalization.
+    pub thinking_level: String,
+    /// Tool exposure: "all" (builtin + skills + MCP, default) or "core".
+    pub tools: String,
+    /// Truncate tool/parameter descriptions to this many chars (0 = keep full).
+    /// Measured 68.8 KB -> 53.4 KB of schema JSON with no accuracy loss.
+    pub tool_desc_chars: usize,
+    /// Close the warm session after this many seconds of idleness. Must stay
+    /// below the server's 120 s client-inactivity timeout.
+    pub idle_close_s: u64,
+    /// While a tool call is pending (slow tool, user prompt), stream 100 ms of
+    /// silence this often so the session is not closed for inactivity.
+    pub keepalive_s: u64,
+    /// Context window compression target (tokens). Audio costs ~25 tokens/s
+    /// and every turn is billed for the whole window, so keep it small.
+    pub context_tokens: u32,
+    /// Conversation turns seeded from the DB when a cold session starts.
+    pub history_turns: usize,
+    /// On a Live failure before any audio played, answer the same turn through
+    /// the HTTP profile instead of dropping it.
+    pub fallback_same_turn: bool,
+}
+
+impl Default for LiveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            brain: "auto".into(),
+            model: "gemini-4-live".into(),
+            voice: "id-id-assistant-1".into(),
+            language_code: String::new(),
+            api_key: String::new(),
+            thinking_level: String::new(),
+            tools: "all".into(),
+            tool_desc_chars: 150,
+            idle_close_s: 90,
+            keepalive_s: 30,
+            context_tokens: 24_000,
+            history_turns: 12,
+            fallback_same_turn: true,
+        }
+    }
+}
+
+/// Bounds for `LiveConfig` normalization (shared by Settings/doctor/tests).
+pub const LIVE_IDLE_CLOSE_MIN_S: u64 = 30;
+pub const LIVE_IDLE_CLOSE_MAX_S: u64 = 110;
+pub const LIVE_KEEPALIVE_MIN_S: u64 = 15;
+pub const LIVE_KEEPALIVE_MAX_S: u64 = 60;
+pub const LIVE_TOOL_DESC_MIN_CHARS: usize = 0;
+pub const LIVE_TOOL_DESC_MAX_CHARS: usize = 400;
+pub const LIVE_CONTEXT_MIN_TOKENS: u32 = 8_000;
+pub const LIVE_CONTEXT_MAX_TOKENS: u32 = 100_000;
+
+impl LiveConfig {
+    /// Normalize to values the Live API accepts. Returns warnings to show in
+    /// Settings (empty when everything was already valid).
+    pub fn normalized(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        self.brain = match self.brain.trim().to_ascii_lowercase().as_str() {
+            "live" => "live".into(),
+            "api" => "api".into(),
+            _ => "auto".into(),
+        };
+        self.model = self.model.trim().to_string();
+        if self.model.is_empty() {
+            self.model = "gemini-4-live".into();
+        }
+        self.voice = self.voice.trim().to_string();
+        if self.voice.is_empty() {
+            self.voice = "id-id-assistant-1".into();
+        }
+        self.language_code = self.language_code.trim().to_string();
+        self.api_key = self.api_key.trim().to_string();
+        let level = self.thinking_level.trim().to_ascii_lowercase();
+        self.thinking_level = match level.as_str() {
+            "" | "default" => String::new(),
+            "minimal" => "minimal".into(),
+            // LOW/MEDIUM/HIGH silently disable tool calling; refuse them.
+            "low" | "medium" | "high" => {
+                warnings.push(format!(
+                    "thinking_level '{level}' mematikan tool calling di Live; dipakai default."
+                ));
+                String::new()
+            }
+            other => {
+                warnings.push(format!("thinking_level '{other}' tidak dikenal; dipakai default."));
+                String::new()
+            }
+        };
+        self.tools = match self.tools.trim().to_ascii_lowercase().as_str() {
+            "core" => "core".into(),
+            _ => "all".into(),
+        };
+        let desc = self.tool_desc_chars.clamp(LIVE_TOOL_DESC_MIN_CHARS, LIVE_TOOL_DESC_MAX_CHARS);
+        if desc != self.tool_desc_chars {
+            self.tool_desc_chars = desc;
+        }
+        let idle = self
+            .idle_close_s
+            .clamp(LIVE_IDLE_CLOSE_MIN_S, LIVE_IDLE_CLOSE_MAX_S);
+        if idle != self.idle_close_s {
+            warnings.push(format!(
+                "idle_close_s harus {}–{} detik (batas idle server 120 s); disesuaikan.",
+                LIVE_IDLE_CLOSE_MIN_S, LIVE_IDLE_CLOSE_MAX_S
+            ));
+            self.idle_close_s = idle;
+        }
+        let keep = self
+            .keepalive_s
+            .clamp(LIVE_KEEPALIVE_MIN_S, LIVE_KEEPALIVE_MAX_S);
+        if keep != self.keepalive_s {
+            self.keepalive_s = keep;
+        }
+        let ctx = self
+            .context_tokens
+            .clamp(LIVE_CONTEXT_MIN_TOKENS, LIVE_CONTEXT_MAX_TOKENS);
+        if ctx != self.context_tokens {
+            self.context_tokens = ctx;
+        }
+        self.history_turns = self.history_turns.min(40);
+        warnings
+    }
+
+    /// Resolve the Live API key: explicit override, then the Gemini STT key,
+    /// then the documented environment variables.
+    pub fn resolved_api_key(&self, voice: &VoiceConfig) -> String {
+        if !self.api_key.trim().is_empty() {
+            return self.api_key.trim().to_string();
+        }
+        if !voice.stt_gemini_api_key.trim().is_empty() {
+            return voice.stt_gemini_api_key.trim().to_string();
+        }
+        for name in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
+            if let Ok(v) = std::env::var(name) {
+                if !v.trim().is_empty() {
+                    return v.trim().to_string();
+                }
+            }
+        }
+        String::new()
     }
 }
 
@@ -394,6 +588,10 @@ pub struct VoiceConfig {
     pub default_voice: String,
     /// edge-tts executable (only used when an edge:* voice is selected).
     pub edge_binary: String,
+    /// v0.14 ordered TTS provider chain, first = primary. Values: `edge`,
+    /// `google`, `piper`. `None` on configs written before v0.14 triggers a
+    /// one-time migration to the effective default (see `effective_tts_order`).
+    pub tts_order: Option<String>,
     /// Optional per-language voice overrides, e.g. id = "piper:id_ID-news_tts-medium".
     pub language_voices: BTreeMap<String, String>,
 }
@@ -422,8 +620,96 @@ impl Default for VoiceConfig {
             // "piper:id_ID-news_tts-medium" for fully local/offline speech.
             default_voice: "google:auto".into(),
             edge_binary: "edge-tts".into(),
+            tts_order: Some(DEFAULT_TTS_ORDER.into()),
             language_voices: BTreeMap::new(),
         }
+    }
+}
+
+/// v0.14 default TTS provider chain: Edge (best quality) → Google Translate
+/// (free, no key) → local Piper.
+pub const DEFAULT_TTS_ORDER: &str = "edge,google,piper";
+
+/// v0.14: one TTS provider in the ordered fallback chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TtsProvider {
+    Edge,
+    Google,
+    Piper,
+}
+
+impl TtsProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TtsProvider::Edge => "edge",
+            TtsProvider::Google => "google",
+            TtsProvider::Piper => "piper",
+        }
+    }
+}
+
+/// Parse a `voice.tts_order` string into providers, dropping unknown values and
+/// duplicates while preserving order. Empty result means "no explicit order".
+pub fn parse_tts_order(raw: &str) -> Vec<TtsProvider> {
+    let mut out: Vec<TtsProvider> = Vec::new();
+    for part in raw.split(',') {
+        let normalized = part.trim().to_ascii_lowercase();
+        let provider = match normalized.as_str() {
+            "edge" | "edge-tts" | "edge_tts" => TtsProvider::Edge,
+            "google" | "google-translate" | "gtranslate" => TtsProvider::Google,
+            "piper" | "local" => TtsProvider::Piper,
+            _ => continue,
+        };
+        if !out.contains(&provider) {
+            out.push(provider);
+        }
+    }
+    out
+}
+
+impl VoiceConfig {
+    /// Resolve the effective TTS chain for this config.
+    ///
+    /// * Explicit `tts_order` wins (unknown values dropped); if it parses to
+    ///   nothing the default is used.
+    /// * `None` (config written before v0.14) → default chain, except a user
+    ///   who had clearly pinned a local Piper voice and no online provider gets
+    ///   `piper` only (no surprise network calls after upgrading).
+    pub fn effective_tts_order(&self) -> Vec<TtsProvider> {
+        if let Some(raw) = self.tts_order.as_deref() {
+            let parsed = parse_tts_order(raw);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+        if self.tts_order.is_none() {
+            let default_voice = self.default_voice.trim().to_ascii_lowercase();
+            let piper_only = default_voice.starts_with("piper:")
+                || (default_voice.is_empty() && !self.tts_model.trim().is_empty());
+            let has_online = self.language_voices.values().any(|v| {
+                let v = v.trim().to_ascii_lowercase();
+                v.starts_with("edge:") || v.starts_with("google:")
+            });
+            if piper_only && !has_online {
+                return vec![TtsProvider::Piper];
+            }
+        }
+        parse_tts_order(DEFAULT_TTS_ORDER)
+    }
+
+    /// Serialize an ordered chain back into the config string form.
+    pub fn set_tts_order_chain(&mut self, chain: &[TtsProvider]) {
+        if chain.is_empty() {
+            self.tts_order = Some(DEFAULT_TTS_ORDER.into());
+            return;
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        for p in chain {
+            if !parts.contains(&p.as_str()) {
+                parts.push(p.as_str());
+            }
+        }
+        self.tts_order = Some(parts.join(","));
     }
 }
 

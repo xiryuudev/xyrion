@@ -98,6 +98,36 @@ fn store_shared(shared: &Shared) {
     }
 }
 
+/// The app-wide `Shared` handle registered during overlay boot, if any.
+///
+/// Used by helpers (e.g. markdown copy feedback) that only have an `egui::Ui`
+/// but still need to push a toast.
+pub fn global_shared() -> Option<Shared> {
+    shared_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+/// Push a toast using the globally registered `Shared` (no-op before boot).
+pub fn toast_global(text: impl Into<String>, error: bool) {
+    let text = text.into();
+    if let Some(shared) = global_shared() {
+        crate::state::with_shared(&shared, |s| s.toast(text, error));
+    }
+}
+
+/// Translate a UI string using the language from the globally registered
+/// config (English when the app has not booted yet).
+pub fn t_global(key: &str) -> &'static str {
+    let lang = global_shared()
+        .map(|shared| {
+            crate::state::with_shared(&shared, |s| crate::i18n::resolve(&s.config.ui.language))
+        })
+        .unwrap_or(crate::i18n::Lang::En);
+    crate::i18n::t(lang, key)
+}
+
 fn socket_path() -> PathBuf {
     let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
     PathBuf::from(runtime).join("xyrion-overlay.sock")

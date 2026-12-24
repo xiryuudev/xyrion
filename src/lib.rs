@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod backup;
+pub mod clipboard;
 pub mod config;
 pub mod cursor;
 pub mod db;

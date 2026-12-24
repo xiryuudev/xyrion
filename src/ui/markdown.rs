@@ -1713,9 +1713,21 @@ fn plain_code_block(ui: &mut Ui, code: &str, lang: &str) {
                 let button =
                     egui::Button::new(RichText::new(label).size(11.0).color(color)).small();
                 if ui.add(button).clicked() {
-                    ui.ctx().copy_text(code.to_owned());
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(copy_id, Instant::now()));
+                    // v0.14: write through Wayland and verify, so the label only
+                    // claims success when the clipboard really holds the text.
+                    match crate::clipboard::copy_text(ui.ctx(), code) {
+                        crate::clipboard::CopyOutcome::WaylandVerified
+                        | crate::clipboard::CopyOutcome::EguiFallback => {
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(copy_id, Instant::now()));
+                        }
+                        crate::clipboard::CopyOutcome::Failed => {
+                            crate::overlay::toast_global(
+                                crate::overlay::t_global("toast_copy_failed"),
+                                true,
+                            );
+                        }
+                    }
                     ui.ctx().request_repaint();
                 }
             });

@@ -1761,8 +1761,18 @@ impl MediaUi {
                             .clicked()
                         {
                             let target = self.open_target(item, key);
-                            ui.ctx().copy_text(target);
-                            sess.copied_at = Some(Instant::now());
+                            match crate::clipboard::copy_text(ui.ctx(), &target) {
+                                crate::clipboard::CopyOutcome::WaylandVerified
+                                | crate::clipboard::CopyOutcome::EguiFallback => {
+                                    sess.copied_at = Some(Instant::now());
+                                }
+                                crate::clipboard::CopyOutcome::Failed => {
+                                    crate::overlay::toast_global(
+                                        crate::overlay::t_global("toast_copy_failed"),
+                                        true,
+                                    );
+                                }
+                            }
                             ui.ctx().request_repaint_after(Duration::from_millis(1600));
                         }
                     });
