@@ -108,7 +108,7 @@ What that means in practice:
 - **Ordered TTS chain** `voice.tts_order` (default `edge,google,piper`) with a one-time migration that never overrides an explicit user choice; Settings → Voice has primary + fallback-order pickers.
 - Fixed `tampilkan.parameters.target` sitting outside `properties` — the Live API rejected the entire session over it, and the OpenAI-style API silently ignored the parameter.
 
-**Evidence:** `/tmp/xyrion-v015/EVIDENCE.md` + `plan-v0.15.md`; real-key probes: setup 0.9 s, first audio 687 ms (text turn) / 434 ms after utterance end (voice turn), `catatan` tool called correctly from spoken Indonesian and confirmed by voice, image round-trip through `toolResponse` verified.
+**Evidence:** `/tmp/xyrion-v015/EVIDENCE.md` (probes + implementation/verification), `/tmp/xyrion-v014/EVIDENCE.md`, `plan-v0.15.md`; tests 592 lib passed / 0 failed / 7 ignored + 5 migration tests, fmt & clippy clean. CI run `51527408147` success; nightly published `2026-12-24T06:36:05Z`, tarball SHA-256 `c4aecc5c9610df91…` verified and installed (`~/.local/bin/xyrion`). Real-key runs: setup 0.59–0.94 s, first audio 687 ms (text turn) / 434 ms after utterance end (voice turn), `catatan` tool called from spoken Indonesian and confirmed by voice, typed chat through the real app saved the Indonesian reply (after fixing the two-phase `turnComplete` bug), doctor: live key / live connection / live tool declarations / wayland clipboard all OK.
 
 ---
 
