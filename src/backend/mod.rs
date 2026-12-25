@@ -160,6 +160,10 @@ pub(crate) struct Worker {
     /// into the `live_turn` log record so tool behavior (e.g. overlay
     /// coordinates) is diagnosable after the fact.
     pub(crate) live_turn_tools: Vec<String>,
+    /// Remaining overlay-verification screenshots this Live turn (max 2):
+    /// after an estimated-coordinate overlay draw, a screenshot showing the
+    /// marker is attached to the tool response for one self-correction.
+    pub(crate) live_verify_left: u8,
     pub(crate) rx: Receiver<BackendMsg>,
     pub(crate) pending: VecDeque<BackendMsg>,
     pub(crate) db: Database,

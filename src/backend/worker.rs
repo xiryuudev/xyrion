@@ -566,6 +566,7 @@ impl Worker {
             live: None,
             live_shot_sent: Arc::new(AtomicBool::new(false)),
             live_turn_tools: Vec::new(),
+            live_verify_left: 2,
             turn_screen: serde_json::Value::Null,
             turn_reasoning_tokens: 0,
             turn_kind: "user",

@@ -193,6 +193,7 @@ impl Worker {
     ) -> Result<LiveTurnResult, LiveFailure> {
         self.ensure_live_session()?;
         self.live_turn_tools.clear();
+        self.live_verify_left = 2;
         self.live_shot_sent.store(false, Ordering::SeqCst);
         // Automatic turn-start screenshot for typed turns (synchronous: the
         // microphone is not involved, so capture latency cannot clip speech).
@@ -477,17 +478,59 @@ impl Worker {
                     images.push((sniff_image_mime(&bytes), bytes));
                 }
             }
+            // Verification loop for ESTIMATED-coordinate overlay draws
+            // (pointer/highlight without anchor): attach a screenshot that
+            // shows the marker itself, so the model can spot and correct a
+            // miss with relative offsets. Anchor/find draws are server-exact
+            // and skip this. Budget: 2 per turn.
+            let mut verify_note = "";
+            let overlay_action = call
+                .args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if outcome.ok
+                && call.name == "overlay"
+                && matches!(overlay_action, "pointer" | "highlight")
+                && call.args.get("anchor").is_none()
+                && self.live_verify_left > 0
+            {
+                self.live_verify_left -= 1;
+                let shot_path = crate::backend::tools::layar::screenshot_dir().join(format!(
+                    "verify-{}-{}.png",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                ));
+                // No overlay hide: the marker must be visible in the shot.
+                if crate::backend::tools::layar::capture_with(&shot_path, false, None, false)
+                    .is_ok()
+                {
+                    if let Ok(bytes) = std::fs::read(&shot_path) {
+                        let mime = sniff_image_mime(&bytes);
+                        images.insert(0, (mime, bytes));
+                        images.truncate(2);
+                        verify_note = " Screenshot verifikasi dilampirkan (marker overlay terlihat). Bila marker belum tepat pada target, panggil overlay lagi dengan koordinat terkoreksi relatif terhadap posisi marker sekarang. Bila sudah tepat, jawab selesai tanpa tool lain.";
+                    }
+                    let _ = std::fs::remove_file(&shot_path);
+                }
+            }
             if outcome.ok {
                 let note = outcome.summary.trim();
                 if !note.is_empty() {
                     notes.push(note.to_string());
                 }
             }
-            let result = if outcome.ok {
+            let mut result = if outcome.ok {
                 outcome.content.clone()
             } else {
                 format!("GAGAL: {}", outcome.content)
             };
+            if !verify_note.is_empty() {
+                result.push_str(verify_note);
+            }
             replies.push(ToolReply {
                 id: call.id.clone(),
                 name: call.name.clone(),

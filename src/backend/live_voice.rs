@@ -109,6 +109,7 @@ impl Worker {
     pub(crate) fn begin_live_voice_turn(&mut self) -> Result<(), LiveFailure> {
         self.ensure_live_session()?;
         self.live_turn_tools.clear();
+        self.live_verify_left = 2;
         self.live_shot_sent.store(false, Ordering::SeqCst);
         let cmd_tx = self.live.as_ref().map(|h| h.command_sender());
         if let Some(live) = self.live.as_mut() {

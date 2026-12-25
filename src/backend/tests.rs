@@ -4696,7 +4696,7 @@ fn live_prompt_has_no_json_contract_and_fits_voice() {
     let prompt = build_live_prompt(&cfg, &[], &[], &[]);
     let len = prompt.chars().count();
     assert!(len >= 800, "prompt terlalu pendek: {len} karakter");
-    assert!(len <= 3_400, "prompt terlalu panjang: {len} karakter");
+    assert!(len <= 3_600, "prompt terlalu panjang: {len} karakter");
 
     // Kontrak JSON jawaban final milik jalur HTTP tidak boleh ikut: model akan
     // membacakan JSON-nya dengan suara.

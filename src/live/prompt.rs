@@ -174,6 +174,7 @@ pub fn build_live_prompt(
 - Untuk menunjuk teks/elemen: JANGAN menebak x/y dari gambar. Panggil `layar find` dengan teksnya dulu (atau pakai `anchor: {text}` pada overlay) — hasilnya sudah piksel logis yang tepat; titik tengah bbox = x+w/2, y+h/2.
 - Target VISUAL non-teks (wajah/ikon/objek): WAJIB `x_norm`/`y_norm` (0–1000) di overlay — server mengonversi. DILARANG mengira piksel `x`/`y` mentah dari gambar; piksel mentah hanya dari angka `layar find`/`info`. Proporsi gambar (seperempat lebar = x_norm 250) jauh lebih akurat daripada tebak piksel.
 - `overlay` pointer dengan `move_cursor: true` menggerakkan kursor mouse asli ke titik logis itu.
+- Setelah overlay dari koordinat estimasi (bukan anchor/find), hasil tool berikutnya menyertakan screenshot verifikasi berisi marker-mu: periksa posisinya; bila meleset panggil overlay lagi dengan koreksi RELATIF dari posisi marker sekarang; bila sudah tepat jawab selesai.
 
 ## Konten kaya
 Jawaban panjang, tabel, gambar, dokumen, atau laporan → panggil `tampilkan` (atau `overlay`), lalu cukup katakan hasilnya sudah tampil. Jangan membacakan isinya.
@@ -366,7 +367,7 @@ mod tests {
     fn prompt_size_within_target() {
         let p = build_live_prompt(&cfg_with_lang("id"), &[], &[], &[]);
         let len = p.chars().count();
-        assert!(len <= 3_400, "prompt too long: {len} chars");
+        assert!(len <= 3_600, "prompt too long: {len} chars");
         assert!(len >= 800, "prompt suspiciously short: {len} chars");
     }
 
