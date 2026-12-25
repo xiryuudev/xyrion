@@ -67,6 +67,18 @@ fn resolve_point(args: &Value) -> Result<(f32, f32, Option<[f32; 4]>, Option<Str
     if let Some(anchor) = args.get("anchor").filter(|a| a.is_object()) {
         return layar::resolve_anchor(anchor);
     }
+    // Normalized coordinates (0-1000 of the logical screen): vision models
+    // estimate proportions far better than absolute pixels; the server
+    // multiplies by the logical size. Explicit x/y win when both are given.
+    if let (Some(xn), Some(yn)) = (f_arg(args, "x_norm"), f_arg(args, "y_norm")) {
+        let info = layar::screen_info()
+            .map_err(|e| format!("x_norm/y_norm butuh ukuran layar logis: {e}"))?;
+        let lw = info.logical[0].max(1) as f32;
+        let lh = info.logical[1].max(1) as f32;
+        let x = (xn.clamp(0.0, 1000.0) / 1000.0 * lw).min(lw - 1.0).max(0.0);
+        let y = (yn.clamp(0.0, 1000.0) / 1000.0 * lh).min(lh - 1.0).max(0.0);
+        return Ok((x, y, None, None));
+    }
     let x = f_arg(args, "x");
     let y = f_arg(args, "y");
     match (x, y) {
@@ -88,7 +100,7 @@ fn resolve_point(args: &Value) -> Result<(f32, f32, Option<[f32; 4]>, Option<Str
             Ok((x, y, rect, None))
         }
         _ => Err(
-            "butuh 'anchor' ({text}/{region}/{window}) atau koordinat 'x' + 'y' (piksel logis)."
+            "butuh 'anchor' ({text}/{region}/{window}), koordinat 'x' + 'y' (piksel logis), atau 'x_norm' + 'y_norm' (0-1000, dikonversi server)."
                 .into(),
         ),
     }

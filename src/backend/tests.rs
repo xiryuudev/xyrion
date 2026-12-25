@@ -4402,6 +4402,7 @@ fn screen_context_user_message_attaches_image_on_first_request_only() {
         used_ocr: false,
         capture_ms: 42,
         error: None,
+        ..Default::default()
     };
     let first = Worker::build_turn_user_message("buka chat Hafiz Simpati", Some(&ctx), true);
     let text_part = first
@@ -4695,7 +4696,7 @@ fn live_prompt_has_no_json_contract_and_fits_voice() {
     let prompt = build_live_prompt(&cfg, &[], &[], &[]);
     let len = prompt.chars().count();
     assert!(len >= 800, "prompt terlalu pendek: {len} karakter");
-    assert!(len <= 3_000, "prompt terlalu panjang: {len} karakter");
+    assert!(len <= 3_400, "prompt terlalu panjang: {len} karakter");
 
     // Kontrak JSON jawaban final milik jalur HTTP tidak boleh ikut: model akan
     // membacakan JSON-nya dengan suara.
@@ -4879,14 +4880,17 @@ fn live_config_normalization_guards() {
     assert_eq!(live.brain, "auto");
     assert_eq!(live.tools, "all");
 
-    // Deskripsi tool dibatasi 400 karakter; context window minimal 8000 token.
+    // Deskripsi tool dibatasi LIVE_TOOL_DESC_MAX_CHARS; context window minimal 8000 token.
     let mut live = LiveConfig {
         tool_desc_chars: 9_999,
         context_tokens: 1,
         ..LiveConfig::default()
     };
     live.normalized();
-    assert_eq!(live.tool_desc_chars, 400);
+    assert_eq!(
+        live.tool_desc_chars,
+        crate::config::LIVE_TOOL_DESC_MAX_CHARS
+    );
     assert_eq!(live.context_tokens, 8_000);
 
     // Batas atas context tetap dipertahankan bila sudah valid.

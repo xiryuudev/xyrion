@@ -293,7 +293,10 @@ impl Default for LiveConfig {
             api_key: String::new(),
             thinking_level: String::new(),
             tools: "all".into(),
-            tool_desc_chars: 150,
+            // 600 (was 150): at 150 chars the layar/overlay descriptions lost
+            // their anchor/find/move_cursor semantics entirely, and the Live
+            // model guessed raw coordinates. Token cost stays modest.
+            tool_desc_chars: 600,
             idle_close_s: 90,
             keepalive_s: 30,
             context_tokens: 24_000,
@@ -309,7 +312,7 @@ pub const LIVE_IDLE_CLOSE_MAX_S: u64 = 110;
 pub const LIVE_KEEPALIVE_MIN_S: u64 = 15;
 pub const LIVE_KEEPALIVE_MAX_S: u64 = 60;
 pub const LIVE_TOOL_DESC_MIN_CHARS: usize = 0;
-pub const LIVE_TOOL_DESC_MAX_CHARS: usize = 400;
+pub const LIVE_TOOL_DESC_MAX_CHARS: usize = 2000;
 pub const LIVE_CONTEXT_MIN_TOKENS: u32 = 8_000;
 pub const LIVE_CONTEXT_MAX_TOKENS: u32 = 100_000;
 
@@ -355,6 +358,12 @@ impl LiveConfig {
             "core" => "core".into(),
             _ => "all".into(),
         };
+        // Configs persisted by the v0.15 migration carry the old 150 default;
+        // bump that exact legacy value once. (No settings UI exposes this
+        // knob, so 150 can only be the old default, never a deliberate pick.)
+        if self.tool_desc_chars == 150 {
+            self.tool_desc_chars = 600;
+        }
         let desc = self
             .tool_desc_chars
             .clamp(LIVE_TOOL_DESC_MIN_CHARS, LIVE_TOOL_DESC_MAX_CHARS);

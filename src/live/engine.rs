@@ -68,7 +68,13 @@ pub enum LiveCmd {
     /// An incremental image-only turn (voice turns: the automatic turn-start
     /// screenshot, sent without completing the turn so streamed audio stays
     /// part of the same turn).
-    Image { mime: String, data: Vec<u8> },
+    Image {
+        mime: String,
+        data: Vec<u8>,
+        /// Optional screen-context text part (dimensions/window/cursor)
+        /// riding with the image in the same incremental turn.
+        caption: Option<String>,
+    },
     /// Result of a tool the model asked for.
     ToolResponse(Vec<ToolReply>),
     /// Barge-in / Stop: stop audio and drop the rest of this turn.
@@ -177,6 +183,7 @@ impl LiveHandle {
                     alive: setup_alive,
                     evt_tx,
                     turn_text: String::new(),
+                    phase_text: String::new(),
                     turn_user_text: String::new(),
                     turn_active: false,
                     tool_pending: false,
@@ -291,10 +298,16 @@ impl LiveHandle {
     }
 
     /// Incremental image-only turn (turn-start screenshot during a voice turn).
-    pub fn send_image(&mut self, mime: &str, data: &[u8]) -> Result<(), String> {
+    pub fn send_image(
+        &mut self,
+        mime: &str,
+        data: &[u8],
+        caption: Option<&str>,
+    ) -> Result<(), String> {
         self.send(LiveCmd::Image {
             mime: mime.to_string(),
             data: data.to_vec(),
+            caption: caption.map(str::to_string),
         })
     }
 
@@ -369,6 +382,12 @@ struct Engine {
     alive: Arc<AtomicBool>,
     evt_tx: Sender<LiveEvent>,
     turn_text: String,
+    /// Transcript of the CURRENT phase only (since the last tool call).
+    /// Narration spoken between tool rounds lands here too, but a tool call
+    /// clears it: the chat reply is the final phase's words, not every
+    /// per-round confirmation concatenated (the repetition complaint).
+    /// `turn_text` keeps the whole-turn accumulation for interim display.
+    phase_text: String,
     turn_user_text: String,
     turn_active: bool,
     /// A `toolCall` was received and its `toolResponse` has not been sent yet.
@@ -418,6 +437,61 @@ struct Engine {
     last_activity: Instant,
     connects: u32,
     reconnects: u32,
+}
+
+/// Append a transcript chunk, inserting a space at chunk boundaries that
+/// would otherwise glue sentences together (".Tautan").
+
+/// Collapse exact-duplicate consecutive sentences in the final chat text
+/// (the model sometimes speaks the same confirmation twice inside one
+/// generation) and normalize spaceless joins ("...overlay.Menu...") to a
+/// single space. A '.' only counts as a sentence boundary when followed by
+/// whitespace, end-of-text, or an uppercase letter, so decimals survive.
+fn dedupe_sentences(text: &str) -> String {
+    let mut sentences: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        cur.push(c);
+        if c == '.' {
+            let next = chars.get(i + 1);
+            let boundary = match next {
+                None => true,
+                Some(n) => n.is_whitespace() || n.is_uppercase(),
+            };
+            if boundary {
+                sentences.push(std::mem::take(&mut cur));
+            }
+        }
+    }
+    if !cur.trim().is_empty() {
+        sentences.push(cur);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for sent in sentences {
+        let trimmed = sent.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let dup = out
+            .last()
+            .map(|prev: &String| prev.trim().eq_ignore_ascii_case(trimmed))
+            .unwrap_or(false);
+        if !dup {
+            out.push(trimmed.to_string());
+        }
+    }
+    out.join(" ")
+}
+
+fn push_spaced(buf: &mut String, chunk: &str) {
+    if !buf.is_empty()
+        && !buf.ends_with(|c: char| c.is_whitespace())
+        && !chunk.starts_with(|c: char| c.is_whitespace())
+    {
+        buf.push(' ');
+    }
+    buf.push_str(chunk);
 }
 
 impl Engine {
@@ -520,6 +594,7 @@ impl Engine {
                 self.heard_audio = heard_audio;
                 self.first_audio_ms = first_audio_ms;
                 self.turn_text.clear();
+                self.phase_text.clear();
                 self.turn_user_text.clear();
                 self.turn_active = true;
                 self.tool_pending = false;
@@ -553,6 +628,7 @@ impl Engine {
             }
             LiveCmd::TextTurn(text) => {
                 self.turn_text.clear();
+                self.phase_text.clear();
                 self.turn_user_text = text.clone();
                 self.turn_active = true;
                 self.tool_pending = false;
@@ -574,6 +650,7 @@ impl Engine {
             }
             LiveCmd::TextTurnImage { text, mime, data } => {
                 self.turn_text.clear();
+                self.phase_text.clear();
                 self.turn_user_text = text.clone();
                 self.turn_active = true;
                 self.tool_pending = false;
@@ -593,12 +670,16 @@ impl Engine {
                 }
                 Ok(())
             }
-            LiveCmd::Image { mime, data } => {
+            LiveCmd::Image {
+                mime,
+                data,
+                caption,
+            } => {
                 // Incremental context for the current voice turn (or a warm
                 // session): never completes the turn, never disturbs phase
                 // state — the audio that follows answers in its context.
                 if let Some(session) = self.session.as_mut() {
-                    session.send_image_turn(&mime, &data)?;
+                    session.send_image_turn(&mime, &data, caption.as_deref())?;
                     self.last_activity = Instant::now();
                 }
                 Ok(())
@@ -725,7 +806,8 @@ impl Engine {
                     self.emit(LiveEvent::UserTranscript(text));
                 }
                 LiveMessage::AssistantText(text) => {
-                    self.turn_text.push_str(&text);
+                    push_spaced(&mut self.turn_text, &text);
+                    push_spaced(&mut self.phase_text, &text);
                     self.content_arrived();
                     self.last_activity = Instant::now();
                     self.emit(LiveEvent::AssistantText(text));
@@ -764,6 +846,9 @@ impl Engine {
                     }
                 }
                 LiveMessage::ToolCalls(calls) => {
+                    // What was spoken before this tool call was per-round
+                    // narration; the chat reply keeps only the final phase.
+                    self.phase_text.clear();
                     self.saw_tool_call = true;
                     self.tool_pending = true;
                     self.awaiting_answer = false;
@@ -867,7 +952,14 @@ impl Engine {
         // Drop the speaker with the turn: retaining it would reopen a player
         // for orphan audio of a later round and replay it as a loop.
         self.speaker = None;
-        let text = std::mem::take(&mut self.turn_text);
+        let full_text = std::mem::take(&mut self.turn_text);
+        let phase_text = std::mem::take(&mut self.phase_text);
+        let text = if self.saw_tool_call && !phase_text.trim().is_empty() {
+            phase_text
+        } else {
+            full_text
+        };
+        let text = dedupe_sentences(&text);
         self.tool_pending = false;
         self.awaiting_answer = false;
         self.tool_phase_end_seen = false;
@@ -1414,6 +1506,18 @@ mod tests {
     }
 
     #[test]
+    fn dedupe_sentences_collapses_exact_repeats_and_spacing() {
+        assert_eq!(
+            dedupe_sentences(
+                "Menu sudah dilingkari. Menu sudah dilingkari. Selesai.Visibel 1.5 kali.Menu sudah dilingkari."
+            ),
+            "Menu sudah dilingkari. Selesai. Visibel 1.5 kali. Menu sudah dilingkari."
+        );
+        assert_eq!(dedupe_sentences("Satu kalimat."), "Satu kalimat.");
+        assert_eq!(dedupe_sentences(""), "");
+    }
+
+    #[test]
     fn multi_round_narration_is_one_turn_not_many() {
         let (tool_calls, turn_dones, done, done_after) = run_mock_multi_round_turn();
         assert_eq!(tool_calls, 2, "kedua toolCall harus diteruskan");
@@ -1423,8 +1527,8 @@ mod tests {
         );
         let text = done.expect("TurnDone harus tiba sebelum timeout");
         assert!(
-            text.contains("Saya carikan dulu."),
-            "segmen narasi pertama harus ada di teks turn: {text:?}"
+            !text.contains("Saya carikan dulu."),
+            "narasi antar-putaran tidak boleh masuk teks chat final: {text:?}"
         );
         assert!(
             text.ends_with("Sudah ketemu."),

@@ -394,7 +394,8 @@ impl Worker {
                 }
             }
         }
-        let vision = cfg.active_profile().map(|p| p.vision).unwrap_or(false);
+        let vision =
+            cfg.active_profile().map(|p| p.vision).unwrap_or(false) || self.live_brain_enabled();
         let opts = crate::files::ReadOptions {
             allow_images: vision,
             ..Default::default()

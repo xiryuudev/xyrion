@@ -419,7 +419,8 @@ pub fn resolve_anchor(
 }
 
 fn attach_image(worker: &mut Worker, path: &Path, cfg: &Config, label: &str) -> bool {
-    let vision = cfg.active_profile().map(|p| p.vision).unwrap_or(false);
+    let vision =
+        cfg.active_profile().map(|p| p.vision).unwrap_or(false) || worker.live_brain_enabled();
     if !vision {
         return false;
     }
@@ -488,7 +489,7 @@ impl Worker {
                     "cursor": cursor.map(|(x, y)| json!([x.round() as i32, y.round() as i32])),
                     "focused_window": fw,
                     "overlay": overlay,
-                    "coords": "Semua koordinat overlay memakai piksel logis (1536x864), bukan fisik.",
+                    "coords": format!("Semua koordinat overlay memakai piksel logis ({}x{}), bukan fisik; gambar screenshot berukuran fisik, jadi kali dengan logical/image_size bila mengonversi dari piksel gambar.", info.logical[0], info.logical[1]),
                 });
                 ToolOutcome::ok(
                     kind,
@@ -553,11 +554,19 @@ impl Worker {
                     return ToolOutcome::err(kind, format!("layar screenshot gagal: {e}"));
                 }
                 let attached = attach_image(self, &path, cfg, "Layar (screenshot)");
+                let image_size = image::ImageReader::open(&path)
+                    .ok()
+                    .and_then(|r| r.with_guessed_format().ok())
+                    .and_then(|r| r.into_dimensions().ok());
                 let out = json!({
                     "ok": true,
                     "path": path.display().to_string(),
                     "window": if focused { "focused" } else { "screen" },
                     "logical": info.logical,
+                    "physical": info.physical,
+                    "scale": info.scale,
+                    "image_size": image_size.map(|(w, h)| [w, h]),
+                    "coords_hint": "Koordinat tool = piksel logis. Bila menghitung dari gambar: x_logis = x_gambar x logical/image_size.",
                     "attached_to_model": attached,
                 });
                 let mut content = serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string());

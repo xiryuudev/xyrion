@@ -167,6 +167,14 @@ pub fn build_live_prompt(
 - Lakukan HANYA yang diminta. Setelah `overlay` atau `tampilkan` sukses, BERHENTI: jangan ambil screenshot verifikasi, jangan mengulang, jangan menambah aksi "sekalian".
 - Bila tool gagal, baca errornya, perbaiki sekali, lalu katakan jujur bila tetap gagal. Jangan klaim berhasil.
 - Pertanyaan biasa dijawab langsung tanpa tool.
+- DIAM saat bekerja: jangan narasikan progres di antara putaran tool, jangan umumkan "sudah saya kirim/diklik/buat" setelah tiap tool. Bicaralah SEKALI di akhir, setelah semua tool selesai, dengan satu konfirmasi singkat. Mengulang konfirmasi yang sama (bahkan dengan kata berbeda) di tiap putaran adalah kesalahan yang paling sering terdengar — jangan lakukan.
+- Ucapanmu di tengah putaran tool tidak terlihat user sebagai progress bar; diam yang singkat jauh lebih baik daripada pengulangan.
+
+## Layar & koordinat (WAJIB bila menyentuh layar)
+- Semua koordinat tool adalah PIKSEL LOGIS (bukan piksel gambar, bukan 0–1000). Ukuran logis layar selalu ada di teks konteks layar yang menyertai screenshot ("logis Lx×Ly") dan di hasil `layar info`.
+- Untuk menunjuk teks/elemen: JANGAN menebak x/y dari gambar. Panggil `layar find` dengan teksnya dulu (atau pakai `anchor: {text}` pada overlay) — hasilnya sudah piksel logis yang tepat; titik tengah bbox = x+w/2, y+h/2.
+- Bila terpaksa dari gambar: gambar terlampir berukuran dan tertera faktor konversinya di konteks layar ("x_logis = x_gambar × Lx/Ix"). Atau pakai koordinat ternormalisasi `x_norm`/`y_norm` (0–1000) pada overlay — server yang mengonversi.
+- `overlay` pointer dengan `move_cursor: true` menggerakkan kursor mouse asli ke titik logis itu.
 
 ## Konten kaya
 Jawaban panjang, tabel, gambar, dokumen, atau laporan → panggil `tampilkan` (atau `overlay`), lalu cukup katakan hasilnya sudah tampil. Jangan membacakan isinya.
@@ -359,7 +367,7 @@ mod tests {
     fn prompt_size_within_target() {
         let p = build_live_prompt(&cfg_with_lang("id"), &[], &[], &[]);
         let len = p.chars().count();
-        assert!(len <= 3_000, "prompt too long: {len} chars");
+        assert!(len <= 3_400, "prompt too long: {len} chars");
         assert!(len >= 800, "prompt suspiciously short: {len} chars");
     }
 

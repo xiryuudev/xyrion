@@ -282,14 +282,25 @@ impl LiveSession {
     /// (or already streaming) belongs to the same turn; probed against the
     /// real API, the model answers questions about the image over voice.
     /// Used for the automatic turn-start screenshot on voice Live turns.
-    pub fn send_image_turn(&mut self, mime_type: &str, image_data: &[u8]) -> Result<(), String> {
+    /// `caption`, when present, rides as a text part after the image in the
+    /// same incremental turn — voice turns attach the screen-context text
+    /// (logical/physical dimensions, window, cursor) this way, since the
+    /// image alone tells the model nothing about the coordinate space.
+    pub fn send_image_turn(
+        &mut self,
+        mime_type: &str,
+        image_data: &[u8],
+        caption: Option<&str>,
+    ) -> Result<(), String> {
         use base64::Engine as _;
         let encoded = base64::engine::general_purpose::STANDARD.encode(image_data);
+        let mut parts = vec![json!({"inlineData": {"mimeType": mime_type, "data": encoded}})];
+        if let Some(caption) = caption {
+            parts.push(json!({"text": caption}));
+        }
         let payload = json!({
             "clientContent": {
-                "turns": [{"role": "user", "parts": [
-                    {"inlineData": {"mimeType": mime_type, "data": encoded}},
-                ]}],
+                "turns": [{"role": "user", "parts": parts}],
                 "turnComplete": false,
             }
         });
@@ -1332,7 +1343,7 @@ mod tests {
 
         let mut session = LiveSession::connect(mock_config(port)).expect("connect");
         session
-            .send_image_turn("image/jpeg", &[9, 8, 7])
+            .send_image_turn("image/jpeg", &[9, 8, 7], Some("Layar logis 1536x864"))
             .expect("send image turn");
         let (_, content) = rx
             .recv_timeout(Duration::from_secs(5))
@@ -1341,6 +1352,7 @@ mod tests {
         assert_eq!(content["clientContent"]["turnComplete"], false);
         let parts = &content["clientContent"]["turns"][0]["parts"];
         assert_eq!(parts[0]["inlineData"]["mimeType"], "image/jpeg");
+        assert_eq!(parts[1]["text"], "Layar logis 1536x864");
 
         session.close();
         server.join().unwrap();

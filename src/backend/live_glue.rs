@@ -311,6 +311,12 @@ impl Worker {
                         crate::overlay::orb_caption(&self.shared, "user", &user_text, Some(8000));
                 }
                 LiveEvent::AssistantText(chunk) => {
+                    if !text.is_empty()
+                        && !text.ends_with(|c: char| c.is_whitespace())
+                        && !chunk.starts_with(|c: char| c.is_whitespace())
+                    {
+                        text.push(' ');
+                    }
                     text.push_str(&chunk);
                     crate::state::with_shared(&self.shared, |s| {
                         s.assistant_interim = text.clone();

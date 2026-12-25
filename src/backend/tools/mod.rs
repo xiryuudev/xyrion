@@ -647,6 +647,8 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
                 "anchor": { "type": "object", "description": "Anchor untuk pointer/highlight: {text:'…'} | {region:[x,y,w,h]} | {window:true}." },
                 "x": { "type": "number", "description": "Koordinat X logis (pointer/highlight/text)." },
                 "y": { "type": "number", "description": "Koordinat Y logis." },
+                "x_norm": { "type": "number", "description": "X ternormalisasi 0-1000 dari lebar layar logis (pointer/highlight/text; server mengonversi ke piksel logis — pakai ini bila mengestimasi posisi dari gambar). Bila x_norm dan x sama-sama diisi, x menang." },
+                "y_norm": { "type": "number", "description": "Y ternormalisasi 0-1000 dari tinggi layar logis." },
                 "w": { "type": "number", "description": "Lebar highlight (opsional)." },
                 "h": { "type": "number", "description": "Tinggi highlight (opsional)." },
                 "label": { "type": "string", "description": "Label pointer/highlight." },

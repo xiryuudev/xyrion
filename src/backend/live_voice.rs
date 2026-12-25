@@ -126,9 +126,17 @@ impl Worker {
                     .spawn(move || {
                         let ctx =
                             crate::backend::screen_context::capture_for_live_turn(&shared, &cfg);
+                        // The caption rides with the image: without the
+                        // logical/physical dimensions text the model cannot
+                        // convert anything it sees into tool coordinates.
+                        let caption = ctx.prompt_prefix();
                         if let Some((mime, bytes)) = ctx.image_bytes() {
                             if cmd_tx
-                                .send(crate::live::LiveCmd::Image { mime, data: bytes })
+                                .send(crate::live::LiveCmd::Image {
+                                    mime,
+                                    data: bytes,
+                                    caption: Some(caption),
+                                })
                                 .is_ok()
                             {
                                 sent.store(true, Ordering::SeqCst);

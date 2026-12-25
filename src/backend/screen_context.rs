@@ -33,6 +33,12 @@ pub struct ScreenContext {
     pub capture_ms: u64,
     /// Non-fatal capture/encode error; the turn proceeds without an image.
     pub error: Option<String>,
+    /// Pixel size of the encoded image actually sent (conversion reference).
+    pub image_size: Option<(u32, u32)>,
+    /// Logical screen size the image covers (conversion reference).
+    pub logical: Option<[u32; 2]>,
+    /// Output scale (physical = logical x scale); 0 = unknown.
+    pub scale: f32,
 }
 
 impl ScreenContext {
@@ -53,6 +59,17 @@ impl ScreenContext {
         out.push_str(
             "Gunakan konteks ini hanya untuk memahami target yang diminta. Jangan membaca/meringkas isi layar kecuali user meminta eksplisit.",
         );
+        if let (Some((iw, ih)), Some([lw, lh])) = (self.image_size, self.logical) {
+            out.push_str(&format!(
+                " Gambar terlampir {iw}x{ih}px untuk layar logis {lw}x{lh}: x_logis = x_gambar x {lw}/{iw}, y_logis = y_gambar x {lh}/{ih}.",
+            ));
+        }
+        if self.scale > 0.0 && (self.scale - 1.0).abs() > 0.01 {
+            out.push_str(&format!(
+                " Skala layar {:.2} (fisik = logis x skala).",
+                self.scale
+            ));
+        }
         out
     }
 }
@@ -104,11 +121,20 @@ fn capture_for_turn_inner(
     let info = layar::screen_info().ok();
     let cursor = crate::cursor::cursor_or_none();
 
+    if let Some(info) = &info {
+        ctx.logical = Some(info.logical);
+        ctx.scale = info.scale;
+    }
     let mut meta = String::new();
     if let Some(info) = &info {
         meta.push_str(&format!(
-            "Layar {} (logis {}x{}, fisik {}x{})\n",
-            info.output, info.logical[0], info.logical[1], info.physical[0], info.physical[1]
+            "Layar {} (logis {}x{}, fisik {}x{}, skala {:.2})\n",
+            info.output,
+            info.logical[0],
+            info.logical[1],
+            info.physical[0],
+            info.physical[1],
+            info.scale
         ));
     }
     if !title.trim().is_empty() || !app_id.trim().is_empty() {
@@ -147,7 +173,8 @@ fn capture_for_turn_inner(
 
     if vision {
         match encode_jpeg(&path, cfg.screen.max_width, cfg.screen.jpeg_quality) {
-            Ok(bytes) => {
+            Ok((bytes, dims)) => {
+                ctx.image_size = Some(dims);
                 let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
                 ctx.image_data_url = Some(format!("data:image/jpeg;base64,{b64}"));
             }
@@ -189,7 +216,7 @@ fn screenshot_path() -> PathBuf {
     layar::screenshot_dir().join(format!("turn-{}-{millis}.png", std::process::id()))
 }
 
-fn encode_jpeg(path: &Path, max_width: u32, quality: u8) -> Result<Vec<u8>, String> {
+fn encode_jpeg(path: &Path, max_width: u32, quality: u8) -> Result<(Vec<u8>, (u32, u32)), String> {
     let img = image::open(path).map_err(|e| format!("buka screenshot: {e}"))?;
     let width = img.width();
     let max = max_width.clamp(320, 4096);
@@ -201,10 +228,11 @@ fn encode_jpeg(path: &Path, max_width: u32, quality: u8) -> Result<Vec<u8>, Stri
     };
     let mut out = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut out, quality.clamp(40, 95));
+    let dims = (img.width(), img.height());
     encoder
         .encode_image(&img)
         .map_err(|e| format!("jpeg encode: {e}"))?;
-    Ok(out)
+    Ok((out, dims))
 }
 
 fn ocr_text(path: &Path, logical: [u32; 2]) -> Option<String> {
@@ -247,9 +275,17 @@ mod tests {
             used_ocr: false,
             capture_ms: 77,
             error: None,
+            image_size: Some((1280, 720)),
+            logical: Some([1536, 864]),
+            scale: 1.25,
+            ..Default::default()
         };
         let p = ctx.prompt_prefix();
         assert!(p.contains("screenshot dilampirkan"));
+        assert!(p.contains("1280x720px untuk layar logis 1536x864"));
+        assert!(p.contains("x_logis = x_gambar x 1536/1280"));
+        assert!(p.contains("y_logis = y_gambar x 864/720"));
+        assert!(p.contains("Skala layar 1.25"));
         assert!(p.contains("Window aktif: WhatsApp"));
         assert!(p.contains("Jangan membaca/meringkas isi layar"));
         let log = log_fields(&ctx);
@@ -291,7 +327,8 @@ mod tests {
             image::Rgb([(x % 255) as u8, (y % 255) as u8, 128])
         });
         img.save(&path).unwrap();
-        let bytes = encode_jpeg(&path, 1280, 80).expect("encode");
+        let (bytes, dims) = encode_jpeg(&path, 1280, 80).expect("encode");
+        assert_eq!(dims, (1280, 720));
         assert!(bytes.len() > 500, "jpeg terlalu kecil: {}", bytes.len());
         assert_eq!(&bytes[..2], &[0xFF, 0xD8], "harus JPEG");
         let decoded = image::load_from_memory(&bytes).unwrap();
