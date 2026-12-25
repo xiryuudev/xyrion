@@ -467,19 +467,21 @@ pub(crate) fn dedupe_sentences(text: &str) -> String {
     if !cur.trim().is_empty() {
         sentences.push(cur);
     }
+    // Global dedupe, not just consecutive: the model also restates a
+    // confirmation after an intervening sentence (A B A). First wins.
+    let mut seen: Vec<String> = Vec::new();
     let mut out: Vec<String> = Vec::new();
     for sent in sentences {
         let trimmed = sent.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let dup = out
-            .last()
-            .map(|prev: &String| prev.trim().eq_ignore_ascii_case(trimmed))
-            .unwrap_or(false);
-        if !dup {
-            out.push(trimmed.to_string());
+        let key = trimmed.to_ascii_lowercase();
+        if seen.contains(&key) {
+            continue;
         }
+        seen.push(key);
+        out.push(trimmed.to_string());
     }
     out.join(" ")
 }
@@ -1511,7 +1513,14 @@ mod tests {
             dedupe_sentences(
                 "Menu sudah dilingkari. Menu sudah dilingkari. Selesai.Visibel 1.5 kali.Menu sudah dilingkari."
             ),
-            "Menu sudah dilingkari. Selesai. Visibel 1.5 kali. Menu sudah dilingkari."
+            "Menu sudah dilingkari. Selesai. Visibel 1.5 kali."
+        );
+        // A B A pattern: restated confirmation after another sentence.
+        assert_eq!(
+            dedupe_sentences(
+                "Sudah terpasang tiga puluh detik. Tombolnya sudah dilingkari. Sudah terpasang tiga puluh detik."
+            ),
+            "Sudah terpasang tiga puluh detik. Tombolnya sudah dilingkari."
         );
         assert_eq!(dedupe_sentences("Satu kalimat."), "Satu kalimat.");
         assert_eq!(dedupe_sentences(""), "");
