@@ -4700,6 +4700,14 @@ fn live_prompt_has_no_json_contract_and_fits_voice() {
 
     // Kontrak JSON jawaban final milik jalur HTTP tidak boleh ikut: model akan
     // membacakan JSON-nya dengan suara.
+    assert!(
+        prompt.contains("x_norm"),
+        "panduan koordinat ternormalisasi hilang"
+    );
+    assert!(
+        prompt.contains("TIDAK PERNAH mengulang"),
+        "aturan narasi progresif hilang"
+    );
     assert!(!prompt.contains("{speech"), "kontrak {{speech}} bocor");
     assert!(!prompt.contains("\"display\""), "field display bocor");
     assert!(!prompt.contains("FORMAT JAWABAN"), "kontrak HTTP bocor");

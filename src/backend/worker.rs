@@ -565,6 +565,7 @@ impl Worker {
             pending_images: Vec::new(),
             live: None,
             live_shot_sent: Arc::new(AtomicBool::new(false)),
+            live_turn_tools: Vec::new(),
             turn_screen: serde_json::Value::Null,
             turn_reasoning_tokens: 0,
             turn_kind: "user",

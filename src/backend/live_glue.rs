@@ -192,6 +192,7 @@ impl Worker {
         typed: Option<&str>,
     ) -> Result<LiveTurnResult, LiveFailure> {
         self.ensure_live_session()?;
+        self.live_turn_tools.clear();
         self.live_shot_sent.store(false, Ordering::SeqCst);
         // Automatic turn-start screenshot for typed turns (synchronous: the
         // microphone is not involved, so capture latency cannot clip speech).
@@ -258,6 +259,10 @@ impl Worker {
         started: Instant,
     ) -> Result<LiveTurnResult, LiveFailure> {
         let mut text = String::new();
+        // Orb-caption text for the CURRENT phase only (reset on each tool
+        // call): the bubble mirrors the final-phase chat text instead of
+        // concatenating every round's narration (the duplicated-bubble bug).
+        let mut caption_text = String::new();
         let mut user_text = String::new();
         let mut tool_rounds = 0usize;
         // Human-readable summaries of successful tools. Used only when the model
@@ -318,12 +323,21 @@ impl Worker {
                         text.push(' ');
                     }
                     text.push_str(&chunk);
+                    if !caption_text.is_empty()
+                        && !caption_text.ends_with(|c: char| c.is_whitespace())
+                        && !chunk.starts_with(|c: char| c.is_whitespace())
+                    {
+                        caption_text.push(' ');
+                    }
+                    caption_text.push_str(&chunk);
                     crate::state::with_shared(&self.shared, |s| {
                         s.assistant_interim = text.clone();
                     });
-                    let _ = crate::overlay::orb_caption(&self.shared, "assistant", &text, None);
+                    let shown = crate::live::engine::dedupe_sentences(&caption_text);
+                    let _ = crate::overlay::orb_caption(&self.shared, "assistant", &shown, None);
                 }
                 LiveEvent::ToolCalls(calls) => {
+                    caption_text.clear();
                     tool_rounds += 1;
                     let (replies, notes) = self.execute_live_tools(&calls);
                     tool_notes.extend(notes);
@@ -417,6 +431,16 @@ impl Worker {
         let mut replies = Vec::with_capacity(calls.len());
         let mut notes: Vec<String> = Vec::new();
         for call in calls {
+            if self.live_turn_tools.len() < 24 {
+                let args = crate::redaction::redact_secrets(
+                    &serde_json::to_string(&call.args).unwrap_or_default(),
+                );
+                self.live_turn_tools.push(format!(
+                    "{}:{}",
+                    call.name,
+                    crate::backend::truncate_chars(&args, 160)
+                ));
+            }
             crate::state::with_shared(&self.shared, |s| {
                 s.set_state(
                     AssistantState::Executing,
@@ -511,6 +535,7 @@ impl Worker {
             "first_audio_ms": detail.first_audio_ms,
             "tool_rounds": detail.tool_rounds,
             "screen_attached": detail.screen_attached,
+            "tools": self.live_turn_tools,
         }));
         if reply.is_empty() {
             // Nothing to show, but the turn is over: clear the interim state and
@@ -598,6 +623,7 @@ impl Worker {
             "first_audio_ms": None::<u64>,
             "tool_rounds": 0,
             "screen_attached": self.live_shot_sent.load(Ordering::SeqCst),
+            "tools": self.live_turn_tools,
         }));
         eprintln!("xyrion live: gagal ({reason})");
 

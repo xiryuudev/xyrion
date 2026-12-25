@@ -447,7 +447,7 @@ struct Engine {
 /// generation) and normalize spaceless joins ("...overlay.Menu...") to a
 /// single space. A '.' only counts as a sentence boundary when followed by
 /// whitespace, end-of-text, or an uppercase letter, so decimals survive.
-fn dedupe_sentences(text: &str) -> String {
+pub(crate) fn dedupe_sentences(text: &str) -> String {
     let mut sentences: Vec<String> = Vec::new();
     let mut cur = String::new();
     let chars: Vec<char> = text.chars().collect();

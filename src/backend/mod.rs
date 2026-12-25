@@ -155,6 +155,11 @@ pub(crate) struct Worker {
     /// the engine (set by the capture thread on the voice path). Reset at
     /// every Live turn start; read into the turn log when the turn ends.
     pub(crate) live_shot_sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// `name(args…)`` summaries of the current Live turn's tool calls
+    /// (args truncated + secret-redacted). Reset every Live turn; copied
+    /// into the `live_turn` log record so tool behavior (e.g. overlay
+    /// coordinates) is diagnosable after the fact.
+    pub(crate) live_turn_tools: Vec<String>,
     pub(crate) rx: Receiver<BackendMsg>,
     pub(crate) pending: VecDeque<BackendMsg>,
     pub(crate) db: Database,
