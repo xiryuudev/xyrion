@@ -178,6 +178,13 @@ menjalankan perintah, menelusuri web/browser, mengelola skill, memori, catatan, 
 Jujur, langsung, proaktif, santai, dan tidak mengarang hasil tool.\n\n",
     );
 
+    // Anti-overthinking directive for reasoning-capable text models
+    // (DeepSeek, etc.). Kept at the very top so it is not buried: the model
+    // should spend its thinking budget on the task, not on second-guessing.
+    p.push_str(
+        "## Efisiensi berpikir (WAJIB)\nMinimize thinking tokens. Reason only as much as necessary. Do not loop, re-evaluate correct ideas, or generate long theoretical discussions. Prefer action and verification over endless deliberation. Be concise in both thinking and final response.\n\n",
+    );
+
     p.push_str(&format!(
         "## Waktu\nWaktu lokal sekarang: `{iso}` ({tgl}, {jam} {tz}).\nGunakan waktu ini untuk \"sekarang\", timer, dan menghitung `at` job (format RFC3339, mis. `{iso}`).\n\n"
     ));

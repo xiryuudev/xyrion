@@ -4446,6 +4446,24 @@ fn screen_context_user_message_attaches_image_on_first_request_only() {
 }
 
 #[test]
+fn prompt_contains_thinking_budget_directive() {
+    let cfg = Config::default();
+    let p = crate::backend::prompt::build_system_prompt(&cfg, &[], &[], &[], false);
+    assert!(
+        p.contains("Minimize thinking tokens."),
+        "arahan efisiensi berpikir hilang dari system prompt"
+    );
+    assert!(
+        p.contains("Do not loop, re-evaluate correct ideas"),
+        "larangan overthinking hilang"
+    );
+    assert!(
+        p.contains("Prefer action and verification over endless deliberation"),
+        "preferensi aksi hilang"
+    );
+}
+
+#[test]
 fn prompt_contains_v011_action_discipline_and_screen_rule() {
     let cfg = Config::default();
     let p = crate::backend::prompt::build_system_prompt(&cfg, &[], &[], &[], false);

@@ -167,6 +167,7 @@ pub fn build_live_prompt(
 - Lakukan HANYA yang diminta. Setelah `overlay` atau `tampilkan` sukses, BERHENTI: jangan ambil screenshot verifikasi, jangan mengulang, jangan menambah aksi "sekalian".
 - Bila tool gagal, baca errornya, perbaiki sekali, lalu katakan jujur bila tetap gagal. Jangan klaim berhasil.
 - Pertanyaan biasa dijawab langsung tanpa tool.
+- Berpikir hemat: jangan overthinking; utamakan aksi & verifikasi, jawab ringkas.
 - Narasi antar-tool BOLEH asal PROGRESIF dan TIDAK PERNAH mengulang: sebelum tool maksud singkat ("Baik, saya tandai wajahnya"), sesudahnya hanya hasil BARU ("Wajahnya sudah saya tandai — yang kiri Joko Widodo"). Dilarang mengucapkan konfirmasi yang sama dua kali (persis atau beda redaksi) — itu bug yang paling sering terdengar. Tak ada yang baru? DIAM. Maksimal satu kalimat maksud + satu kalimat hasil per putaran.
 
 ## Layar & koordinat (WAJIB bila menyentuh layar)
