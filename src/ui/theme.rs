@@ -1,9 +1,10 @@
-//! Hologram / Jarvis dark theme for Xyrion.
+//! Modern dark theme system for Xyrion (v0.18).
 //!
-//! All colours are derived from a small fixed palette plus the user's accent
-//! colour (`config.ui.accent`, `#rrggbb`, fallback `#22d3ee`). [`Theme::apply`]
+//! Three presets (`dark_glass` default, `neon`, `ungu`) define the full
+//! palette; `config.ui.accent` overrides the preset accent when it is a valid
+//! `#rrggbb` colour (empty / `"auto"` follows the preset). [`Theme::apply`]
 //! installs matching egui visuals + text styles on the context; it is cheap and
-//! only called when the accent actually changes.
+//! only called when the theme actually changes.
 
 use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Margin, Stroke, TextStyle,
@@ -13,40 +14,25 @@ use eframe::egui::{
 use crate::config::UiConfig;
 use crate::state::AssistantState;
 
-/// Window / app background.
-pub const BG: Color32 = Color32::from_rgb(5, 9, 15);
-/// Side panel / window background.
-pub const PANEL: Color32 = Color32::from_rgb(9, 19, 31);
-/// Sidebar background (a touch darker than the content area).
-pub const SIDEBAR: Color32 = Color32::from_rgb(7, 15, 26);
-/// Card / input background.
-pub const CARD: Color32 = Color32::from_rgb(12, 24, 39);
-/// Raised card background.
-pub const CARD_HI: Color32 = Color32::from_rgb(16, 31, 49);
-/// Subtle card border.
-pub const BORDER: Color32 = Color32::from_rgb(23, 46, 68);
-/// Slightly brighter border for hovered/selected items.
-pub const BORDER_HI: Color32 = Color32::from_rgb(35, 68, 98);
-/// Primary text.
-pub const TEXT: Color32 = Color32::from_rgb(226, 238, 250);
-/// Secondary text.
-pub const MUTED: Color32 = Color32::from_rgb(130, 155, 180);
-/// Very quiet text / hints.
-pub const FAINT: Color32 = Color32::from_rgb(82, 105, 130);
-/// Success green.
-pub const SUCCESS: Color32 = Color32::from_rgb(52, 211, 153);
-/// Warning amber.
-pub const WARN: Color32 = Color32::from_rgb(251, 191, 36);
-/// Error red.
-pub const ERROR: Color32 = Color32::from_rgb(248, 113, 113);
-/// Thinking violet.
+/// Fallback window / app background (dark_glass preset; kept for modules that
+/// reference the constants directly).
+pub const BG: Color32 = Color32::from_rgb(10, 12, 16);
+pub const PANEL: Color32 = Color32::from_rgb(15, 18, 24);
+pub const SIDEBAR: Color32 = Color32::from_rgb(13, 16, 21);
+pub const CARD: Color32 = Color32::from_rgb(20, 24, 31);
+pub const CARD_HI: Color32 = Color32::from_rgb(26, 32, 41);
+pub const BORDER: Color32 = Color32::from_rgb(34, 41, 52);
+pub const BORDER_HI: Color32 = Color32::from_rgb(48, 58, 72);
+pub const TEXT: Color32 = Color32::from_rgb(233, 238, 245);
+pub const MUTED: Color32 = Color32::from_rgb(152, 163, 179);
+pub const FAINT: Color32 = Color32::from_rgb(103, 112, 128);
+pub const SUCCESS: Color32 = Color32::from_rgb(61, 220, 151);
+pub const WARN: Color32 = Color32::from_rgb(245, 184, 77);
+pub const ERROR: Color32 = Color32::from_rgb(242, 109, 109);
 pub const VIOLET: Color32 = Color32::from_rgb(167, 139, 250);
-/// Speaking white-cyan.
-pub const SPEAKING: Color32 = Color32::from_rgb(207, 250, 254);
-/// Default accent (classic Jarvis cyan).
-pub const DEFAULT_ACCENT: Color32 = Color32::from_rgb(0x22, 0xd3, 0xee);
-/// Default accent as hex.
-pub const DEFAULT_ACCENT_HEX: &str = "#22d3ee";
+pub const SPEAKING: Color32 = Color32::from_rgb(186, 230, 253);
+pub const DEFAULT_ACCENT: Color32 = Color32::from_rgb(0x3d, 0xdc, 0x97);
+pub const DEFAULT_ACCENT_HEX: &str = "#3ddc97";
 
 /// Build an opaque colour from components.
 pub const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
@@ -82,9 +68,144 @@ pub fn is_valid_hex(input: &str) -> bool {
     }
 }
 
-/// Accent colour from UI config, with the classic cyan fallback.
+/// One selectable visual theme preset.
+#[derive(Clone, Copy, Debug)]
+pub struct ThemePreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub accent: Color32,
+    pub bg: Color32,
+    pub sidebar: Color32,
+    pub card: Color32,
+}
+
+/// All presets in display order.
+pub fn presets() -> [ThemePreset; 3] {
+    [
+        ThemePreset {
+            id: "dark_glass",
+            label: "Dark Glass",
+            accent: rgb(61, 220, 151),
+            bg: BG,
+            sidebar: SIDEBAR,
+            card: CARD,
+        },
+        ThemePreset {
+            id: "neon",
+            label: "Neon",
+            accent: rgb(255, 138, 61),
+            bg: rgb(12, 10, 18),
+            sidebar: rgb(17, 14, 24),
+            card: rgb(26, 20, 39),
+        },
+        ThemePreset {
+            id: "ungu",
+            label: "Ungu",
+            accent: rgb(167, 139, 250),
+            bg: rgb(15, 13, 24),
+            sidebar: rgb(20, 17, 32),
+            card: rgb(31, 26, 48),
+        },
+    ]
+}
+
+/// Resolve a preset id (unknown → dark_glass).
+pub fn normalize_preset(preset: &str) -> &'static str {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "neon" => "neon",
+        "ungu" => "ungu",
+        _ => "dark_glass",
+    }
+}
+
+struct Palette {
+    bg: Color32,
+    sidebar: Color32,
+    panel: Color32,
+    card: Color32,
+    card_hi: Color32,
+    border: Color32,
+    border_hi: Color32,
+    text: Color32,
+    muted: Color32,
+    faint: Color32,
+    success: Color32,
+    warn: Color32,
+    error: Color32,
+    violet: Color32,
+    speaking: Color32,
+    accent: Color32,
+}
+
+fn palette(preset: &str) -> Palette {
+    match normalize_preset(preset) {
+        "neon" => Palette {
+            bg: rgb(12, 10, 18),
+            sidebar: rgb(17, 14, 24),
+            panel: rgb(20, 16, 29),
+            card: rgb(26, 20, 39),
+            card_hi: rgb(33, 26, 51),
+            border: rgb(44, 34, 66),
+            border_hi: rgb(63, 48, 94),
+            text: rgb(240, 236, 248),
+            muted: rgb(168, 157, 190),
+            faint: rgb(112, 102, 134),
+            success: rgb(45, 212, 191),
+            warn: rgb(250, 204, 21),
+            error: rgb(248, 113, 113),
+            violet: rgb(167, 139, 250),
+            speaking: rgb(207, 250, 254),
+            accent: rgb(255, 138, 61),
+        },
+        "ungu" => Palette {
+            bg: rgb(15, 13, 24),
+            sidebar: rgb(20, 17, 32),
+            panel: rgb(24, 20, 38),
+            card: rgb(31, 26, 48),
+            card_hi: rgb(39, 32, 64),
+            border: rgb(51, 43, 82),
+            border_hi: rgb(72, 60, 114),
+            text: rgb(236, 232, 248),
+            muted: rgb(166, 156, 190),
+            faint: rgb(110, 101, 138),
+            success: rgb(52, 211, 153),
+            warn: rgb(251, 191, 36),
+            error: rgb(248, 113, 113),
+            violet: rgb(196, 181, 253),
+            speaking: rgb(224, 231, 255),
+            accent: rgb(167, 139, 250),
+        },
+        _ => Palette {
+            bg: BG,
+            sidebar: SIDEBAR,
+            panel: PANEL,
+            card: CARD,
+            card_hi: CARD_HI,
+            border: BORDER,
+            border_hi: BORDER_HI,
+            text: TEXT,
+            muted: MUTED,
+            faint: FAINT,
+            success: SUCCESS,
+            warn: WARN,
+            error: ERROR,
+            violet: VIOLET,
+            speaking: SPEAKING,
+            accent: DEFAULT_ACCENT,
+        },
+    }
+}
+
+/// Accent colour from UI config: an explicit `#rrggbb` override wins, else the
+/// selected preset's accent.
 pub fn accent_from(ui: &UiConfig) -> Color32 {
-    parse_hex(&ui.accent, DEFAULT_ACCENT)
+    let base = palette(&ui.theme_preset).accent;
+    let raw = ui.accent.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+        base
+    } else {
+        parse_hex(raw, base)
+    }
 }
 
 /// Replace the alpha channel of a colour.
@@ -145,35 +266,44 @@ impl Default for Theme {
 
 impl Theme {
     pub fn from_config(ui: &UiConfig) -> Self {
-        Self::from_accent(accent_from(ui), ui.intensity.clamp(0.3, 2.0))
+        Self::from_preset(
+            &ui.theme_preset,
+            accent_from(ui),
+            ui.intensity.clamp(0.3, 2.0),
+        )
     }
 
     pub fn from_accent(accent: Color32, intensity: f32) -> Self {
-        let accent_soft = mix(accent, CARD_HI, 0.80);
-        let accent_border = mix(accent, BORDER, 0.55);
+        Self::from_preset("dark_glass", accent, intensity)
+    }
+
+    pub fn from_preset(preset: &str, accent: Color32, intensity: f32) -> Self {
+        let p = palette(preset);
+        let accent_soft = mix(accent, p.card, 0.78);
+        let accent_border = mix(accent, p.border, 0.50);
         Self {
             accent,
-            accent_bright: lighten(accent, 0.35),
-            accent_dim: mix(accent, BG, 0.45),
+            accent_bright: lighten(accent, 0.30),
+            accent_dim: mix(accent, p.bg, 0.48),
             accent_soft,
             accent_border,
-            accent_glow: with_alpha(accent, 0.28),
+            accent_glow: with_alpha(accent, 0.25),
             intensity,
-            bg: BG,
-            sidebar: SIDEBAR,
-            panel: PANEL,
-            card: CARD,
-            card_hi: CARD_HI,
-            border: BORDER,
-            border_hi: BORDER_HI,
-            text: TEXT,
-            muted: MUTED,
-            faint: FAINT,
-            success: SUCCESS,
-            warn: WARN,
-            error: ERROR,
-            violet: VIOLET,
-            speaking: SPEAKING,
+            bg: p.bg,
+            sidebar: p.sidebar,
+            panel: p.panel,
+            card: p.card,
+            card_hi: p.card_hi,
+            border: p.border,
+            border_hi: p.border_hi,
+            text: p.text,
+            muted: p.muted,
+            faint: p.faint,
+            success: p.success,
+            warn: p.warn,
+            error: p.error,
+            violet: p.violet,
+            speaking: p.speaking,
         }
     }
 
@@ -205,67 +335,72 @@ impl Theme {
     pub fn apply(&self, ctx: &egui::Context) {
         let accent = self.accent;
         let accent_soft = self.accent_soft;
-        let accent_glow = self.accent_glow;
+        let bg = self.bg;
+        let card = self.card;
+        let card_hi = self.card_hi;
+        let border = self.border;
+        let border_hi = self.border_hi;
 
         ctx.set_theme(EguiTheme::Dark);
         ctx.all_styles_mut(|style| {
             let mut v = Visuals::dark();
             v.dark_mode = true;
-            v.panel_fill = BG;
-            v.window_fill = PANEL;
-            v.window_stroke = Stroke::new(1.0, self.border);
-            v.window_corner_radius = CornerRadius::same(12);
+            v.panel_fill = bg;
+            v.window_fill = self.panel;
+            v.window_stroke = Stroke::new(1.0, border);
+            v.window_corner_radius = CornerRadius::same(16);
             v.window_shadow = egui::epaint::Shadow {
-                offset: [0, 8],
-                blur: 28,
-                spread: 0,
-                color: Color32::from_black_alpha(140),
-            };
-            v.popup_shadow = egui::epaint::Shadow {
-                offset: [0, 6],
-                blur: 20,
+                offset: [0, 12],
+                blur: 32,
                 spread: 0,
                 color: Color32::from_black_alpha(150),
             };
-            v.menu_corner_radius = CornerRadius::same(10);
-            v.faint_bg_color = Color32::from_rgb(11, 23, 38);
-            v.extreme_bg_color = Color32::from_rgb(6, 13, 23);
-            v.text_edit_bg_color = Some(Color32::from_rgb(7, 16, 28));
-            v.code.bg_color = Color32::from_rgb(7, 15, 26);
-            v.code.text_color = Some(Color32::from_rgb(190, 225, 245));
+            v.popup_shadow = egui::epaint::Shadow {
+                offset: [0, 8],
+                blur: 24,
+                spread: 0,
+                color: Color32::from_black_alpha(160),
+            };
+            v.menu_corner_radius = CornerRadius::same(12);
+            v.faint_bg_color = mix(bg, card, 0.55);
+            v.extreme_bg_color = mix(bg, Color32::BLACK, 0.25);
+            v.text_edit_bg_color = Some(mix(bg, card, 0.35));
+            v.code.bg_color = mix(bg, card, 0.45);
+            v.code.text_color = Some(lighten(self.text, 0.05));
             v.hyperlink_color = accent;
-            v.warn_fg_color = WARN;
-            v.error_fg_color = ERROR;
-            v.selection.bg_fill = with_alpha(accent, 0.32);
+            v.warn_fg_color = self.warn;
+            v.error_fg_color = self.error;
+            v.selection.bg_fill = with_alpha(accent, 0.34);
             v.selection.stroke = Stroke::new(1.0, accent);
             v.button_frame = true;
             v.collapsing_header_frame = false;
-            v.indent_has_left_vline = true;
+            v.indent_has_left_vline = false;
             v.slider_trailing_fill = true;
             v.interact_cursor = Some(CursorIcon::PointingHand);
-            v.weak_text_color = Some(MUTED);
+            v.weak_text_color = Some(self.muted);
             v.disabled_alpha = 0.42;
 
-            // Non-interactive text.
-            v.widgets.noninteractive.bg_fill = CARD;
-            v.widgets.noninteractive.weak_bg_fill = CARD;
-            v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.border);
-            v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
-            v.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+            let radius = CornerRadius::same(12);
+            // Non-interactive text / containers.
+            v.widgets.noninteractive.bg_fill = card;
+            v.widgets.noninteractive.weak_bg_fill = card;
+            v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border);
+            v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.text);
+            v.widgets.noninteractive.corner_radius = radius;
 
             // Resting buttons and inputs.
-            v.widgets.inactive.bg_fill = Color32::from_rgb(16, 33, 52);
-            v.widgets.inactive.weak_bg_fill = Color32::from_rgb(14, 29, 46);
-            v.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border);
-            v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
-            v.widgets.inactive.corner_radius = CornerRadius::same(8);
+            v.widgets.inactive.bg_fill = card_hi;
+            v.widgets.inactive.weak_bg_fill = mix(card, bg, 0.35);
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0, border);
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0, self.text);
+            v.widgets.inactive.corner_radius = radius;
 
             // Hovered.
-            v.widgets.hovered.bg_fill = Color32::from_rgb(22, 44, 67);
-            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(20, 40, 62);
-            v.widgets.hovered.bg_stroke = Stroke::new(1.0, self.border_hi);
-            v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::from_rgb(240, 248, 255));
-            v.widgets.hovered.corner_radius = CornerRadius::same(8);
+            v.widgets.hovered.bg_fill = mix(card_hi, accent, 0.16);
+            v.widgets.hovered.weak_bg_fill = mix(card, accent, 0.12);
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0, border_hi);
+            v.widgets.hovered.fg_stroke = Stroke::new(1.0, lighten(self.text, 0.06));
+            v.widgets.hovered.corner_radius = radius;
             v.widgets.hovered.expansion = 0.0;
 
             // Pressed / focused.
@@ -273,72 +408,70 @@ impl Theme {
             v.widgets.active.weak_bg_fill = accent_soft;
             v.widgets.active.bg_stroke = Stroke::new(1.0, accent);
             v.widgets.active.fg_stroke = Stroke::new(1.2, lighten(accent, 0.55));
-            v.widgets.active.corner_radius = CornerRadius::same(8);
+            v.widgets.active.corner_radius = radius;
 
             // Open combo boxes.
-            v.widgets.open.bg_fill = Color32::from_rgb(18, 38, 59);
-            v.widgets.open.weak_bg_fill = Color32::from_rgb(18, 38, 59);
+            v.widgets.open.bg_fill = mix(card_hi, accent, 0.10);
+            v.widgets.open.weak_bg_fill = mix(card_hi, accent, 0.10);
             v.widgets.open.bg_stroke = Stroke::new(1.0, accent);
-            v.widgets.open.fg_stroke = Stroke::new(1.0, TEXT);
-            v.widgets.open.corner_radius = CornerRadius::same(8);
+            v.widgets.open.fg_stroke = Stroke::new(1.0, self.text);
+            v.widgets.open.corner_radius = radius;
 
             style.visuals = v;
-            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-            style.spacing.button_padding = egui::vec2(12.0, 6.0);
-            style.spacing.interact_size = egui::vec2(36.0, 26.0);
-            style.spacing.indent = 16.0;
+            style.spacing.item_spacing = egui::vec2(10.0, 10.0);
+            style.spacing.button_padding = egui::vec2(14.0, 8.0);
+            style.spacing.interact_size = egui::vec2(36.0, 30.0);
+            style.spacing.indent = 18.0;
             style.spacing.scroll.floating = false;
-            style.spacing.scroll.bar_width = 7.0;
-            style.spacing.scroll.floating_width = 7.0;
+            style.spacing.scroll.bar_width = 6.0;
+            style.spacing.scroll.floating_width = 6.0;
             style.spacing.scroll.bar_inner_margin = 2.0;
             style.spacing.scroll.bar_outer_margin = 4.0;
-            style.spacing.menu_margin = Margin::same(8);
-            style.spacing.window_margin = Margin::same(14);
-            style.spacing.combo_width = 180.0;
+            style.spacing.menu_margin = Margin::same(10);
+            style.spacing.window_margin = Margin::same(16);
+            style.spacing.combo_width = 190.0;
             style.spacing.text_edit_width = 220.0;
             style.spacing.slider_width = 180.0;
             style.animation_time = 0.14;
 
             style
                 .text_styles
-                .insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
+                .insert(TextStyle::Body, FontId::new(14.5, FontFamily::Proportional));
             style.text_styles.insert(
                 TextStyle::Button,
-                FontId::new(13.5, FontFamily::Proportional),
+                FontId::new(14.0, FontFamily::Proportional),
             );
             style.text_styles.insert(
                 TextStyle::Small,
-                FontId::new(11.0, FontFamily::Proportional),
+                FontId::new(11.5, FontFamily::Proportional),
             );
             style.text_styles.insert(
                 TextStyle::Heading,
-                FontId::new(22.0, FontFamily::Proportional),
+                FontId::new(24.0, FontFamily::Proportional),
             );
             style.text_styles.insert(
                 TextStyle::Monospace,
-                FontId::new(12.5, FontFamily::Monospace),
+                FontId::new(13.0, FontFamily::Monospace),
             );
         });
-        // Make sure popups / tooltips pick up the accent-tinted selection too.
-        let _ = accent_glow;
     }
 }
 
-/// A convenience frame for cards: rounded, bordered, slightly lighter than the
-/// background. `inner` is the padding in points.
+/// A convenience frame for cards: rounded, softly bordered, slightly lighter
+/// than the background. `inner` is the padding in points.
 pub fn card_frame(theme: &Theme, inner: i8) -> egui::Frame {
     egui::Frame::new()
         .fill(theme.card)
         .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(inner))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::same(inner.max(12)))
 }
 
 /// A frame for nested / inset blocks (monospace details, code, diffs).
 pub fn inset_frame(theme: &Theme) -> egui::Frame {
     egui::Frame::new()
-        .fill(theme.bg)
+        .fill(mix(theme.bg, theme.card, 0.4))
         .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(10))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(12))
 }

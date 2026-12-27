@@ -488,3 +488,20 @@ pub fn nav_row(
     }
     resp
 }
+
+/// i18n key for the short per-state status hint (formerly in `compact.rs`).
+pub fn hint_key(state: crate::state::AssistantState) -> &'static str {
+    use crate::state::AssistantState as S;
+    match state {
+        S::Booting => "hint_booting",
+        S::Idle => "hint_idle",
+        S::Listening => "hint_listening",
+        S::Thinking => "hint_thinking",
+        S::Executing => "hint_executing",
+        S::Speaking => "hint_speaking",
+        S::AwaitingConfirm => "hint_awaiting",
+        S::AwaitingInput => "hint_awaiting_input",
+        S::Error => "hint_error",
+        S::Offline => "hint_offline",
+    }
+}

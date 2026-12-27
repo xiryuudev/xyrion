@@ -132,7 +132,7 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut ActivityUi) {
                 }
                 shown += 1;
                 item_card(ui, ctx, it);
-                ui.add_space(6.0);
+                ui.add_space(8.0);
             }
             if shown == 0 {
                 if items.is_empty() {
@@ -166,18 +166,18 @@ fn chip(
 ) -> egui::Response {
     let (fg, bg, border) = if active {
         (
-            theme::mix(color, Color32::WHITE, 0.25),
+            theme::lighten(color, 0.25),
             theme::mix(color, theme.card, 0.78),
             theme::mix(color, theme.border, 0.35),
         )
     } else {
         (theme.muted, theme.card, theme.border)
     };
-    let btn = egui::Button::new(RichText::new(text).size(11.0).color(fg))
+    let btn = egui::Button::new(RichText::new(text).size(11.5).color(fg))
         .fill(bg)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(14))
-        .min_size(egui::vec2(0.0, 24.0));
+        .corner_radius(CornerRadius::same(16))
+        .min_size(egui::vec2(0.0, 26.0));
     ui.add(btn)
 }
 
@@ -197,8 +197,8 @@ fn item_card(ui: &mut Ui, ctx: &Ctx, it: &ActivityItem) {
     let inner = Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(12, 9))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
@@ -272,7 +272,7 @@ fn item_card(ui: &mut Ui, ctx: &Ctx, it: &ActivityItem) {
             // Accent line on the left edge of the card, spanning the content.
             let content = ui.min_rect();
             let bar = egui::Rect::from_min_size(
-                egui::pos2(content.min.x - 9.0, content.min.y + 2.0),
+                egui::pos2(content.min.x - 11.0, content.min.y + 2.0),
                 egui::vec2(2.5, (content.height() - 4.0).max(8.0)),
             );
             ui.painter().rect_filled(bar, CornerRadius::same(2), col);

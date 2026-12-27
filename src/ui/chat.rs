@@ -18,6 +18,12 @@ use super::{widgets, Ctx};
 pub struct ChatUi {
     pub input: String,
     pub markdown: crate::ui::markdown::MarkdownCache,
+    /// Model / reasoning / Live brain popover anchored under the header chip.
+    model_menu_open: bool,
+    /// Inline edit draft: (DB row id, text) of the user message being edited.
+    editing: Option<(i64, String)>,
+    /// Focus the composer on the next enabled frame (after a suggestion click).
+    focus_input: bool,
 }
 
 impl Default for ChatUi {
@@ -25,8 +31,32 @@ impl Default for ChatUi {
         Self {
             input: String::new(),
             markdown: crate::ui::markdown::MarkdownCache::new(),
+            model_menu_open: false,
+            editing: None,
+            focus_input: false,
         }
     }
+}
+
+/// One-off chat strings (the shared i18n table is owned elsewhere; same rule
+/// as the other one-off strings in settings.rs).
+fn tr<'a>(ctx: &Ctx, id: &'a str, en: &'a str) -> &'a str {
+    if ctx.lang == Lang::Id {
+        id
+    } else {
+        en
+    }
+}
+
+/// Reasoning-effort choices in the header popover: `(config value, i18n key)`.
+fn reasoning_options() -> [(&'static str, &'static str); 5] {
+    [
+        ("", "set_profile_reasoning_auto"),
+        ("none", "set_effort_none"),
+        ("low", "set_effort_low"),
+        ("medium", "set_effort_medium"),
+        ("high", "set_effort_high"),
+    ]
 }
 
 fn parse_hms(s: &str) -> Option<i64> {
@@ -73,7 +103,7 @@ fn reply_seconds(prev: Option<&ChatMessage>, cur: &ChatMessage) -> Option<i64> {
 }
 
 fn state_hint(lang: Lang, state: AssistantState) -> &'static str {
-    crate::i18n::t(lang, super::compact::hint_key(state))
+    crate::i18n::t(lang, widgets::hint_key(state))
 }
 
 /// Why the chat header chip says "text model" instead of "Live".
@@ -125,7 +155,7 @@ fn brain_chip_hover(lang: Lang, live: bool, reason: Option<BrainApiReason>) -> &
     }
 }
 
-/// Header chip showing which brain answers a conversational turn.
+/// Header status pill showing which brain answers a conversational turn.
 fn brain_pill(ui: &mut Ui, ctx: &Ctx) {
     let cfg = &ctx.snap.config;
     let (label_key, live) = brain_chip(cfg);
@@ -143,6 +173,354 @@ fn brain_pill(ui: &mut Ui, ctx: &Ctx) {
         live,
         brain_chip_reason(cfg),
     ));
+}
+
+/// Read-only preview state + display title for the header session chip.
+fn session_view(ctx: &Ctx) -> (Option<String>, String) {
+    let s = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
+    let viewing = s.viewing_session.clone();
+    let id = viewing.clone().unwrap_or_else(|| s.active_session.clone());
+    let title = s
+        .sessions
+        .iter()
+        .find(|x| x.id == id)
+        .map(|x| x.title.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| id.clone());
+    (viewing, widgets::shorten_middle(&title, 26))
+}
+
+/// Persist a header-switcher change: update shared config, save, notify worker.
+/// Called without holding the shared lock so the save never blocks the worker.
+fn apply_config(ctx: &Ctx, cfg: &Config) {
+    {
+        let mut s = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
+        s.config = cfg.clone();
+    }
+    match cfg.save(ctx.paths) {
+        Ok(()) => {
+            let _ = ctx.tx.send(BackendMsg::SettingsChanged);
+            crate::state::with_shared(ctx.shared, |s| {
+                s.toast(
+                    tr(ctx, "Model/brain diperbarui", "Model/brain updated"),
+                    false,
+                )
+            });
+        }
+        Err(e) => {
+            crate::state::with_shared(ctx.shared, |s| {
+                s.toast(
+                    format!(
+                        "{}: {e}",
+                        tr(ctx, "Gagal menyimpan config", "Could not save the config",)
+                    ),
+                    true,
+                )
+            });
+        }
+    }
+}
+
+/// Copy a message body, toasting success/failure honestly (same rule as the
+/// code-block copy in markdown.rs).
+fn copy_message(ui_ctx: &egui::Context, ctx: &Ctx, text: &str) {
+    match crate::clipboard::copy_text(ui_ctx, text) {
+        crate::clipboard::CopyOutcome::WaylandVerified
+        | crate::clipboard::CopyOutcome::EguiFallback => {
+            crate::state::with_shared(ctx.shared, |s| s.toast(tr(ctx, "Disalin", "Copied"), false));
+        }
+        crate::clipboard::CopyOutcome::Failed => {
+            crate::state::with_shared(ctx.shared, |s| s.toast(ctx.t("toast_copy_failed"), true));
+        }
+    }
+}
+
+/// Subtle action chip under a message bubble (transparent until hovered).
+fn action_button(ui: &mut Ui, theme: &theme::Theme, label: &str) -> bool {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
+        ui.add(
+            egui::Button::new(RichText::new(label).size(10.5).color(theme.muted))
+                .frame_when_inactive(false)
+                .corner_radius(CornerRadius::same(7))
+                .min_size(Vec2::new(0.0, 22.0)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    })
+    .inner
+}
+
+/// Small section heading inside the model popover.
+fn section_label(ui: &mut Ui, theme: &theme::Theme, text: &str) {
+    ui.add_space(3.0);
+    ui.label(
+        RichText::new(text)
+            .size(10.5)
+            .strong()
+            .color(theme.muted)
+            .extra_letter_spacing(0.4),
+    );
+}
+
+/// Clickable header chip (model switcher).
+fn chip_button(ui: &mut Ui, theme: &theme::Theme, text: &str, active: bool) -> egui::Response {
+    let (fill, border, fg) = if active {
+        (theme.accent_soft, theme.accent_border, theme.accent_bright)
+    } else {
+        (theme.card, theme.border, theme.text)
+    };
+    ui.add(
+        egui::Button::new(RichText::new(text).size(11.5).strong().color(fg))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(10))
+            .min_size(Vec2::new(0.0, 28.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Header popover: model profile, reasoning effort, Live brain order and Live
+/// thinking level. `was_open` guards the click-outside close so the opening
+/// click on the chip does not immediately dismiss the popover.
+fn model_menu(ui: &mut Ui, ctx: &Ctx, state: &mut ChatUi, anchor: egui::Rect, was_open: bool) {
+    let theme = ctx.theme;
+    let egui_ctx = ui.ctx().clone();
+    let screen = egui_ctx.content_rect();
+    let width = 300.0;
+    let max_x = (screen.right() - width - 8.0).max(screen.left() + 8.0);
+    let x = (anchor.right() - width).clamp(screen.left() + 8.0, max_x);
+    let mut cfg = ctx.snap.config.clone();
+    let mut changed = false;
+
+    let area = egui::Area::new(egui::Id::unique("xyrion_chat_model_menu"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(x, anchor.bottom() + 6.0))
+        .show(&egui_ctx, |ui| {
+            Frame::new()
+                .fill(theme.panel)
+                .stroke(Stroke::new(1.0, theme.border_hi))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr(ctx, "Otak & thinking", "Brain & thinking"))
+                                .size(12.5)
+                                .strong()
+                                .color(theme.text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            brain_pill(ui, ctx);
+                        });
+                    });
+
+                    // ── Model profile ───────────────────────────────────
+                    section_label(ui, theme, tr(ctx, "Profil model", "Model profile"));
+                    let profiles: Vec<String> =
+                        cfg.llm.profiles.iter().map(|p| p.name.clone()).collect();
+                    if profiles.is_empty() {
+                        ui.label(
+                            RichText::new(tr(
+                                ctx,
+                                "Belum ada profil — tambahkan di Settings",
+                                "No profiles yet — add one in Settings",
+                            ))
+                            .size(11.5)
+                            .color(theme.faint),
+                        );
+                    }
+                    for name in profiles {
+                        let selected = name == cfg.llm.active_profile;
+                        let label = RichText::new(if name.trim().is_empty() {
+                            "(unnamed)".to_string()
+                        } else {
+                            name.clone()
+                        })
+                        .size(12.5)
+                        .color(if selected {
+                            theme.accent_bright
+                        } else {
+                            theme.text
+                        });
+                        if ui.selectable_label(selected, label).clicked() && !selected {
+                            cfg.llm.active_profile = name;
+                            changed = true;
+                        }
+                    }
+
+                    // ── Reasoning effort (active profile) ──────────────
+                    section_label(ui, theme, ctx.t("set_profile_reasoning"));
+                    if let Some(idx) = cfg
+                        .llm
+                        .profiles
+                        .iter()
+                        .position(|p| p.name == cfg.llm.active_profile)
+                    {
+                        let current = cfg.llm.profiles[idx]
+                            .reasoning_effort
+                            .trim()
+                            .to_ascii_lowercase();
+                        for (value, key) in reasoning_options() {
+                            let selected =
+                                current == value || (value.is_empty() && current == "auto");
+                            let label = RichText::new(ctx.t(key)).size(12.0).color(if selected {
+                                theme.accent_bright
+                            } else {
+                                theme.text
+                            });
+                            if ui.selectable_label(selected, label).clicked() && !selected {
+                                cfg.llm.profiles[idx].reasoning_effort = value.to_string();
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(tr(ctx, "Tidak ada profil aktif", "No active profile"))
+                                .size(11.5)
+                                .color(theme.faint),
+                        );
+                    }
+
+                    // ── Brain order ────────────────────────────────────
+                    section_label(ui, theme, tr(ctx, "Urutan otak", "Brain order"));
+                    let brain = cfg.llm.live.brain.trim().to_ascii_lowercase();
+                    for (value, key) in [
+                        ("auto", "brain_auto"),
+                        ("live", "brain_live"),
+                        ("api", "brain_api"),
+                    ] {
+                        let selected = brain == value || (brain.is_empty() && value == "auto");
+                        let label = RichText::new(ctx.t(key)).size(12.0).color(if selected {
+                            theme.accent_bright
+                        } else {
+                            theme.text
+                        });
+                        if ui.selectable_label(selected, label).clicked() && !selected {
+                            cfg.llm.live.brain = value.to_string();
+                            changed = true;
+                        }
+                    }
+
+                    // ── Live thinking level ────────────────────────────
+                    section_label(ui, theme, ctx.t("set_brain_thinking"));
+                    let thinking = cfg.llm.live.thinking_level.trim().to_ascii_lowercase();
+                    for (value, key) in [
+                        ("", "set_brain_thinking_default"),
+                        ("minimal", "set_brain_thinking_minimal"),
+                    ] {
+                        let selected = thinking == value;
+                        let label = RichText::new(ctx.t(key)).size(12.0).color(if selected {
+                            theme.accent_bright
+                        } else {
+                            theme.text
+                        });
+                        if ui.selectable_label(selected, label).clicked() && !selected {
+                            cfg.llm.live.thinking_level = value.to_string();
+                            changed = true;
+                        }
+                    }
+                });
+        });
+
+    if changed {
+        apply_config(ctx, &cfg);
+        egui_ctx.request_repaint();
+    }
+    if was_open
+        && (area.response.clicked_elsewhere()
+            || egui_ctx.input(|i| i.key_pressed(egui::Key::Escape)))
+    {
+        state.model_menu_open = false;
+    }
+}
+
+/// Read-only banner above the transcript for a previewed old session.
+fn viewing_banner(ui: &mut Ui, ctx: &Ctx, viewing: &str) {
+    let theme = ctx.theme;
+    Frame::new()
+        .fill(theme::soften(theme.accent, 0.90))
+        .stroke(Stroke::new(1.0, theme.accent_border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                widgets::dot(ui, theme.accent, 10.0);
+                ui.add(
+                    Label::new(
+                        RichText::new(tr(
+                            ctx,
+                            "Melihat sesi lama — read-only",
+                            "Viewing an old session — read-only",
+                        ))
+                        .size(12.0)
+                        .strong()
+                        .color(theme.accent_bright),
+                    )
+                    .selectable(false),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::accent_button(
+                        ui,
+                        theme,
+                        tr(ctx, "Lanjutkan percakapan", "Continue conversation"),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        let _ = ctx.tx.send(BackendMsg::ResumeSession(viewing.to_string()));
+                    }
+                    if widgets::ghost_button(ui, theme, tr(ctx, "Sesi baru", "New session"), true)
+                        .clicked()
+                    {
+                        let _ = ctx.tx.send(BackendMsg::NewSession);
+                    }
+                });
+            });
+        });
+}
+
+/// Suggested prompts shown under the empty-state welcome. Clicking fills the
+/// composer and focuses it, so the user can tweak before sending.
+fn suggestions(ui: &mut Ui, ctx: &Ctx, state: &mut ChatUi) {
+    let theme = ctx.theme;
+    let items: [(&'static str, &'static str); 3] = match ctx.lang {
+        Lang::Id => [
+            ("Ringkas aktivitas hari ini", "Ringkas aktivitas hari ini"),
+            ("Apa yang bisa kamu lakukan?", "Apa yang bisa kamu lakukan?"),
+            ("Buat rencana untuk tugasku", "Buat rencana untuk tugasku"),
+        ],
+        Lang::En => [
+            ("Summarize today's activity", "Summarize today's activity"),
+            ("What can you do?", "What can you do?"),
+            ("Plan my next task", "Plan my next task"),
+        ],
+    };
+    ui.vertical_centered(|ui| {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(tr(ctx, "Coba tanyakan", "Try asking"))
+                .size(11.0)
+                .color(theme.faint),
+        );
+        ui.add_space(6.0);
+        ui.spacing_mut().item_spacing.y = 8.0;
+        for (text, _) in items {
+            let btn = egui::Button::new(RichText::new(text).size(12.5).color(theme.text))
+                .fill(theme.card)
+                .stroke(Stroke::new(1.0, theme.border))
+                .corner_radius(CornerRadius::same(18))
+                .min_size(Vec2::new(0.0, 34.0));
+            if ui.add(btn).clicked() {
+                state.input = text.to_string();
+                state.focus_input = true;
+            }
+        }
+    });
 }
 
 /// Maximum width of a message bubble for the available row width.
@@ -185,17 +563,18 @@ fn bubble(
     md_cache: &mut crate::ui::markdown::MarkdownCache,
     media_ui: &mut super::media::MediaUi,
     mctx: &crate::media::MediaCtx,
+    radius: u8,
 ) {
     let theme = ctx.theme;
     let max_w = bubble_max_width(ui.available_width());
-    // Frame adds 12 px inner margin on both sides; constrain the inner width so
+    // Frame adds 14 px inner margin on both sides; constrain the inner width so
     // the whole bubble (content + padding) stays within `max_w`.
-    let inner_max = (max_w - 24.0).max(80.0);
+    let inner_max = (max_w - 28.0).max(80.0);
     Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(12, 9))
+        .corner_radius(CornerRadius::same(radius))
+        .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_max_width(inner_max);
             // Explicit vertical layout: `Frame` inherits the parent layout, and
@@ -210,7 +589,7 @@ fn bubble(
                                 .size(10.0)
                                 .strong()
                                 .color(caption_color)
-                                .extra_letter_spacing(0.8),
+                                .extra_letter_spacing(0.9),
                         )
                         .selectable(false),
                     );
@@ -233,7 +612,7 @@ fn bubble(
                         );
                     }
                 });
-                ui.add_space(3.0);
+                ui.add_space(4.0);
                 if render_markdown {
                     crate::ui::markdown::render_with_media(
                         ui,
@@ -249,7 +628,7 @@ fn bubble(
                     ui.scope(|ui| {
                         ui.set_max_width(inner_max);
                         ui.add(
-                            Label::new(RichText::new(&msg.text).size(13.5).color(text_color))
+                            Label::new(RichText::new(&msg.text).size(14.0).color(text_color))
                                 .wrap_mode(TextWrapMode::Wrap)
                                 .selectable(true),
                         );
@@ -270,12 +649,20 @@ fn reasoning_off(ctx: &Ctx) -> bool {
         .unwrap_or(false)
 }
 
+/// Render one message (bubble, thinking, steps and the action row). The action
+/// row is a subtle row under the bubble; copy is always available, edit and
+/// regenerate only when the session is not a read-only preview and the
+/// assistant is idle.
+#[allow(clippy::too_many_arguments)]
 fn message(
     ui: &mut Ui,
     ctx: &Ctx,
     idx: usize,
     msgs: &[ChatMessage],
-    md_cache: &mut crate::ui::markdown::MarkdownCache,
+    last_assistant: Option<usize>,
+    viewing: bool,
+    busy: bool,
+    state: &mut ChatUi,
     media_ui: &mut super::media::MediaUi,
     mctx: &crate::media::MediaCtx,
 ) {
@@ -299,25 +686,112 @@ fn message(
             ui.add_space(4.0);
         }
         ChatRole::User => {
-            let caption = ctx.t("chat_you").to_uppercase();
-            ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                bubble(
-                    ui,
-                    ctx,
-                    msg,
-                    &caption,
-                    theme.muted,
-                    theme.accent_soft,
-                    theme.accent_border,
-                    theme.text,
-                    None,
-                    false,
-                    md_cache,
-                    media_ui,
-                    mctx,
-                );
-            });
-            ui.add_space(6.0);
+            let editing_here = msg.db_id.is_some()
+                && state
+                    .editing
+                    .as_ref()
+                    .is_some_and(|(id, _)| Some(*id) == msg.db_id);
+            if editing_here {
+                let max_w = bubble_max_width(ui.available_width());
+                let inner_max = (max_w - 28.0).max(80.0);
+                let mut send: Option<(i64, String)> = None;
+                let mut cancel = false;
+                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                    Frame::new()
+                        .fill(theme.card)
+                        .stroke(Stroke::new(1.0, theme.accent_border))
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_max_width(inner_max);
+                            ui.vertical(|ui| {
+                                ui.set_max_width(inner_max);
+                                ui.label(
+                                    RichText::new(tr(ctx, "Ubah pesan", "Edit message"))
+                                        .size(10.5)
+                                        .strong()
+                                        .color(theme.muted),
+                                );
+                                if let Some((eid, buf)) = state.editing.as_mut() {
+                                    ui.add(
+                                        TextEdit::multiline(buf)
+                                            .desired_rows(2)
+                                            .desired_width(inner_max - 8.0)
+                                            .font(egui::FontId::new(
+                                                13.5,
+                                                egui::FontFamily::Proportional,
+                                            ))
+                                            .margin(Margin::symmetric(8, 7))
+                                            .text_color(theme.text),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let can = !buf.trim().is_empty();
+                                        if widgets::accent_button(
+                                            ui,
+                                            theme,
+                                            tr(ctx, "Kirim ulang", "Send again"),
+                                            can,
+                                        )
+                                        .clicked()
+                                            && can
+                                        {
+                                            send = Some((*eid, buf.trim().to_string()));
+                                        }
+                                        if widgets::ghost_button(ui, theme, ctx.t("cancel"), true)
+                                            .clicked()
+                                        {
+                                            cancel = true;
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                });
+                if cancel {
+                    state.editing = None;
+                } else if let Some((db_id, text)) = send {
+                    let _ = ctx.tx.send(BackendMsg::EditAndResend { db_id, text });
+                    state.editing = None;
+                }
+                ui.add_space(8.0);
+            } else {
+                let caption = ctx.t("chat_you").to_uppercase();
+                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                    bubble(
+                        ui,
+                        ctx,
+                        msg,
+                        &caption,
+                        theme.muted,
+                        theme.accent_soft,
+                        theme.accent_border,
+                        theme.text,
+                        None,
+                        false,
+                        &mut state.markdown,
+                        media_ui,
+                        mctx,
+                        18,
+                    );
+                });
+                ui.add_space(2.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if !viewing && !busy {
+                        if let Some(db_id) = msg.db_id {
+                            if action_button(ui, theme, tr(ctx, "Ubah", "Edit")) {
+                                state.editing = Some((db_id, msg.text.clone()));
+                            }
+                        }
+                    }
+                    if action_button(ui, theme, tr(ctx, "Salin", "Copy")) {
+                        copy_message(ui.ctx(), ctx, &msg.text);
+                    }
+                });
+                ui.add_space(8.0);
+            }
         }
         ChatRole::Assistant => {
             let caption = format!("{}", ctx.t("chat_assistant").to_uppercase());
@@ -346,9 +820,10 @@ fn message(
                         text,
                         extra,
                         true,
-                        md_cache,
+                        &mut state.markdown,
                         media_ui,
                         mctx,
+                        16,
                     );
                 });
             } else {
@@ -364,9 +839,10 @@ fn message(
                         theme.text,
                         extra,
                         true,
-                        md_cache,
+                        &mut state.markdown,
                         media_ui,
                         mctx,
+                        16,
                     );
                 });
             }
@@ -462,7 +938,22 @@ fn message(
                     });
                 });
             }
-            ui.add_space(8.0);
+
+            // Action row: copy always, regenerate only on the final assistant
+            // message of a live (non-preview), idle session.
+            ui.add_space(2.0);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if action_button(ui, theme, tr(ctx, "Salin", "Copy")) {
+                    copy_message(ui.ctx(), ctx, &msg.text);
+                }
+                if last_assistant == Some(idx) && !viewing && !busy {
+                    if action_button(ui, theme, tr(ctx, "Buat ulang", "Regenerate")) {
+                        let _ = ctx.tx.send(BackendMsg::RegenerateLast);
+                    }
+                }
+            });
+            ui.add_space(10.0);
         }
     }
 }
@@ -478,23 +969,61 @@ pub fn show(
     let theme = ctx.theme;
     let snap = ctx.snap;
     let msgs: &[ChatMessage] = &snap.conversation;
+    let (viewing_id, session_title) = session_view(ctx);
+    let viewing = viewing_id.is_some();
+    let busy = !matches!(
+        snap.state,
+        AssistantState::Idle | AssistantState::Error | AssistantState::Offline
+    );
+    // An inline edit is invalidated by a preview switch or a busy turn.
+    if viewing || busy {
+        state.editing = None;
+    }
 
+    let mut model_anchor: Option<egui::Rect> = None;
+    let was_menu_open = state.model_menu_open;
     widgets::page_header(ui, theme, ctx.t("tab_chat"), ctx.t("tab_chat_sub"), |ui| {
-        if !snap.active_session.is_empty() {
+        // Model / brain / thinking switcher (popover anchored under this chip).
+        let profile = snap.config.llm.active_profile.trim();
+        let profile = if profile.is_empty() { "—" } else { profile };
+        let chip = format!("{}: {} →", tr(ctx, "Otak", "Brain"), profile);
+        let chip_resp = chip_button(ui, theme, &chip, state.model_menu_open).on_hover_text(tr(
+            ctx,
+            "Pilih model, reasoning, dan otak Live",
+            "Pick model, reasoning and the Live brain",
+        ));
+        if chip_resp.clicked() {
+            state.model_menu_open = !state.model_menu_open;
+        }
+        model_anchor = Some(chip_resp.rect);
+
+        if widgets::ghost_button(ui, theme, tr(ctx, "Ekspor", "Export"), true)
+            .on_hover_text(tr(
+                ctx,
+                "Ekspor sesi ke Markdown",
+                "Export the session to Markdown",
+            ))
+            .clicked()
+        {
+            let _ = ctx.tx.send(BackendMsg::ExportSession {
+                id: viewing_id.clone(),
+            });
+        }
+
+        if !session_title.is_empty() {
+            let (fg, bg) = if viewing {
+                (theme.accent_bright, theme.accent_soft)
+            } else {
+                (theme.muted, theme.card)
+            };
             widgets::pill(
                 ui,
-                &format!(
-                    "{} · {}",
-                    ctx.t("chat_session"),
-                    widgets::shorten_middle(&snap.active_session, 18)
-                ),
-                theme.muted,
-                theme.card,
+                &format!("{} · {}", ctx.t("chat_session"), session_title),
+                fg,
+                bg,
             );
         }
-        // Which brain answers: Live (native audio) or the text model. Read from
-        // the active config at render time; never triggers a connection.
-        brain_pill(ui, ctx);
+
         // Token meter: last prompt size vs. the active profile's context window.
         if let Some(used) = snap.last_prompt_tokens {
             let context = snap
@@ -515,21 +1044,33 @@ pub fn show(
     });
     ui.add_space(8.0);
 
+    // Old-session preview banner, above the transcript.
+    if let Some(view_id) = viewing_id.as_deref() {
+        viewing_banner(ui, ctx, view_id);
+        ui.add_space(8.0);
+    }
+
+    if state.model_menu_open {
+        if let Some(anchor) = model_anchor {
+            model_menu(ui, ctx, state, anchor, was_menu_open);
+        } else {
+            state.model_menu_open = false;
+        }
+    }
+
     // Bottom area (input/question panel + state hint + composer). Using a
     // bottom panel lets the transcript above shrink/grow dynamically when the
     // assistant asks for input, without hard-coded heights.
     let confirm_pending = snap.confirm.is_some();
     let input_pending = snap.input_request.is_some();
     let listening = snap.state == AssistantState::Listening;
-    let active = !matches!(
-        snap.state,
-        AssistantState::Idle | AssistantState::Error | AssistantState::Offline
-    );
+    let active = busy;
     // While listening, Enter anywhere (or Send) ends the recording and sends the
     // spoken transcript (typed text is kept in the box for later).
     let finish_enter = listening
         && !confirm_pending
         && !input_pending
+        && !viewing
         && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
     let mut finish_requested = false;
 
@@ -543,10 +1084,10 @@ pub fn show(
             // a separate floating window instead (see ui::input).
             if input_pending {
                 input_ui.show_dashboard(ui, ctx);
-                ui.add_space(6.0);
+                ui.add_space(8.0);
             }
 
-            // State hint row (talking / listening / thinking…), always localized.
+            // State hint pill (talking / listening / thinking…), always localized.
             let hint = state_hint(ctx.lang, snap.state);
             let (hint_rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), egui::Sense::hover());
@@ -554,7 +1095,12 @@ pub fn show(
                 let col = theme.state_color(snap.state);
                 let pulse = 0.55 + 0.45 * (ctx.time * 5.0).sin();
                 let p = ui.painter();
-                let c = egui::pos2(hint_rect.min.x + 8.0, hint_rect.center().y);
+                p.rect_filled(
+                    hint_rect,
+                    CornerRadius::same(11),
+                    theme::with_alpha(theme.card, 0.55),
+                );
+                let c = egui::pos2(hint_rect.min.x + 12.0, hint_rect.center().y);
                 p.circle_filled(
                     c,
                     5.0,
@@ -573,7 +1119,7 @@ pub fn show(
                     },
                 );
             }
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
             // v0.13 live interim transcript (Gemini Live) in the composer/chat.
             // Non-final, never touches history; the final transcript replaces it.
@@ -584,8 +1130,8 @@ pub fn show(
                 Frame::new()
                     .fill(theme::with_alpha(theme.card_hi, 0.92))
                     .stroke(Stroke::new(1.0, live_col))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(10, 7))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -611,24 +1157,63 @@ pub fn show(
                 ui.ctx().request_repaint();
             }
 
-            // Composer.
+            // Composer: rounded card, taller input, pill buttons.
             let composer_locked = confirm_pending || input_pending;
+            let disabled = composer_locked || viewing;
             Frame::new()
                 .fill(theme.card)
-                .stroke(Stroke::new(1.0, theme.border))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::symmetric(10, 8))
+                .stroke(Stroke::new(
+                    1.0,
+                    if viewing {
+                        theme.border_hi
+                    } else {
+                        theme.border
+                    },
+                ))
+                .corner_radius(CornerRadius::same(18))
+                .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let mut send_requested = false;
                     let mut enter = false;
                     let mut shift = false;
+
+                    let hint = if viewing {
+                        tr(
+                            ctx,
+                            "Sesi lama — lanjutkan untuk mengetik",
+                            "Old session — continue it to type",
+                        )
+                    } else if input_pending {
+                        super::input::tr(ctx.lang, "answer_wait_hint")
+                    } else if listening {
+                        ctx.t("chat_input_hint_listening")
+                    } else {
+                        ctx.t("chat_input_hint")
+                    };
+                    let te = TextEdit::multiline(&mut state.input)
+                        .hint_text(RichText::new(hint).size(13.0).color(theme.faint))
+                        .desired_width(ui.available_width())
+                        .desired_rows(2)
+                        .return_key(None)
+                        .font(egui::FontId::new(14.0, egui::FontFamily::Proportional))
+                        .margin(Margin::symmetric(10, 8))
+                        .text_color(theme.text);
+                    let resp = ui.add_enabled(!disabled, te);
+                    if state.focus_input && !disabled {
+                        resp.request_focus();
+                        state.focus_input = false;
+                    }
+                    let focused = resp.has_focus();
+                    let key = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift));
+                    let _ = (enter, shift);
+                    enter = key.0;
+                    shift = key.1;
+                    ui.add_space(6.0);
+
+                    let can_send = (!state.input.trim().is_empty() || listening) && !disabled;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let btn_w = 78.0;
-                        let mic_w = 66.0;
-                        let te_w = (ui.available_width() - btn_w - mic_w - 16.0).max(120.0);
-
                         // Mic / Stop toggle (matches the compact orb's controls).
                         // Stop stays available while the assistant waits for
                         // input, so it can also cancel the request.
@@ -654,10 +1239,10 @@ pub fn show(
                                     theme::lighten(theme.accent, 0.25)
                                 },
                             ))
-                            .corner_radius(CornerRadius::same(9))
-                            .min_size(Vec2::new(mic_w, 38.0));
+                            .corner_radius(CornerRadius::same(18))
+                            .min_size(Vec2::new(78.0, 36.0));
                         if ui
-                            .add_enabled(!confirm_pending, mic)
+                            .add_enabled(!disabled, mic)
                             .on_hover_text(mic_tip)
                             .clicked()
                         {
@@ -669,67 +1254,47 @@ pub fn show(
                             }
                         }
 
-                        let hint = if input_pending {
-                            super::input::tr(ctx.lang, "answer_wait_hint")
-                        } else if listening {
-                            ctx.t("chat_input_hint_listening")
-                        } else {
-                            ctx.t("chat_input_hint")
-                        };
-                        let te = TextEdit::multiline(&mut state.input)
-                            .hint_text(RichText::new(hint).size(12.5).color(theme.faint))
-                            .desired_width(te_w)
-                            .desired_rows(2)
-                            .return_key(None)
-                            .font(egui::FontId::new(13.5, egui::FontFamily::Proportional))
-                            .margin(Margin::symmetric(8, 7))
-                            .text_color(theme.text);
-                        let resp = ui.add_enabled(!composer_locked, te);
-                        let focused = resp.has_focus();
-                        let key =
-                            ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift));
-                        enter = key.0;
-                        shift = key.1;
-                        let can_send =
-                            (!state.input.trim().is_empty() || listening) && !composer_locked;
-                        let send_label = if listening {
-                            ctx.t("chat_send_voice")
-                        } else {
-                            ctx.t("chat_send")
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new(send_label)
-                                .color(Color32::from_rgb(3, 12, 20))
-                                .strong(),
-                        )
-                        .fill(if can_send {
-                            theme.accent
-                        } else {
-                            theme::mix(theme.accent, theme.card, 0.72)
-                        })
-                        .stroke(Stroke::new(1.0, theme.accent_border))
-                        .corner_radius(CornerRadius::same(9))
-                        .min_size(Vec2::new(btn_w, 38.0));
-                        let btn = ui.add_enabled(can_send, btn);
-                        let send_tip = if listening {
-                            ctx.t("chat_send_voice_tip")
-                        } else {
-                            ctx.t("chat_send_tip")
-                        };
-                        if btn.on_hover_text(send_tip).clicked() {
-                            send_requested = true;
-                        }
-                        // Enter sends; Shift+Enter inserts a newline (return_key is disabled
-                        // so the widget itself never inserts newlines).
-                        if focused && enter && !composer_locked {
-                            if shift {
-                                state.input.push('\n');
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let send_label = if listening {
+                                ctx.t("chat_send_voice")
                             } else {
+                                ctx.t("chat_send")
+                            };
+                            let send_tip = if listening {
+                                ctx.t("chat_send_voice_tip")
+                            } else {
+                                ctx.t("chat_send_tip")
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(format!("{send_label} ↑"))
+                                    .color(Color32::from_rgb(3, 12, 20))
+                                    .strong(),
+                            )
+                            .fill(if can_send {
+                                theme.accent
+                            } else {
+                                theme::mix(theme.accent, theme.card, 0.72)
+                            })
+                            .stroke(Stroke::new(1.0, theme.accent_border))
+                            .corner_radius(CornerRadius::same(18))
+                            .min_size(Vec2::new(88.0, 36.0));
+                            let btn = ui.add_enabled(can_send, btn);
+                            if btn.on_hover_text(send_tip).clicked() {
                                 send_requested = true;
                             }
-                        }
+                        });
                     });
-                    if send_requested && !composer_locked {
+
+                    // Enter sends; Shift+Enter inserts a newline (return_key is disabled
+                    // so the widget itself never inserts newlines).
+                    if focused && enter && !disabled {
+                        if shift {
+                            state.input.push('\n');
+                        } else {
+                            send_requested = true;
+                        }
+                    }
+                    if send_requested && !disabled {
                         if listening {
                             finish_requested = true;
                         } else {
@@ -744,6 +1309,11 @@ pub fn show(
         });
 
     let max_w = (ui.available_width() - 8.0).max(160.0);
+    // Regenerate only applies to the final assistant message of the transcript.
+    let last_assistant = msgs
+        .iter()
+        .rposition(|m| m.role == ChatRole::Assistant)
+        .filter(|&i| i + 1 == msgs.len());
     ScrollArea::vertical()
         .id_salt("chat_scroll")
         .max_height(ui.available_height().max(80.0))
@@ -763,12 +1333,26 @@ pub fn show(
                     ctx.t("chat_empty_title"),
                     ctx.t("chat_empty_body"),
                 );
+                if !viewing {
+                    suggestions(ui, ctx, state);
+                }
             } else {
                 for idx in 0..msgs.len() {
                     ui.scope(|ui| {
                         ui.set_width(max_w);
                         ui.set_max_width(max_w);
-                        message(ui, ctx, idx, msgs, &mut state.markdown, media_ui, mctx);
+                        message(
+                            ui,
+                            ctx,
+                            idx,
+                            msgs,
+                            last_assistant,
+                            viewing,
+                            busy,
+                            state,
+                            media_ui,
+                            mctx,
+                        );
                     });
                 }
                 // Live thinking preview while the model reasons (hidden while
@@ -888,6 +1472,29 @@ mod wrap_tests {
             BrainApiReason::NoKey,
         ] {
             assert!(!brain_chip_hover(Lang::En, false, Some(reason)).contains('\n'));
+        }
+    }
+
+    #[test]
+    fn reasoning_options_are_accepted_config_values() {
+        let opts = reasoning_options();
+        let values: Vec<&str> = opts.iter().map(|(v, _)| *v).collect();
+        assert_eq!(values, ["", "none", "low", "medium", "high"]);
+        assert!(crate::backend::llm::reasoning_is_off(opts[1].0));
+        assert!(!crate::backend::llm::reasoning_is_off(opts[0].0));
+        assert!(!crate::backend::llm::reasoning_is_off(opts[4].0));
+        for (value, key) in opts {
+            // The value is stored verbatim on the active profile.
+            let mut cfg = Config::default();
+            cfg.llm.profiles[0].reasoning_effort = value.to_string();
+            assert_eq!(cfg.active_profile().unwrap().reasoning_effort, value);
+            // Every option has a visible label in both languages.
+            for lang in [Lang::En, Lang::Id] {
+                assert!(
+                    !crate::i18n::t(lang, key).is_empty(),
+                    "missing i18n key {key}"
+                );
+            }
         }
     }
 

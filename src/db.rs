@@ -44,6 +44,20 @@ pub struct JobRunRecord {
     pub detail: Option<String>,
 }
 
+/// One row of the session history list (v0.18).
+#[derive(Clone, Debug)]
+pub struct SessionSummary {
+    pub id: String,
+    pub title: String,
+    pub created_at: String,
+    /// Last activity: newest message time, falling back to created_at.
+    pub last_at: String,
+    pub pinned: bool,
+    pub message_count: i64,
+    /// First 140 chars of the newest message (for cards/previews).
+    pub preview: String,
+}
+
 pub struct Database {
     conn: Connection,
 }
@@ -168,6 +182,7 @@ impl Database {
                  UPDATE jobs SET deliver = 'inbox' WHERE deliver IS NULL OR deliver = '';",
             )
             .map_err(|e| format!("migrate jobs v2: {e}"))?;
+        self.ensure_column("sessions", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(())
     }
 
@@ -211,19 +226,20 @@ impl Database {
         Ok(id)
     }
 
+    /// Insert a message and return its rowid (v0.18: used by chat edit/regenerate).
     pub fn insert_message(
         &self,
         session_id: &str,
         role: &str,
         content: &str,
-    ) -> Result<(), String> {
+    ) -> Result<i64, String> {
         self.conn
             .execute(
                 "INSERT INTO messages (session_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![session_id, role, content, Self::now()],
             )
             .map_err(|e| format!("insert message: {e}"))?;
-        Ok(())
+        Ok(self.conn.last_insert_rowid())
     }
 
     /// Chronological (role, content) pairs for a session.
@@ -249,6 +265,242 @@ impl Database {
         }
         out.reverse();
         Ok(out)
+    }
+
+    /// All sessions, pinned first then newest activity (v0.18 history list).
+    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>, String> {
+        self.query_sessions(None)
+    }
+
+    /// Sessions whose title OR any message content matches `query` (case-insensitive).
+    pub fn search_sessions(&self, query: &str) -> Result<Vec<SessionSummary>, String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return self.list_sessions();
+        }
+        self.query_sessions(Some(q))
+    }
+
+    fn query_sessions(&self, query: Option<&str>) -> Result<Vec<SessionSummary>, String> {
+        const COLS: &str = "s.id, s.title, s.created_at, s.pinned, \
+            COALESCE((SELECT MAX(m.created_at) FROM messages m WHERE m.session_id = s.id), s.created_at), \
+            (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id), \
+            COALESCE((SELECT m.content FROM messages m WHERE m.session_id = s.id ORDER BY m.id DESC LIMIT 1), '')";
+        let mut out: Vec<SessionSummary> = Vec::new();
+        let map = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SessionSummary> {
+            let preview: String = row.get(6)?;
+            let preview: String = preview
+                .replace(['\n', '\r'], " ")
+                .chars()
+                .take(140)
+                .collect();
+            Ok(SessionSummary {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                created_at: row.get(2)?,
+                pinned: row.get::<_, i64>(3)? != 0,
+                last_at: row.get(4)?,
+                message_count: row.get(5)?,
+                preview,
+            })
+        };
+        if let Some(q) = query {
+            // Escape LIKE wildcards so a literal % or _ in the query is not a wildcard.
+            let escaped = q
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pat = format!("%{escaped}%");
+            let sql = format!(
+                "SELECT {COLS} FROM sessions s \
+                 WHERE s.title LIKE ?1 ESCAPE '\\' OR EXISTS (\
+                   SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.content LIKE ?1 ESCAPE '\\')\
+                 ORDER BY s.pinned DESC, 5 DESC, s.rowid DESC"
+            );
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| format!("prepare search sessions: {e}"))?;
+            let rows = stmt
+                .query_map(params![pat], map)
+                .map_err(|e| format!("query search sessions: {e}"))?;
+            for r in rows {
+                out.push(r.map_err(|e| format!("row: {e}"))?);
+            }
+        } else {
+            let sql = format!(
+                "SELECT {COLS} FROM sessions s ORDER BY s.pinned DESC, 5 DESC, s.rowid DESC"
+            );
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| format!("prepare sessions: {e}"))?;
+            let rows = stmt
+                .query_map([], map)
+                .map_err(|e| format!("query sessions: {e}"))?;
+            for r in rows {
+                out.push(r.map_err(|e| format!("row: {e}"))?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Messages of one session in chronological order: (id, role, content, created_at).
+    pub fn session_messages(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<(i64, String, String, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, role, content, created_at FROM messages WHERE session_id = ?1 ORDER BY id")
+            .map_err(|e| format!("prepare session messages: {e}"))?;
+        let rows = stmt
+            .query_map(params![session_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|e| format!("query session messages: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("row: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn rename_session(&self, id: &str, title: &str) -> Result<(), String> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err("judul sesi tidak boleh kosong".into());
+        }
+        self.conn
+            .execute(
+                "UPDATE sessions SET title = ?1 WHERE id = ?2",
+                params![title, id],
+            )
+            .map_err(|e| format!("rename session: {e}"))?;
+        Ok(())
+    }
+
+    /// Delete a session together with its messages.
+    pub fn delete_session(&self, id: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM messages WHERE session_id = ?1", params![id])
+            .map_err(|e| format!("delete session messages: {e}"))?;
+        self.conn
+            .execute("DELETE FROM sessions WHERE id = ?1", params![id])
+            .map_err(|e| format!("delete session: {e}"))?;
+        Ok(())
+    }
+
+    pub fn set_session_pinned(&self, id: &str, pinned: bool) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE sessions SET pinned = ?1 WHERE id = ?2",
+                params![pinned as i64, id],
+            )
+            .map_err(|e| format!("pin session: {e}"))?;
+        Ok(())
+    }
+
+    /// Delete message rows from `db_id` onward (inclusive) within a session.
+    pub fn truncate_messages_from(&self, session_id: &str, db_id: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM messages WHERE session_id = ?1 AND id >= ?2",
+                params![session_id, db_id],
+            )
+            .map_err(|e| format!("truncate messages: {e}"))?;
+        Ok(())
+    }
+
+    /// Auto-title a generically titled session from its first user message.
+    /// Leaves user-renamed / already-specific titles alone. Returns the new title.
+    pub fn maybe_auto_title(
+        &self,
+        session_id: &str,
+        first_user_text: &str,
+    ) -> Result<Option<String>, String> {
+        let title: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT title FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(title) = title else { return Ok(None) };
+        let generic = matches!(title.trim(), "" | "Percakapan" | "Percakapan baru");
+        if !generic {
+            return Ok(None);
+        }
+        let mut new_title: String = first_user_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if new_title.is_empty() {
+            return Ok(None);
+        }
+        let max = 48usize;
+        if new_title.chars().count() > max {
+            new_title = new_title.chars().take(max - 1).collect::<String>() + "…";
+        }
+        self.conn
+            .execute(
+                "UPDATE sessions SET title = ?1 WHERE id = ?2",
+                params![new_title, session_id],
+            )
+            .map_err(|e| format!("auto title session: {e}"))?;
+        Ok(Some(new_title))
+    }
+
+    /// Newest user message of a session: (row id, content).
+    pub fn last_user_message(&self, session_id: &str) -> Result<Option<(i64, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, content FROM messages WHERE session_id = ?1 AND role = 'user' ORDER BY id DESC LIMIT 1")
+            .map_err(|e| format!("prepare last user msg: {e}"))?;
+        let mut rows = stmt
+            .query_map(params![session_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("query last user msg: {e}"))?;
+        match rows.next() {
+            Some(r) => Ok(Some(r.map_err(|e| format!("row: {e}"))?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn session_title(&self, id: &str) -> Result<Option<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT title FROM sessions WHERE id = ?1")
+            .map_err(|e| format!("prepare session title: {e}"))?;
+        let mut rows = stmt
+            .query_map(params![id], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("query session title: {e}"))?;
+        match rows.next() {
+            Some(r) => Ok(Some(r.map_err(|e| format!("row: {e}"))?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Role of one message row belonging to `session_id` (None when absent).
+    pub fn message_role(&self, session_id: &str, db_id: i64) -> Result<Option<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT role FROM messages WHERE session_id = ?1 AND id = ?2")
+            .map_err(|e| format!("prepare message role: {e}"))?;
+        let mut rows = stmt
+            .query_map(params![session_id, db_id], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("query message role: {e}"))?;
+        match rows.next() {
+            Some(r) => Ok(Some(r.map_err(|e| format!("row: {e}"))?)),
+            None => Ok(None),
+        }
     }
 
     // ── facts (long-term memory) ───────────────────────────────────────
@@ -730,5 +982,78 @@ impl Database {
             )
             .map_err(|e| format!("usage totals: {e}"))?;
         Ok(row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sessions_list_search_pin_rename_delete_and_auto_title() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let s1 = db.create_session("Percakapan").unwrap();
+        let id1 = db.insert_message(&s1, "user", "Halo, apa kabar?").unwrap();
+        let _ = db.insert_message(&s1, "assistant", "Baik!").unwrap();
+        let s2 = db.create_session("Percakapan baru").unwrap();
+        let _ = db.insert_message(&s2, "user", "Resep nasi goreng").unwrap();
+
+        // Auto-title from first user message; a specific title is left alone.
+        assert_eq!(
+            db.maybe_auto_title(&s1, "Halo, apa kabar?")
+                .unwrap()
+                .as_deref(),
+            Some("Halo, apa kabar?")
+        );
+        assert!(db.maybe_auto_title(&s1, "lain").unwrap().is_none());
+
+        // Newest activity first; the newly-inserted s2 has the latest message.
+        let list = db.list_sessions().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, s2);
+        assert_eq!(list[0].message_count, 1);
+        assert_eq!(list[1].id, s1);
+        assert_eq!(list[1].message_count, 2);
+
+        // Search covers message content and title; LIKE wildcards are escaped.
+        let hits = db.search_sessions("nasi").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, s2);
+        let hits = db.search_sessions("kabar").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, s1);
+        assert!(db.search_sessions("%").unwrap().is_empty());
+        assert!(db.search_sessions("_").unwrap().is_empty());
+
+        // Pin sorts the session to the top regardless of activity.
+        db.set_session_pinned(&s1, true).unwrap();
+        let list = db.list_sessions().unwrap();
+        assert_eq!(list[0].id, s1);
+        assert!(list[0].pinned);
+
+        // Rename + session lookup.
+        db.rename_session(&s2, "Masak").unwrap();
+        assert_eq!(db.session_title(&s2).unwrap().as_deref(), Some("Masak"));
+        assert!(db.rename_session(&s2, "  ").is_err());
+
+        // Last user message + role lookup + truncate.
+        let (uid, text) = db.last_user_message(&s2).unwrap().unwrap();
+        assert_eq!(text, "Resep nasi goreng");
+        assert_eq!(db.message_role(&s2, uid).unwrap().as_deref(), Some("user"));
+        db.truncate_messages_from(&s2, uid).unwrap();
+        assert!(db.last_user_message(&s2).unwrap().is_none());
+
+        // session_messages keeps DB row ids (used by chat edit/regenerate).
+        let msgs = db.session_messages(&s1).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].0, id1);
+        assert_eq!(msgs[0].1, "user");
+
+        // Delete removes the session and its messages.
+        db.delete_session(&s1).unwrap();
+        assert!(db.session_title(&s1).unwrap().is_none());
+        assert!(db.session_messages(&s1).unwrap().is_empty());
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
+        assert_eq!(db.list_sessions().unwrap()[0].id, s2);
     }
 }

@@ -8,7 +8,7 @@
 //! and bubble messages into backend messages).
 //!
 //! If the overlay cannot start (binary missing, QML error, crash), `sync_orb`
-//! reports fallback=true so `window_mode="orb"` can fall back to the compact
+//! reports fallback=true so the UI can skip orb-dependent visuals (v0.18: the
 //! 420×420 window; `tampilkan` falls back to egui artifact windows.
 
 use crate::config::AppPaths;
@@ -1086,25 +1086,14 @@ fn set_pin(shared: &Shared, pin: bool) -> Result<(), String> {
 }
 
 /// Called once per UI frame: keep the overlay/orb in sync with the app state.
-/// Returns `true` when `window_mode="orb"` should fall back to the compact
-/// window (overlay disabled, missing, or failed to start).
+/// Called once per UI frame: keep the overlay/orb in sync with app state.
+/// v0.18: the orb overlay is always active alongside the dashboard (compact
+/// mode removed); returns `true` when the overlay is unavailable.
 pub fn sync_orb(shared: &Shared) -> bool {
-    let (
-        mode,
-        overlay_enabled,
-        orb_enabled,
-        plugin_enabled,
-        auto_hide,
-        pinned,
-        orb_visible,
-        state,
-        wake_verifying,
-    ) = {
+    let (overlay_enabled, orb_enabled, auto_hide, pinned, orb_visible, state, wake_verifying) = {
         let s = shared.lock().unwrap_or_else(|p| p.into_inner());
         (
-            s.config.ui.window_mode.clone(),
             s.config.overlay.enabled,
-            s.config.overlay.orb_enabled,
             s.config.overlay.orb_enabled,
             s.config.ui.orb_auto_hide_ms,
             s.config.ui.orb_pin,
@@ -1113,19 +1102,11 @@ pub fn sync_orb(shared: &Shared) -> bool {
             s.wake_verifying,
         )
     };
-    let orb_mode = mode == "orb";
-    if !orb_mode {
-        // Compact/full: make sure a leftover orb is hidden.
+    if !overlay_enabled || !orb_enabled {
         if orb_visible {
             let _ = orb_hide_inner(shared);
         }
         return false;
-    }
-    if !overlay_enabled || !orb_enabled || !plugin_enabled {
-        if orb_visible {
-            let _ = orb_hide_inner(shared);
-        }
-        return true;
     }
     // Ensure process; rate-limit failed/startup attempts so the UI doesn't stall.
     if !client().connected.load(Ordering::SeqCst) {
@@ -1229,18 +1210,17 @@ pub fn sync_orb(shared: &Shared) -> bool {
     false
 }
 
-/// Prewarm the overlay process in the background when `window_mode="orb"`.
+/// Prewarm the overlay process in the background when overlay+orb are enabled.
 pub fn prewarm(shared: &Shared) {
-    let (mode, enabled, orb_enabled, prewarm) = {
+    let (enabled, orb_enabled, prewarm) = {
         let s = shared.lock().unwrap_or_else(|p| p.into_inner());
         (
-            s.config.ui.window_mode.clone(),
             s.config.overlay.enabled,
             s.config.overlay.orb_enabled,
             s.config.overlay.prewarm,
         )
     };
-    if mode != "orb" || !enabled || !orb_enabled || !prewarm {
+    if !enabled || !orb_enabled || !prewarm {
         return;
     }
     let sh = shared.clone();
@@ -1404,7 +1384,7 @@ pub fn orb_cli(arg: &str, shared: &Shared, _tx: &BackendTx) -> Result<String, St
                 "x": s.overlay.orb_x,
                 "y": s.overlay.orb_y,
                 "bubble_open": s.overlay.orb_bubble_open,
-                "window_mode": s.config.ui.window_mode,
+                "window_mode": "dashboard",
                 "auto_hide_ms": s.config.ui.orb_auto_hide_ms,
             });
             Ok(serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string()))
@@ -1501,7 +1481,7 @@ pub fn toast(shared: &Shared, text: &str, ttl_ms: u64) -> Result<(), String> {
     let (orb_mode, enabled, running, active) = {
         let s = shared.lock().unwrap_or_else(|p| p.into_inner());
         (
-            s.config.ui.window_mode == "orb",
+            true,
             s.config.overlay.enabled && s.config.overlay.orb_enabled,
             s.overlay.running,
             s.overlay.active,

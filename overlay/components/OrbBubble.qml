@@ -19,6 +19,9 @@ Item {
     readonly property real editH: Math.min(Math.max(input.contentHeight, 22), maxEditH)
     readonly property real bubbleH: 12 + editH + 10 + 36 + 12
     readonly property bool listening: app ? app.orbState === "listening" : false
+    // v0.18: Stop/Cancel is available whenever the assistant is busy — users
+    // often misspeak and need to cut the turn short (bubble + orb menu).
+    readonly property bool busy: app ? (app.orbState !== "idle" && app.orbState !== "offline" && app.orbState !== "error") : false
 
     // Placement: above the orb, flip below when there is no room; clamp on screen.
     readonly property real bx: {
@@ -270,6 +273,32 @@ Item {
                 }
             }
 
+            // Stop / Batalkan (v0.18): visible whenever listening/thinking/executing/speaking.
+            Rectangle {
+                id: stopBtn
+                visible: root.busy
+                width: 36
+                height: 36
+                radius: 10
+                color: cancelMouse.containsMouse ? root.th.withAlpha(root.th.error, 0.28) : root.th.withAlpha(root.th.error, 0.14)
+                border.color: root.th.withAlpha(root.th.error, 0.55)
+                border.width: 1
+                Behavior on color { ColorAnimation { duration: 120 } }
+                Text {
+                    anchors.centerIn: parent
+                    text: "\u25A0"
+                    color: root.th.error
+                    font.pixelSize: 11
+                }
+                MouseArea {
+                    id: cancelMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.app.stopTurn()
+                }
+            }
+
             // Kirim (primary; disabled when empty)
             Rectangle {
                 id: sendBtn
@@ -298,7 +327,7 @@ Item {
                 }
             }
 
-            Item { width: Math.max(0, btnRow.width - 68 - 68 - 8 * 3 - dashBtn.width); height: 1 }
+            Item { width: Math.max(0, btnRow.width - 68 - 68 - (stopBtn.visible ? stopBtn.width + 8 : 0) - 8 * 3 - dashBtn.width); height: 1 }
 
             // Buka dashboard
             Rectangle {

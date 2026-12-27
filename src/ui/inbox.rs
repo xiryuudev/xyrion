@@ -6,8 +6,8 @@
 //! messages they delivered.
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke,
-    TextWrapMode, Ui, Vec2,
+    self, Align, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke,
+    TextWrapMode, Ui,
 };
 
 use crate::state::{BackendMsg, InboxItem};
@@ -30,7 +30,7 @@ pub fn show(ui: &mut Ui, ctx: &Ctx) {
                 widgets::pill(
                     ui,
                     &format!("{} {}", unread, ctx.t("inbox_unread")),
-                    Color32::from_rgb(3, 12, 20),
+                    theme.bg,
                     theme.accent,
                 );
                 ui.add_space(4.0);
@@ -53,71 +53,29 @@ pub fn show(ui: &mut Ui, ctx: &Ctx) {
             ui.set_width(ui.available_width());
 
             if inbox.is_empty() {
-                Frame::new()
-                    .fill(theme.card)
-                    .stroke(Stroke::new(1.0, theme.border))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::symmetric(16, 18))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.vertical_centered(|ui| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(46.0), egui::Sense::hover());
-                            let c = rect.center();
-                            let p = ui.painter();
-                            p.circle_filled(c, 21.0, theme::with_alpha(theme.accent, 0.07));
-                            p.circle_stroke(
-                                c,
-                                21.0,
-                                Stroke::new(1.2, theme::with_alpha(theme.accent, 0.35)),
-                            );
-                            // Simple envelope mark.
-                            let env = egui::Rect::from_center_size(c, Vec2::new(18.0, 12.0));
-                            p.rect_stroke(
-                                env,
-                                CornerRadius::same(2),
-                                Stroke::new(1.2, theme.accent_bright),
-                                egui::StrokeKind::Inside,
-                            );
-                            p.add(egui::Shape::line(
-                                vec![
-                                    egui::pos2(env.min.x + 1.0, env.min.y + 2.0),
-                                    egui::pos2(c.x, c.y + 2.0),
-                                    egui::pos2(env.max.x - 1.0, env.min.y + 2.0),
-                                ],
-                                Stroke::new(1.2, theme.accent_bright),
-                            ));
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(ctx.t("inbox_empty_title"))
-                                    .size(15.0)
-                                    .strong()
-                                    .color(theme.text),
-                            );
-                            ui.add_space(4.0);
-                            ui.add(
-                                Label::new(
-                                    RichText::new(ctx.t("inbox_empty_body"))
-                                        .size(12.0)
-                                        .color(theme.muted),
-                                )
-                                .wrap_mode(TextWrapMode::Wrap),
-                            );
-                            ui.add_space(2.0);
-                            ui.add(
-                                Label::new(
-                                    RichText::new(ctx.t("inbox_empty_jobs_hint"))
-                                        .size(10.5)
-                                        .color(theme.faint),
-                                )
-                                .wrap_mode(TextWrapMode::Wrap),
-                            );
-                        });
+                theme::card_frame(theme, 16).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    widgets::empty_state(
+                        ui,
+                        theme,
+                        ctx.t("inbox_empty_title"),
+                        ctx.t("inbox_empty_body"),
+                    );
+                    ui.vertical_centered(|ui| {
+                        ui.add(
+                            Label::new(
+                                RichText::new(ctx.t("inbox_empty_jobs_hint"))
+                                    .size(10.5)
+                                    .color(theme.faint),
+                            )
+                            .wrap_mode(TextWrapMode::Wrap),
+                        );
                     });
+                });
             } else {
                 for item in inbox.iter().rev() {
                     inbox_card(ui, ctx, item);
-                    ui.add_space(7.0);
+                    ui.add_space(8.0);
                 }
             }
             ui.add_space(8.0);
@@ -140,8 +98,8 @@ fn inbox_card(ui: &mut Ui, ctx: &Ctx, item: &InboxItem) {
     Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(13, 10))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -155,12 +113,7 @@ fn inbox_card(ui: &mut Ui, ctx: &Ctx, item: &InboxItem) {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                         if unread {
-                            widgets::pill(
-                                ui,
-                                ctx.t("inbox_unread"),
-                                Color32::from_rgb(3, 12, 20),
-                                theme.accent,
-                            );
+                            widgets::pill(ui, ctx.t("inbox_unread"), theme.bg, theme.accent);
                         } else {
                             widgets::pill(ui, ctx.t("inbox_read"), theme.faint, theme.card_hi);
                         }
@@ -213,7 +166,7 @@ fn inbox_card(ui: &mut Ui, ctx: &Ctx, item: &InboxItem) {
             if unread {
                 let content = ui.min_rect();
                 let bar = egui::Rect::from_min_size(
-                    egui::pos2(content.min.x - 10.0, content.min.y + 2.0),
+                    egui::pos2(content.min.x - 11.0, content.min.y + 2.0),
                     egui::vec2(2.5, (content.height() - 4.0).max(8.0)),
                 );
                 ui.painter()

@@ -5146,3 +5146,96 @@ fn live_voice_turn_streams_audio_and_returns_the_transcript() {
     let _ = server.join();
     let _ = fs::remove_dir_all(root);
 }
+
+// ── v0.18: session history handlers ─────────────────────────────────────────
+//
+// Offline: the session handlers only touch SQLite + shared state (no HTTP,
+// no tools). Export is pointed at the temp dir via HOME so the user's real
+// ~/Downloads is never touched.
+
+#[test]
+fn v018_session_handlers_open_resume_rename_pin_export_delete() {
+    let saved_home = std::env::var("HOME").ok();
+    let (mut worker, shared, root) = live_worker(test_config(0), "v018-sessions");
+    let s1 = worker.db.create_session("Percakapan").unwrap();
+    let _ = worker
+        .db
+        .insert_message(&s1, "user", "Halo dari sesi satu")
+        .unwrap();
+    let _ = worker
+        .db
+        .insert_message(&s1, "assistant", "Hai juga")
+        .unwrap();
+    let s2 = worker.db.create_session("Percakapan baru").unwrap();
+    let _ = worker
+        .db
+        .insert_message(&s2, "user", "Topik kedua tentang kopi")
+        .unwrap();
+    worker.session_id = s1.clone();
+    with_shared(&shared, |s| s.active_session = s1.clone());
+    worker.refresh_sessions();
+
+    // Open = read-only preview: transcript shown, active session unchanged.
+    worker.handle_open_session(&s2);
+    with_shared(&shared, |s| {
+        assert_eq!(s.viewing_session.as_deref(), Some(s2.as_str()));
+        assert_eq!(s.active_session, s1);
+        assert_eq!(s.conversation.len(), 1);
+        assert!(s.conversation[0].text.contains("kopi"));
+        assert!(s.conversation[0].db_id.is_some());
+    });
+    assert_eq!(worker.session_id, s1);
+
+    // Continue = session becomes active, preview flag cleared.
+    worker.handle_resume_session(&s2);
+    assert_eq!(worker.session_id, s2);
+    with_shared(&shared, |s| {
+        assert!(s.viewing_session.is_none());
+        assert_eq!(s.active_session, s2);
+    });
+
+    // Rename + pin reflected in the shared list (pinned sorts first).
+    worker.handle_rename_session(&s2, "Kopi");
+    worker.handle_pin_session(&s2, true);
+    with_shared(&shared, |s| {
+        assert_eq!(s.sessions[0].id, s2);
+        assert_eq!(s.sessions[0].title, "Kopi");
+        assert!(s.sessions[0].pinned);
+    });
+
+    // Search by message content filters the shared list; empty restores it.
+    worker.handle_search_sessions("sesi satu");
+    with_shared(&shared, |s| {
+        assert_eq!(s.sessions.len(), 1);
+        assert_eq!(s.sessions[0].id, s1);
+    });
+    worker.handle_search_sessions("");
+    with_shared(&shared, |s| assert_eq!(s.sessions.len(), 2));
+
+    // Export writes a Markdown file under data_dir/exports (HOME has no Downloads).
+    std::env::set_var("HOME", &root);
+    worker.handle_export_session(Some(&s1));
+    let exp_dir = root.join("data").join("exports");
+    let files: Vec<_> = std::fs::read_dir(&exp_dir)
+        .expect("exports dir")
+        .filter_map(|e| e.ok())
+        .collect();
+    assert_eq!(files.len(), 1, "satu file export");
+    let md = std::fs::read_to_string(files[0].path()).unwrap();
+    assert!(md.contains("# Percakapan"), "judul: {md}");
+    assert!(md.contains("Halo dari sesi satu"));
+    assert!(md.contains("Hai juga"));
+    assert!(md.contains("## Kamu") && md.contains("## Xyrion"));
+
+    // Deleting the active session creates a fresh one and clears the chat.
+    worker.handle_delete_session(&s2);
+    assert_ne!(worker.session_id, s2);
+    assert!(worker.db.session_title(&s2).unwrap().is_none());
+    with_shared(&shared, |s| assert!(s.conversation.is_empty()));
+
+    match saved_home {
+        Some(v) => std::env::set_var("HOME", v),
+        None => std::env::remove_var("HOME"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

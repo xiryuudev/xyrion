@@ -9,7 +9,6 @@
 pub mod activity;
 pub mod artifacts;
 pub mod chat;
-pub mod compact;
 pub mod dashboard;
 pub mod diff;
 pub mod icon;
@@ -21,6 +20,8 @@ pub mod media;
 pub mod memory;
 pub mod orb;
 pub mod overlay;
+pub mod palette;
+pub mod sessions;
 pub mod settings;
 pub mod skills;
 pub mod theme;
@@ -33,8 +34,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, Stroke, Ui,
-    UiBuilder, Vec2,
+    self, Align, CornerRadius, Frame, Label, Layout, Margin, RichText, Stroke, Ui, UiBuilder, Vec2,
 };
 use eframe::NativeOptions;
 
@@ -91,7 +91,7 @@ fn screenshot_tab_from_env() -> Option<String> {
 
 /// Launch the GUI. Builds borderless [`NativeOptions`] from the saved config
 /// (plus the hidden screenshot test hooks) and runs eframe.
-pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String> {
+pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths, autostart: bool) -> Result<(), String> {
     let cfg = {
         let s = shared.lock().unwrap_or_else(|p| p.into_inner());
         s.config.clone()
@@ -99,9 +99,7 @@ pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String>
 
     // Hidden screenshot self-test hooks.
     let shot_path = screenshot_path_from_env();
-    let shot_tab = screenshot_tab_from_env();
-    let shot_full = env_flag("XYRION_UI_SCREENSHOT_FULL");
-
+    let _ = screenshot_tab_from_env();
     // winit's Wayland backend cannot hide/show toplevel windows (`set_visible`
     // is a no-op), which breaks hide-to-tray and start-hidden. When the tray is
     // enabled and an X server (XWayland) is available, run the window through
@@ -111,8 +109,7 @@ pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String>
     let saved_wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
     let saved_wayland_socket = std::env::var("WAYLAND_SOCKET").ok();
     let wayland_present = saved_wayland_display.is_some() || saved_wayland_socket.is_some();
-    let orb_mode_start = cfg.ui.window_mode == "orb";
-    let force_x11 = (cfg.ui.tray_enabled || orb_mode_start)
+    let force_x11 = cfg.ui.tray_enabled
         && shot_path.is_none()
         && wayland_present
         && std::env::var_os("DISPLAY").is_some();
@@ -120,14 +117,7 @@ pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String>
         std::env::remove_var("WAYLAND_DISPLAY");
         std::env::remove_var("WAYLAND_SOCKET");
     }
-    let expanded = cfg.ui.window_mode == "full"
-        || shot_full
-        || (shot_path.is_some()
-            && shot_tab
-                .as_deref()
-                .map(|tab| tab != "chat")
-                .unwrap_or(false));
-    let mut initial_size = window_size_for(expanded, &cfg.ui);
+    let mut initial_size = window_size_for(true, &cfg.ui);
     // Optional hidden testing hook: override the frame size for tall/wide
     // screenshots, e.g. XYRION_UI_SCREENSHOT_SIZE=1180x1600.
     if let Ok(raw) = std::env::var("XYRION_UI_SCREENSHOT_SIZE") {
@@ -144,17 +134,15 @@ pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String>
         .with_transparent(false)
         .with_resizable(true)
         .with_inner_size(initial_size);
-    // The compact orb is a fixed-size floating window. Setting min == max makes
-    // tiling compositors (e.g. niri) open it floating at exactly that size.
-    // The dashboard is resizable, except in screenshot self-test mode where we
-    // pin the exact 1180×780 frame.
-    if !expanded || shot_path.is_some() {
+    // v0.18: the dashboard is the only window mode (compact removed). It is
+    // resizable, except in screenshot self-test mode where the frame is pinned.
+    if shot_path.is_some() {
         viewport = viewport
             .with_min_inner_size(initial_size)
             .with_max_inner_size(initial_size);
     } else {
         viewport = viewport
-            .with_min_inner_size(Vec2::new(900.0, 600.0))
+            .with_min_inner_size(Vec2::new(1000.0, 640.0))
             .with_max_inner_size(Vec2::new(10_000.0, 10_000.0));
     }
     if cfg.ui.always_on_top {
@@ -163,9 +151,10 @@ pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String>
 
     let tray = tray::TrayState::spawn(cfg.ui.tray_enabled && shot_path.is_none());
     let hide_supported = !wayland_present || force_x11;
-    let start_hidden = ((tray.active && cfg.ui.start_hidden) || orb_mode_start)
-        && shot_path.is_none()
-        && hide_supported;
+    // Dashboard shows by default. Hidden start only for login autostart
+    // (`--autostart`) or when the user enabled start_hidden in Settings.
+    let start_hidden =
+        tray.active && (autostart || cfg.ui.start_hidden) && shot_path.is_none() && hide_supported;
     if start_hidden {
         viewport = viewport.with_visible(false);
     }
@@ -201,35 +190,26 @@ pub fn run(shared: Shared, tx: BackendTx, paths: AppPaths) -> Result<(), String>
     .map_err(|e| format!("eframe: {e}"))
 }
 
-/// Window size for compact vs dashboard mode.
-pub fn window_size_for(expanded: bool, ui: &UiConfig) -> Vec2 {
-    if expanded {
-        Vec2::new(1180.0, 780.0)
-    } else {
-        Vec2::splat(ui.compact_size.clamp(300.0, 700.0))
-    }
+/// Dashboard window size (v0.18: compact mode removed; always the dashboard).
+pub fn window_size_for(_expanded: bool, _ui: &UiConfig) -> Vec2 {
+    Vec2::new(1280.0, 820.0)
 }
 
-/// Switch compact ↔ dashboard, resizing the window via `ViewportCommand::InnerSize`.
+/// Kept for callers that used to toggle compact/dashboard; v0.18 always stays
+/// on the dashboard (no-op unless a size change is requested).
 pub fn set_expanded(ctx: &egui::Context, expanded: &mut bool, target: bool, ui: &UiConfig) {
-    if *expanded == target {
-        return;
-    }
     *expanded = target;
-    let size = window_size_for(target, ui);
     if target {
-        // Dashboard: resizable, comfortably sized.
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(900.0, 600.0)));
+        let size = window_size_for(true, ui);
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(
+            1000.0, 640.0,
+        )));
         ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(Vec2::new(
             10_000.0, 10_000.0,
         )));
-    } else {
-        // Compact: fixed-size square orb (opens floating on tiling compositors).
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(size));
-        ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(size));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        ctx.request_repaint();
     }
-    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-    ctx.request_repaint();
 }
 
 // ─────────────────────────────── tabs ───────────────────────────────────────
@@ -237,6 +217,7 @@ pub fn set_expanded(ctx: &egui::Context, expanded: &mut bool, target: bool, ui: 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Chat,
+    Sessions,
     Activity,
     Skills,
     Diff,
@@ -249,6 +230,7 @@ pub enum Tab {
 impl Tab {
     pub fn from_env(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
+            "sessions" | "sesi" | "history" | "riwayat" => Tab::Sessions,
             "activity" | "aktivitas" => Tab::Activity,
             "skills" | "skill" => Tab::Skills,
             "diff" => Tab::Diff,
@@ -280,6 +262,7 @@ pub fn state_key(state: AssistantState) -> &'static str {
 fn tab_key(tab: Tab) -> &'static str {
     match tab {
         Tab::Chat => "tab_chat",
+        Tab::Sessions => "tab_sessions",
         Tab::Activity => "tab_activity",
         Tab::Skills => "tab_skills",
         Tab::Diff => "tab_diff",
@@ -328,6 +311,10 @@ pub struct Snapshot {
     pub toasts: Vec<Toast>,
     pub usage: UsageStats,
     pub active_session: String,
+    /// v0.18 session history snapshot.
+    pub sessions: Vec<crate::db::SessionSummary>,
+    pub viewing_session: Option<String>,
+    pub session_query: String,
     pub cancel: Arc<AtomicBool>,
     pub thinking: ThinkingState,
     pub model_catalog: Vec<ModelEntry>,
@@ -371,6 +358,9 @@ impl Snapshot {
             toasts: s.toasts.clone(),
             usage: s.usage.clone(),
             active_session: s.active_session.clone(),
+            sessions: s.sessions.clone(),
+            viewing_session: s.viewing_session.clone(),
+            session_query: s.session_query.clone(),
             cancel: s.cancel.clone(),
             thinking: s.thinking.clone(),
             model_catalog: s.model_catalog.clone(),
@@ -387,6 +377,7 @@ impl Snapshot {
         if expanded {
             match tab {
                 Tab::Chat => snap.conversation = s.conversation.clone(),
+                Tab::Sessions => {}
                 Tab::Activity => snap.activity = s.activity.clone(),
                 Tab::Skills => snap.skills = s.skills.clone(),
                 Tab::Diff => snap.diffs = s.diffs.clone(),
@@ -443,11 +434,12 @@ pub struct App {
     orb: Orb,
     start: Instant,
     frame_no: u64,
-    expanded: bool,
     tab: Tab,
-    applied_accent: String,
+    applied_theme: String,
     smoothed_level: f32,
     chat: chat::ChatUi,
+    sessions: sessions::SessionsUi,
+    palette: palette::PaletteUi,
     activity: activity::ActivityUi,
     skills: skills::SkillsUi,
     memory: memory::MemoryUi,
@@ -461,9 +453,9 @@ pub struct App {
     quitting: bool,
     last_show_request: u64,
     last_focus_chat_request: u64,
-    /// `window_mode="orb"` fell back to the compact window (overlay unavailable).
-    orb_fallback: bool,
     minimized_prev: bool,
+    /// Hidden screenshot/e2e hook: open this session read-only on frame 3.
+    shot_session: Option<String>,
     artifacts: artifacts::ArtifactWindows,
     input_ui: input::InputUi,
     media_ui: media::MediaUi,
@@ -508,13 +500,7 @@ impl App {
                 warned: false,
             }
         });
-        let expanded = cfg.ui.window_mode == "full"
-            || shot_full
-            || (shot.is_some()
-                && shot_tab
-                    .as_deref()
-                    .map(|tab| tab != "chat")
-                    .unwrap_or(false));
+        let _ = shot_full;
         let tab = shot_tab.as_deref().map(Tab::from_env).unwrap_or(Tab::Chat);
 
         let theme = Theme::from_config(&cfg.ui);
@@ -530,11 +516,18 @@ impl App {
             orb,
             start: Instant::now(),
             frame_no: 0,
-            expanded,
             tab,
-            applied_accent: cfg.ui.accent.clone(),
+            applied_theme: String::new(),
             smoothed_level: 0.0,
             chat: chat::ChatUi::default(),
+            sessions: sessions::SessionsUi::default(),
+            palette: {
+                let mut p = palette::PaletteUi::default();
+                if env_flag("XYRION_UI_PALETTE") {
+                    p.toggle();
+                }
+                p
+            },
             activity: activity::ActivityUi::default(),
             skills: skills::SkillsUi::default(),
             memory: memory::MemoryUi::default(),
@@ -548,8 +541,8 @@ impl App {
             quitting: false,
             last_show_request: 0,
             last_focus_chat_request: 0,
-            orb_fallback: false,
             minimized_prev: false,
+            shot_session: std::env::var("XYRION_UI_SCREENSHOT_SESSION").ok(),
             artifacts: artifacts::ArtifactWindows::default(),
             input_ui: input::InputUi::default(),
             media_ui: media::MediaUi::new(),
@@ -557,10 +550,9 @@ impl App {
         }
     }
 
-    /// Open the full dashboard window (from orb double-click, bubble, menu or tray).
+    /// Open/surface the dashboard window (orb double-click, bubble, menu, tray,
+    /// or a second desktop launch via IPC `dashboard`).
     fn open_dashboard(&mut self, ctx: &egui::Context, ui: &UiConfig) {
-        self.tab = Tab::Chat;
-        set_expanded(ctx, &mut self.expanded, true, ui);
         self.reveal_window(ctx, false, ui);
         ctx.request_repaint();
     }
@@ -679,6 +671,17 @@ impl App {
                             ctx.request_repaint();
                         }
                         "dashboard" => self.open_dashboard(ctx, ui),
+                        // v0.18: Stop/Cancel from the orb right-click menu.
+                        "stop" => {
+                            crate::state::with_shared(&self.shared, |s| {
+                                s.cancel.store(true, Ordering::SeqCst);
+                            });
+                            let _ = self.tx.send(BackendMsg::Stop);
+                            crate::state::with_shared(&self.shared, |s| {
+                                s.toast("Dibatalkan", false);
+                            });
+                            ctx.request_repaint();
+                        }
                         "quit" => self.quit(ctx),
                         _ => {}
                     }
@@ -715,6 +718,17 @@ impl App {
                     } else {
                         let _ = self.tx.send(BackendMsg::Stop);
                     }
+                    ctx.request_repaint();
+                }
+                // v0.18: Stop/Cancel from the orb bubble (busy states).
+                "orb_bubble_stop" => {
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.cancel.store(true, Ordering::SeqCst);
+                    });
+                    let _ = self.tx.send(BackendMsg::Stop);
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.toast("Dibatalkan", false);
+                    });
                     ctx.request_repaint();
                 }
                 "orb_bubble_close" => {
@@ -755,11 +769,8 @@ impl App {
         }
     }
 
-    fn reveal_window(&mut self, ctx: &egui::Context, compact_if_hidden: bool, ui: &UiConfig) {
+    fn reveal_window(&mut self, ctx: &egui::Context, _compact_if_hidden: bool, _ui: &UiConfig) {
         let was_hidden = self.hidden;
-        if was_hidden && compact_if_hidden {
-            set_expanded(ctx, &mut self.expanded, false, ui);
-        }
         if was_hidden {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -859,22 +870,23 @@ impl eframe::App for App {
         let now = self.start.elapsed().as_secs_f32();
 
         // Clone what this frame needs, then release the shared lock.
-        let snap = Snapshot::capture(&self.shared, self.expanded, self.tab);
+        let snap = Snapshot::capture(&self.shared, true, self.tab);
         let lang = resolve(&snap.config.ui.language);
         let theme = Theme::from_config(&snap.config.ui);
         let mctx = crate::media::MediaCtx::from_config(&self.paths, &snap.config);
         self.media_ui.set_lang(lang);
-        if self.applied_accent != snap.config.ui.accent {
+        let theme_key = format!(
+            "{}|{}|{:.2}",
+            snap.config.ui.theme_preset, snap.config.ui.accent, snap.config.ui.intensity
+        );
+        if self.applied_theme != theme_key {
             theme.apply(&ctx);
-            self.applied_accent = snap.config.ui.accent.clone();
+            self.applied_theme = theme_key;
         }
-        let orb_mode = snap.config.ui.window_mode == "orb";
-        // Overlay/orb: keep the QML process in sync with app state; in orb mode
-        // `fallback=true` means the overlay is unavailable and the compact
-        // window should take over.
-        let mut orb_fallback = false;
+        // Overlay/orb: keep the QML process in sync with app state (v0.18: the
+        // orb overlay is always active alongside the dashboard window).
         if self.shot.is_none() {
-            orb_fallback = crate::overlay::sync_orb(&self.shared);
+            let _ = crate::overlay::sync_orb(&self.shared);
         }
         let orb_events = crate::overlay::drain_events();
         self.handle_overlay_events(&ctx, orb_events, &snap.config.ui);
@@ -905,12 +917,10 @@ impl eframe::App for App {
                 tray::TrayAction::NewChat => {
                     let _ = self.tx.send(BackendMsg::NewSession);
                     self.tab = Tab::Chat;
-                    set_expanded(&ctx, &mut self.expanded, true, &snap.config.ui);
                     self.reveal_window(&ctx, false, &snap.config.ui);
                 }
                 tray::TrayAction::Settings => {
                     self.tab = Tab::Settings;
-                    set_expanded(&ctx, &mut self.expanded, true, &snap.config.ui);
                     self.reveal_window(&ctx, false, &snap.config.ui);
                     // The snapshot was captured before this tab change; repaint
                     // so the sidebar highlight, top-bar breadcrumb and tab data
@@ -984,68 +994,34 @@ impl eframe::App for App {
                 tray::TrayAction::Quit => self.quit(&ctx),
             }
         }
+        // v0.18: any "show window" request (tray, orb bubble/menu, IPC
+        // `dashboard` from a second desktop launch, scheduled delivery) surfaces
+        // and focuses the dashboard window.
         if snap.window_show_request != self.last_show_request {
             self.last_show_request = snap.window_show_request;
-            if orb_mode {
-                // Orb mode: the orb (or compact fallback) surfaces instead of
-                // opening a window. Fallback is handled below.
-                ctx.request_repaint();
-            } else if self.hidden {
-                self.reveal_window(&ctx, true, &snap.config.ui);
-            } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            }
-        }
-        // Orb-mode fallback: overlay unavailable → compact 420×420 window for
-        // active turns; hide it again if the overlay recovers.
-        let prev_fallback = self.orb_fallback;
-        self.orb_fallback = orb_mode && orb_fallback;
-        if self.orb_fallback {
-            let active_turn = matches!(
-                snap.state,
-                crate::state::AssistantState::Listening
-                    | crate::state::AssistantState::Thinking
-                    | crate::state::AssistantState::Executing
-                    | crate::state::AssistantState::Speaking
-                    | crate::state::AssistantState::AwaitingConfirm
-                    | crate::state::AssistantState::AwaitingInput
-                    | crate::state::AssistantState::Error
-            );
-            if active_turn && self.hidden {
-                self.reveal_window(&ctx, true, &snap.config.ui);
-            }
-        } else if orb_mode && prev_fallback && !self.expanded && !self.hidden && self.shot.is_none()
-        {
-            // Overlay recovered; don't leave the compact fallback window around.
-            self.hide_to_tray(&ctx);
-        }
-        // A scheduled chat/ask/notify delivery asked the UI to come forward:
-        // switch to Chat, expand the dashboard from compact mode and reveal /
-        // focus the window (even when hidden to tray).
-        if snap.focus_chat_request != self.last_focus_chat_request {
-            self.last_focus_chat_request = snap.focus_chat_request;
-            self.tab = Tab::Chat;
-            if !self.expanded {
-                set_expanded(&ctx, &mut self.expanded, true, &snap.config.ui);
-            }
             self.reveal_window(&ctx, false, &snap.config.ui);
             ctx.request_repaint();
         }
-        // A new input/question request from the assistant: dashboard mode
-        // switches to the Chat tab and surfaces the window (panel above the
-        // composer); compact mode is handled by the separate input window.
+        // A scheduled chat/ask/notify delivery asked the UI to come forward:
+        // switch to Chat and reveal/focus the window (even when hidden to tray).
+        if snap.focus_chat_request != self.last_focus_chat_request {
+            self.last_focus_chat_request = snap.focus_chat_request;
+            self.tab = Tab::Chat;
+            self.reveal_window(&ctx, false, &snap.config.ui);
+            ctx.request_repaint();
+        }
+        // A new input/question request from the assistant: switch to the Chat
+        // tab and surface the window (panel above the composer).
         let input_id = snap.input_request.as_ref().map(|r| r.id).unwrap_or(0);
         if input_id != self.last_input_request {
             self.last_input_request = input_id;
             if input_id != 0 {
                 ctx.memory_mut(|m| m.stop_text_input());
-                if self.expanded {
-                    self.tab = Tab::Chat;
-                    if self.hidden {
-                        self.reveal_window(&ctx, false, &snap.config.ui);
-                    }
-                    ctx.request_repaint();
+                self.tab = Tab::Chat;
+                if self.hidden {
+                    self.reveal_window(&ctx, false, &snap.config.ui);
                 }
+                ctx.request_repaint();
             }
         }
         if self.shot.is_none() {
@@ -1108,6 +1084,23 @@ impl eframe::App for App {
             time: now,
         };
 
+        // Hidden screenshot hook: open a session read-only on frame 3 so the
+        // old-session banner can be captured deterministically.
+        if self.frame_no == 3 {
+            if let Some(id) = self.shot_session.take() {
+                let _ = self.tx.send(BackendMsg::OpenSession(id));
+                self.tab = Tab::Chat;
+                ctx.request_repaint();
+            }
+        }
+        // Ctrl+K opens the command palette (v0.18).
+        if self.shot.is_none()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
+        {
+            self.palette.toggle();
+            ctx.request_repaint();
+        }
+
         // ── Main content ─────────────────────────────────────────────────
         let hide_request = std::cell::Cell::new(false);
         egui::CentralPanel::no_frame()
@@ -1116,75 +1109,64 @@ impl eframe::App for App {
                 render_top_bar(
                     ui,
                     &c,
-                    &mut self.expanded,
                     self.tab,
                     self.tray.active && self.hide_supported,
                     &hide_request,
+                    &mut self.palette,
                 );
 
-                if self.expanded {
-                    // Left sidebar.
-                    egui::Panel::left("xyrion_sidebar")
-                        .exact_size(232.0)
-                        .resizable(false)
-                        .show_separator_line(false)
-                        .frame(
-                            Frame::NONE
-                                .fill(theme.sidebar)
-                                .inner_margin(Margin::symmetric(14, 10)),
-                        )
-                        .show(ui, |ui| {
-                            dashboard::sidebar(
-                                ui,
-                                &c,
-                                &mut self.tab,
-                                &mut self.expanded,
-                                &mut self.chat,
-                            );
-                        });
+                // Left sidebar.
+                egui::Panel::left("xyrion_sidebar")
+                    .exact_size(248.0)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .frame(
+                        Frame::NONE
+                            .fill(theme.sidebar)
+                            .inner_margin(Margin::symmetric(16, 12)),
+                    )
+                    .show(ui, |ui| {
+                        dashboard::sidebar(
+                            ui,
+                            &c,
+                            &mut self.tab,
+                            &mut self.chat,
+                            &mut self.sessions,
+                        );
+                    });
 
-                    // Right content area.
-                    egui::CentralPanel::no_frame()
-                        .frame(Frame::NONE.fill(theme.bg).inner_margin(Margin {
-                            left: 22,
-                            right: 22,
-                            top: 12,
-                            bottom: 12,
-                        }))
-                        .show(ui, |ui| match self.tab {
-                            Tab::Chat => chat::show(
-                                ui,
-                                &c,
-                                &mut self.chat,
-                                &mut self.input_ui,
-                                &mut self.media_ui,
-                                &mctx,
-                            ),
-                            Tab::Activity => activity::show(ui, &c, &mut self.activity),
-                            Tab::Skills => skills::show(ui, &c, &mut self.skills),
-                            Tab::Diff => diff::show(ui, &c),
-                            Tab::Memory => memory::show(ui, &c, &mut self.memory),
-                            Tab::Inbox => inbox::show(ui, &c),
-                            Tab::Jobs => jobs::show(ui, &c, &mut self.jobs),
-                            Tab::Settings => settings::show(ui, &c, &mut self.settings),
-                        });
-                } else {
-                    compact::show(ui, &c, &mut self.expanded, &mut self.tab);
-                }
+                // Right content area.
+                egui::CentralPanel::no_frame()
+                    .frame(Frame::NONE.fill(theme.bg).inner_margin(Margin {
+                        left: 26,
+                        right: 26,
+                        top: 14,
+                        bottom: 14,
+                    }))
+                    .show(ui, |ui| match self.tab {
+                        Tab::Chat => chat::show(
+                            ui,
+                            &c,
+                            &mut self.chat,
+                            &mut self.input_ui,
+                            &mut self.media_ui,
+                            &mctx,
+                        ),
+                        Tab::Sessions => sessions::show(ui, &c, &mut self.sessions, &mut self.tab),
+                        Tab::Activity => activity::show(ui, &c, &mut self.activity),
+                        Tab::Skills => skills::show(ui, &c, &mut self.skills),
+                        Tab::Diff => diff::show(ui, &c),
+                        Tab::Memory => memory::show(ui, &c, &mut self.memory),
+                        Tab::Inbox => inbox::show(ui, &c),
+                        Tab::Jobs => jobs::show(ui, &c, &mut self.jobs),
+                        Tab::Settings => settings::show(ui, &c, &mut self.settings),
+                    });
             });
 
-        // Compact mode: the input/question request gets its own floating
-        // window (dashboard mode shows the panel above the composer instead).
-        if !self.expanded {
-            if let Some(req) = snap.input_request.clone() {
-                self.input_ui
-                    .show_compact_window(&ctx, &self.shared, &theme, lang, &req);
-            }
-        }
-
         // ── Overlays ─────────────────────────────────────────────────────
-        overlay::toasts(&ctx, &c, self.expanded);
+        overlay::toasts(&ctx, &c, true);
         overlay::confirm_modal(&ctx, &c, &mut self.overlay);
+        palette::show(&ctx, &c, &mut self.palette, &mut self.tab);
 
         // ── Artifact windows + screenshot hook + animation ───────────────
         drop(c);
@@ -1224,8 +1206,8 @@ impl eframe::App for App {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // Match the shader / theme background (#05090f) in sRGB gamma space.
-        [5.0 / 255.0, 9.0 / 255.0, 15.0 / 255.0, 1.0]
+        // Match the default theme background (#0a0c10) in sRGB gamma space.
+        [10.0 / 255.0, 12.0 / 255.0, 16.0 / 255.0, 1.0]
     }
 }
 
@@ -1239,31 +1221,32 @@ impl Drop for App {
 
 // ─────────────────────────────── top bar ────────────────────────────────────
 
-/// Custom draggable top bar with brand, tab/status info and window controls.
+/// Modern draggable top bar: brand, page breadcrumb, state chip, command-palette
+/// button and window controls.
 fn render_top_bar(
     ui: &mut Ui,
     c: &Ctx,
-    expanded: &mut bool,
     tab: Tab,
     can_hide: bool,
     hide_request: &std::cell::Cell<bool>,
+    palette: &mut palette::PaletteUi,
 ) {
     let theme = c.theme;
     let lang = c.lang;
     let snap = c.snap;
     let width = ui.available_width();
-    let bar_h = if *expanded { 42.0 } else { 34.0 };
+    let bar_h = 48.0;
     let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(width, bar_h), egui::Sense::hover());
 
-    // Bottom hairline.
+    // Subtle bottom hairline.
     ui.painter().hline(
         bar_rect.x_range(),
         bar_rect.bottom() - 0.5,
-        Stroke::new(1.0, theme::with_alpha(theme.border, 0.55)),
+        Stroke::new(1.0, theme::with_alpha(theme.border, 0.65)),
     );
 
-    // Drag area: everything left of the window controls.
-    let controls_w = if *expanded { 176.0 } else { 170.0 };
+    // Drag area: everything left of the right-side controls.
+    let controls_w = 250.0;
     let drag_rect = egui::Rect::from_min_max(
         bar_rect.min,
         egui::pos2(
@@ -1279,20 +1262,17 @@ fn render_top_bar(
     if drag.drag_started() {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
-    if drag.double_clicked() {
-        set_expanded(ui.ctx(), expanded, !*expanded, &snap.config.ui);
-    }
     if drag.hovered() && !drag.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 
-    let inner = bar_rect.shrink2(Vec2::new(12.0, 4.0));
+    let inner = bar_rect.shrink2(Vec2::new(16.0, 6.0));
     let mut cui = ui.new_child(
         UiBuilder::new()
             .max_rect(inner)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    cui.spacing_mut().item_spacing.x = 8.0;
+    cui.spacing_mut().item_spacing.x = 10.0;
 
     // Brand + state dot.
     let sc = theme.state_color(snap.state);
@@ -1300,37 +1280,34 @@ fn render_top_bar(
     cui.add(
         Label::new(
             RichText::new("XYRION")
-                .size(12.5)
+                .size(13.0)
                 .strong()
                 .color(theme.text)
-                .extra_letter_spacing(2.6),
+                .extra_letter_spacing(2.8),
         )
         .selectable(false),
     );
+    cui.add(Label::new(RichText::new("/").size(12.0).color(theme.faint)).selectable(false));
+    cui.add(
+        Label::new(
+            RichText::new(t(lang, tab_key(tab)))
+                .size(12.5)
+                .strong()
+                .color(theme.muted),
+        )
+        .selectable(false),
+    );
+    cui.add(Label::new(RichText::new("·").size(12.0).color(theme.faint)).selectable(false));
+    dashboard::state_strip(&mut cui, c);
 
-    if *expanded {
-        cui.add(Label::new(RichText::new("/").size(11.5).color(theme.faint)).selectable(false));
-        cui.add(
-            Label::new(
-                RichText::new(t(lang, tab_key(tab)))
-                    .size(12.0)
-                    .color(theme.muted),
-            )
-            .selectable(false),
-        );
-        cui.add(Label::new(RichText::new("·").size(11.5).color(theme.faint)).selectable(false));
-        dashboard::state_strip(&mut cui, c);
-    }
-
-    // Right-side window controls.
+    // Right-side controls (right-to-left): close, minimize, palette chip.
     cui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = 6.0;
         // Close.
         if widgets::icon_button(ui, theme, "×", c.t("close_window")).clicked() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        // Minimize: hide to tray when enabled (X11-compatible, works under
-        // niri where native minimize is unavailable), else request minimize.
+        // Minimize: hide to tray when enabled (X11-compatible), else minimize.
         if widgets::icon_button(ui, theme, "—", c.t("minimize")).clicked() {
             if can_hide && snap.config.ui.minimize_to_tray {
                 hide_request.set(true);
@@ -1339,39 +1316,14 @@ fn render_top_bar(
                     .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
-        // Expand / collapse toggle.
-        let label = if *expanded {
-            format!("‹ {}", c.t("collapse"))
-        } else {
-            format!("{} ›", c.t("expand"))
-        };
-        let toggle = egui::Button::new(RichText::new(label).size(11.5).color(if *expanded {
-            theme.muted
-        } else {
-            theme.accent_bright
-        }))
-        .fill(if *expanded {
-            Color32::TRANSPARENT
-        } else {
-            theme.accent_soft
-        })
-        .stroke(Stroke::new(
-            1.0,
-            if *expanded {
-                theme.border
-            } else {
-                theme.accent_border
-            },
-        ))
-        .corner_radius(CornerRadius::same(7))
-        .min_size(Vec2::new(0.0, 26.0));
-        let tip = if *expanded {
-            c.t("btn_dashboard_tip")
-        } else {
-            c.t("btn_dashboard_tip")
-        };
-        if ui.add(toggle).on_hover_text(tip).clicked() {
-            set_expanded(ui.ctx(), expanded, !*expanded, &snap.config.ui);
+        // Command palette chip.
+        let chip = egui::Button::new(RichText::new("⌕  Ctrl+K").size(11.5).color(theme.muted))
+            .fill(theme.card)
+            .stroke(Stroke::new(1.0, theme.border))
+            .corner_radius(CornerRadius::same(10))
+            .min_size(Vec2::new(0.0, 28.0));
+        if ui.add(chip).on_hover_text("Command palette").clicked() {
+            palette.open = true;
         }
     });
 }

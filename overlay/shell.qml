@@ -116,6 +116,7 @@ ShellRoot {
     property var menuRect: ({x: 0, y: 0, w: 0, h: 0})
 
     readonly property var menuItems: [
+        {id: "stop", label: "Stop / Batalkan", icon: "\u25A0"},
         {id: "wrong", label: "Salah deteksi", icon: "\u25CE"},
         {id: "miss", label: "Tadi aku panggil", icon: "\u21BA"},
         {id: "pin", label: orbPinned ? "Unpin orb" : "Pin orb", icon: "\u25C9"},
@@ -874,6 +875,10 @@ ShellRoot {
     function toggleMic() {
         var listening = orbState === "listening"
         emit({event: "orb_bubble_mic", listening: !listening})
+    }
+    // v0.18: Stop/Cancel from the orb bubble.
+    function stopTurn() {
+        emit({event: "orb_bubble_stop"})
     }
     function openDashboard() {
         emit({event: "orb_bubble_dashboard"})

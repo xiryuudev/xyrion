@@ -645,8 +645,8 @@ pub fn section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
         Frame::new()
             .fill(theme.card)
             .stroke(Stroke::new(1.0, theme.border))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(14, 12))
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::same(16))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical(|ui| {
@@ -766,7 +766,7 @@ fn model_status(
             .fill(theme.bg)
             .stroke(Stroke::new(1.0, theme.border))
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(11, 9))
+            .inner_margin(Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.add(
@@ -858,7 +858,7 @@ fn model_status(
         warnings_box(ui, ctx, &warnings);
     }
 
-    // Model file path (diagnostic, one compact line).
+    // Model file path (diagnostic, single muted line).
     let path = m.model_path.trim();
     if !path.is_empty() {
         ui.add_space(2.0);
@@ -898,8 +898,8 @@ fn model_status(
         Frame::new()
             .fill(theme::mix(theme.error, theme.bg, 0.90))
             .stroke(Stroke::new(1.0, theme::mix(theme.error, theme.border, 0.5)))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(Margin::symmetric(11, 8))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.add(
@@ -1015,8 +1015,8 @@ fn warnings_box(ui: &mut Ui, ctx: &Ctx, warnings: &[String]) {
     Frame::new()
         .fill(theme::mix(theme.warn, theme.bg, 0.90))
         .stroke(Stroke::new(1.0, theme::mix(theme.warn, theme.border, 0.55)))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(10, 7))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical(|ui| {
@@ -1106,8 +1106,8 @@ fn progress_panel(ui: &mut Ui, ctx: &Ctx, state: &SettingsUi, wt: &WakeTrainStat
     Frame::new()
         .fill(theme::soften(theme.accent, 0.92))
         .stroke(Stroke::new(1.0, theme.accent_border))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(13, 11))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical(|ui| {
@@ -1327,8 +1327,8 @@ fn phase_chips(ui: &mut Ui, ctx: &Ctx, phase_index: u32, phase_total: u32, all_d
             Frame::new()
                 .fill(fill)
                 .stroke(Stroke::new(1.0, border))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::symmetric(7, 3))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(8, 3))
                 .show(ui, |ui| {
                     ui.add(
                         Label::new(RichText::new(text).size(10.0).strong().color(fg))
@@ -1383,8 +1383,8 @@ fn counter_chip(ui: &mut Ui, theme: &theme::Theme, label: &str, value: &str) {
     Frame::new()
         .fill(theme.card)
         .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::symmetric(8, 3))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(9, 3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
@@ -1470,8 +1470,8 @@ fn failed_card(ui: &mut Ui, ctx: &Ctx, wt: &WakeTrainState) {
     Frame::new()
         .fill(theme::mix(theme.error, theme.bg, 0.90))
         .stroke(Stroke::new(1.0, theme::mix(theme.error, theme.border, 0.5)))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(13, 11))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical(|ui| {
@@ -1533,8 +1533,8 @@ fn result_card(ui: &mut Ui, ctx: &Ctx, h: &ModelHealth, uses_model: bool) {
             1.0,
             theme::mix(theme.success, theme.border, 0.55),
         ))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(13, 11))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical(|ui| {
@@ -1724,8 +1724,8 @@ fn form_panel(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi, has_model: bool) {
     Frame::new()
         .fill(theme.bg)
         .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(11, 9))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical(|ui| {
@@ -1812,14 +1812,14 @@ fn metric_tiles(ui: &mut Ui, ctx: &Ctx, tiles: &[(&str, String)]) {
     }
 }
 
-/// One compact metric tile: tiny muted label + strong value, painted like a
+/// One metric tile: tiny muted label + strong value, painted like a
 /// soft inset card (same visual language as the Jobs cards).
 fn metric_tile(ui: &mut Ui, theme: &theme::Theme, width: f32, label: &str, value: &str) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, TILE_H), Sense::hover());
     let p = ui.painter();
     p.rect(
         rect,
-        CornerRadius::same(9),
+        CornerRadius::same(12),
         theme.bg,
         Stroke::new(1.0, theme.border),
         egui::StrokeKind::Inside,

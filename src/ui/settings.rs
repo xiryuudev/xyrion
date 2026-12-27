@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke,
+    self, Align, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke,
     TextEdit, TextWrapMode, Ui, Vec2,
 };
 
@@ -201,7 +201,8 @@ impl SettingsUi {
         self.write_back();
         let d = &mut self.draft;
         d.ui.intensity = d.ui.intensity.clamp(0.3, 2.0);
-        d.ui.compact_size = d.ui.compact_size.clamp(300.0, 700.0);
+        d.ui.theme_preset = theme::normalize_preset(&d.ui.theme_preset).to_string();
+        d.ui.accent = d.ui.accent.trim().to_string();
         d.screen.max_width = d.screen.max_width.clamp(640, 2560);
         d.screen.jpeg_quality = d.screen.jpeg_quality.clamp(40, 95);
         d.screen.hide_overlay_ms = d.screen.hide_overlay_ms.clamp(150, 1500);
@@ -217,10 +218,6 @@ impl SettingsUi {
             && d.ui.orb_preset != "particles"
         {
             d.ui.orb_preset = "plasma".into();
-        }
-        if d.ui.window_mode != "compact" && d.ui.window_mode != "full" && d.ui.window_mode != "orb"
-        {
-            d.ui.window_mode = "compact".into();
         }
         if d.llm.profiles.is_empty() {
             d.llm.profiles.push(LlmProfile::default());
@@ -435,6 +432,24 @@ fn hint_text(ui: &mut Ui, theme: &theme::Theme, text: &str) {
     ui.add(
         Label::new(RichText::new(text).size(10.5).color(theme.faint)).wrap_mode(TextWrapMode::Wrap),
     );
+}
+
+/// Inline EN/ID translation for v0.18 theme strings handled locally in this
+/// file (the shared i18n table is owned elsewhere; same rule as the other
+/// one-off strings in settings.rs).
+fn tr<'a>(ctx: &Ctx, id: &'a str, en: &'a str) -> &'a str {
+    if ctx.lang == crate::i18n::Lang::Id {
+        id
+    } else {
+        en
+    }
+}
+
+/// Pick a theme preset in the draft and drop any accent override so the
+/// preset's own accent takes effect.
+fn apply_theme_preset(ui_cfg: &mut crate::config::UiConfig, id: &str) {
+    ui_cfg.theme_preset = theme::normalize_preset(id).to_string();
+    ui_cfg.accent.clear();
 }
 
 /// Localized label for the jobs catch-up policy (`once` / `skip`).
@@ -844,6 +859,7 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 12.0;
 
+            theme_section(ui, ctx, state);
             appearance_section(ui, ctx, state);
             ai_section(ui, ctx, state);
             brain_section(ui, ctx, state);
@@ -874,6 +890,8 @@ fn do_save(ctx: &Ctx, ui: &Ui, state: &mut SettingsUi) {
         let mut s = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
         s.config = cfg.clone();
     }
+    // Theme changes take effect live as soon as they are committed on save.
+    theme::Theme::from_config(&cfg.ui).apply(ui.ctx());
     match cfg.save(ctx.paths) {
         Ok(()) => {
             state.dirty = false;
@@ -938,6 +956,135 @@ fn do_reload(ctx: &Ctx, state: &mut SettingsUi) {
 
 // ─────────────────────────────── appearance ─────────────────────────────────
 
+fn theme_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
+    let theme = ctx.theme;
+    let selected = theme::normalize_preset(&state.draft.ui.theme_preset);
+    widgets::section_card(
+        ui,
+        theme,
+        tr(ctx, "Tema", "Theme"),
+        tr(
+            ctx,
+            "Preset mengatur palet; aksen bisa ditimpa di bawah.",
+            "Presets set the palette; the accent can be overridden below.",
+        ),
+        |ui| {
+            let presets = theme::presets();
+            ui.columns(presets.len(), |cols| {
+                for (col, preset) in cols.iter_mut().zip(presets.iter()) {
+                    let is_selected = selected == preset.id;
+                    let resp =
+                        widgets::click_card(col, theme, 78.0, is_selected, preset.accent, |ui| {
+                            ui.label(RichText::new(preset.label).size(13.5).strong().color(
+                                if is_selected {
+                                    theme.accent_bright
+                                } else {
+                                    theme.text
+                                },
+                            ));
+                            ui.add_space(7.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for color in [preset.bg, preset.card, preset.accent] {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        Vec2::new(20.0, 20.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect(
+                                        r,
+                                        CornerRadius::same(6),
+                                        color,
+                                        Stroke::new(1.0, theme.border_hi),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                            });
+                        });
+                    if resp.clicked() {
+                        apply_theme_preset(&mut state.draft.ui, preset.id);
+                    }
+                }
+            });
+            ui.add_space(8.0);
+
+            grid("set_theme_grid").show(ui, |ui| {
+                // Accent override (optional; empty/"auto" follows the preset).
+                widgets::form_label(
+                    ui,
+                    theme,
+                    tr(
+                        ctx,
+                        "Override aksen (opsional)",
+                        "Accent override (optional)",
+                    ),
+                    "",
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    text_field(
+                        ui,
+                        theme,
+                        &mut state.draft.ui.accent,
+                        ctx.t("set_accent_hint"),
+                        110.0,
+                    );
+                    let effective = theme::accent_from(&state.draft.ui);
+                    let (sw, _) =
+                        ui.allocate_exact_size(Vec2::new(28.0, 28.0), egui::Sense::hover());
+                    ui.painter().rect(
+                        sw,
+                        CornerRadius::same(7),
+                        effective,
+                        Stroke::new(1.0, theme.border_hi),
+                        egui::StrokeKind::Inside,
+                    );
+                    for hex in [
+                        "#22d3ee", "#a78bfa", "#fbbf24", "#34d399", "#fb7185", "#60a5fa",
+                    ] {
+                        let col = theme::parse_hex(hex, theme.accent);
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(18.0, 18.0), egui::Sense::click());
+                        let p = ui.painter();
+                        p.circle_filled(r.center(), 8.0, col);
+                        if resp.hovered() {
+                            p.circle_stroke(
+                                r.center(),
+                                8.5,
+                                Stroke::new(1.8, theme::lighten(col, 0.4)),
+                            );
+                        }
+                        if resp.clicked() {
+                            state.draft.ui.accent = hex.to_string();
+                        }
+                    }
+                    let has_override = !state.draft.ui.accent.trim().is_empty();
+                    if widgets::ghost_button(
+                        ui,
+                        theme,
+                        tr(ctx, "Ikuti preset", "Follow preset"),
+                        has_override,
+                    )
+                    .clicked()
+                    {
+                        state.draft.ui.accent.clear();
+                    }
+                });
+                ui.end_row();
+            });
+            ui.add_space(2.0);
+            hint_text(
+                ui,
+                theme,
+                tr(
+                    ctx,
+                    "Kosongkan atau isi \"auto\" untuk memakai aksen preset. Tema diterapkan saat disimpan.",
+                    "Leave empty or \"auto\" to use the preset accent. The theme applies when you save.",
+                ),
+            );
+        },
+    );
+}
+
 fn appearance_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
     let theme = ctx.theme;
     widgets::section_card(ui, theme, ctx.t("sec_appearance"), "", |ui| {
@@ -992,48 +1139,6 @@ fn appearance_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             });
             ui.end_row();
 
-            // Accent.
-            widgets::form_label(ui, theme, ctx.t("set_accent"), "");
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 7.0;
-                text_field(
-                    ui,
-                    theme,
-                    &mut state.draft.ui.accent,
-                    ctx.t("set_accent_hint"),
-                    110.0,
-                );
-                let parsed = theme::parse_hex(&state.draft.ui.accent, theme.accent);
-                let (sw, _) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), egui::Sense::hover());
-                ui.painter().rect(
-                    sw,
-                    CornerRadius::same(7),
-                    parsed,
-                    Stroke::new(1.0, theme.border_hi),
-                    egui::StrokeKind::Inside,
-                );
-                for hex in [
-                    "#22d3ee", "#a78bfa", "#fbbf24", "#34d399", "#fb7185", "#60a5fa",
-                ] {
-                    let col = theme::parse_hex(hex, theme.accent);
-                    let (r, resp) =
-                        ui.allocate_exact_size(Vec2::new(18.0, 18.0), egui::Sense::click());
-                    let p = ui.painter();
-                    p.circle_filled(r.center(), 8.0, col);
-                    if resp.hovered() {
-                        p.circle_stroke(
-                            r.center(),
-                            8.5,
-                            Stroke::new(1.8, theme::lighten(col, 0.4)),
-                        );
-                    }
-                    if resp.clicked() {
-                        state.draft.ui.accent = hex.to_string();
-                    }
-                }
-            });
-            ui.end_row();
-
             // Intensity.
             widgets::form_label(ui, theme, ctx.t("set_intensity"), "");
             ui.horizontal(|ui| {
@@ -1046,38 +1151,6 @@ fn appearance_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                     RichText::new(format!("{}×", state.draft.ui.intensity.clamp(0.3, 2.0)))
                         .size(10.5)
                         .color(theme.faint),
-                );
-            });
-            ui.end_row();
-
-            // Startup window mode.
-            widgets::form_label(ui, theme, ctx.t("set_window_mode"), "");
-            let mode_label = match state.draft.ui.window_mode.as_str() {
-                "full" => ctx.t("mode_full"),
-                "orb" => ctx.t("mode_orb"),
-                _ => ctx.t("mode_compact"),
-            };
-            widgets::combo(ui, theme, "set_window_mode", 250.0, mode_label, |ui| {
-                ui.selectable_value(
-                    &mut state.draft.ui.window_mode,
-                    "compact".to_string(),
-                    RichText::new(ctx.t("mode_compact"))
-                        .size(12.5)
-                        .color(theme.text),
-                );
-                ui.selectable_value(
-                    &mut state.draft.ui.window_mode,
-                    "orb".to_string(),
-                    RichText::new(ctx.t("mode_orb"))
-                        .size(12.5)
-                        .color(theme.text),
-                );
-                ui.selectable_value(
-                    &mut state.draft.ui.window_mode,
-                    "full".to_string(),
-                    RichText::new(ctx.t("mode_full"))
-                        .size(12.5)
-                        .color(theme.text),
                 );
             });
             ui.end_row();
@@ -1138,36 +1211,24 @@ fn appearance_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             );
             ui.end_row();
 
-            widgets::form_label(
-                ui,
-                theme,
-                ctx.t("set_start_hidden"),
-                ctx.t("set_start_hidden_hint"),
+            let start_hidden_label = tr(
+                ctx,
+                "Mulai tersembunyi di tray saat autostart",
+                "Start hidden in tray at login/--autostart",
             );
+            let start_hidden_hint = tr(
+                ctx,
+                "Saat diluncurkan lewat login atau `--autostart`, jendela tidak ditampilkan; wake word, menu tray, atau `xyrion trigger` menampilkannya.",
+                "When launched at login or with `--autostart`, the window stays hidden; the wake word, tray menu, or `xyrion trigger` shows it.",
+            );
+            widgets::form_label(ui, theme, start_hidden_label, start_hidden_hint);
             check_with_hint(
                 ui,
                 theme,
                 &mut state.draft.ui.start_hidden,
                 ctx.t("enabled"),
-                ctx.t("set_start_hidden_hint"),
+                start_hidden_hint,
             );
-            ui.end_row();
-
-            // Compact size.
-            widgets::form_label(
-                ui,
-                theme,
-                ctx.t("set_compact_size"),
-                ctx.t("set_compact_size_hint"),
-            );
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Slider::new(&mut state.draft.ui.compact_size, 300.0..=700.0)
-                        .step_by(10.0)
-                        .fixed_decimals(0)
-                        .suffix(" px"),
-                );
-            });
             ui.end_row();
 
             // Orb overlay: pin (no auto-hide).
@@ -1215,7 +1276,6 @@ fn appearance_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
             ui.end_row();
         });
         ui.add_space(4.0);
-        hint_text(ui, theme, ctx.t("set_window_mode_hint"));
         hint_text(ui, theme, ctx.t("settings_apply_window"));
         hint_text(ui, theme, ctx.t("set_tray_note"));
     });
@@ -1347,7 +1407,7 @@ fn ai_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                             widgets::pill(
                                 ui,
                                 ctx.t("set_profile_active_badge"),
-                                Color32::from_rgb(3, 12, 20),
+                                theme.bg,
                                 theme.accent,
                             );
                         }
@@ -4849,5 +4909,58 @@ mod tests {
             crate::i18n::t(crate::i18n::Lang::Id, "set_voice_preferred"),
             "Suara utama"
         );
+    }
+
+    #[test]
+    fn theme_preset_pick_clears_accent_override_and_uses_preset_accent() {
+        let mut s = SettingsUi::new(&Config::default());
+        s.draft.ui.theme_preset = "neon".into();
+        s.draft.ui.accent = "#ff8a3d".into();
+        // Clicking a preset card switches the preset and drops the override.
+        apply_theme_preset(&mut s.draft.ui, "ungu");
+        assert_eq!(s.draft.ui.theme_preset, "ungu");
+        assert!(s.draft.ui.accent.is_empty());
+        assert_eq!(theme::accent_from(&s.draft.ui), theme::presets()[2].accent);
+
+        // Unknown ids normalize to dark_glass.
+        apply_theme_preset(&mut s.draft.ui, "solarized");
+        assert_eq!(s.draft.ui.theme_preset, "dark_glass");
+        assert!(s.draft.ui.accent.is_empty());
+        assert_eq!(theme::accent_from(&s.draft.ui), theme::presets()[0].accent);
+    }
+
+    #[test]
+    fn normalize_accepts_three_theme_presets_and_repairs_garbage() {
+        let mut s = SettingsUi::new(&Config::default());
+        for preset in ["dark_glass", "neon", "ungu"] {
+            s.draft.ui.theme_preset = format!(" {preset} ");
+            s.normalize();
+            assert_eq!(s.draft.ui.theme_preset, preset);
+        }
+        s.draft.ui.theme_preset = "solarized".into();
+        s.normalize();
+        assert_eq!(s.draft.ui.theme_preset, "dark_glass");
+
+        // An accent override is trimmed; "auto" follows the preset accent.
+        s.draft.ui.accent = "  #ff00aa  ".into();
+        s.normalize();
+        assert_eq!(s.draft.ui.accent, "#ff00aa");
+        assert_eq!(
+            theme::accent_from(&s.draft.ui),
+            theme::parse_hex("#ff00aa", theme::DEFAULT_ACCENT)
+        );
+        s.draft.ui.accent = " auto ".into();
+        s.normalize();
+        assert_eq!(s.draft.ui.accent, "auto");
+        assert_eq!(theme::accent_from(&s.draft.ui), theme::presets()[0].accent);
+    }
+
+    #[test]
+    fn start_hidden_defaults_off_and_normalize_keeps_it() {
+        let mut s = SettingsUi::new(&Config::default());
+        assert!(!s.draft.ui.start_hidden);
+        s.draft.ui.start_hidden = true;
+        s.normalize();
+        assert!(s.draft.ui.start_hidden);
     }
 }

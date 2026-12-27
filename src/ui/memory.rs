@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke,
+    self, Align, Color32, CornerRadius, Label, Layout, Margin, RichText, ScrollArea, Stroke,
     TextEdit, TextWrapMode, Ui, Vec2,
 };
 
@@ -108,57 +108,50 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut MemoryUi) {
                     |ui| {
                         ui.set_width(left_w);
                         // Add-fact row.
-                        Frame::new()
-                            .fill(theme.card)
-                            .stroke(Stroke::new(1.0, theme.border))
-                            .corner_radius(CornerRadius::same(11))
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    let btn_w = 96.0;
-                                    let te_w = (ui.available_width() - btn_w - 6.0).max(120.0);
-                                    let te = TextEdit::singleline(&mut state.fact_input)
-                                        .hint_text(
-                                            RichText::new(ctx.t("memory_add_ph"))
-                                                .size(12.5)
-                                                .color(theme.faint),
-                                        )
-                                        .desired_width(te_w)
-                                        .margin(Margin::symmetric(8, 7))
-                                        .text_color(theme.text);
-                                    let resp = ui.add(te);
-                                    let enter = resp.lost_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                    let mut clicked = false;
-                                    let can_add = !state.fact_input.trim().is_empty();
-                                    let btn = egui::Button::new(
-                                        RichText::new(ctx.t("memory_add"))
-                                            .color(Color32::from_rgb(3, 12, 20))
-                                            .strong(),
+                        theme::card_frame(theme, 12).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let btn_w = 96.0;
+                                let te_w = (ui.available_width() - btn_w - 6.0).max(120.0);
+                                let te = TextEdit::singleline(&mut state.fact_input)
+                                    .hint_text(
+                                        RichText::new(ctx.t("memory_add_ph"))
+                                            .size(12.5)
+                                            .color(theme.faint),
                                     )
-                                    .fill(if can_add {
-                                        theme.accent
-                                    } else {
-                                        theme::mix(theme.accent, theme.card, 0.72)
-                                    })
-                                    .stroke(Stroke::new(1.0, theme.accent_border))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .min_size(Vec2::new(btn_w, 32.0));
-                                    if ui.add_enabled(can_add, btn).clicked() {
-                                        clicked = true;
+                                    .desired_width(te_w)
+                                    .margin(Margin::symmetric(8, 7))
+                                    .text_color(theme.text);
+                                let resp = ui.add(te);
+                                let enter = resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let mut clicked = false;
+                                let can_add = !state.fact_input.trim().is_empty();
+                                let btn = egui::Button::new(
+                                    RichText::new(ctx.t("memory_add")).color(theme.bg).strong(),
+                                )
+                                .fill(if can_add {
+                                    theme.accent
+                                } else {
+                                    theme::mix(theme.accent, theme.card, 0.72)
+                                })
+                                .stroke(Stroke::new(1.0, theme.accent_border))
+                                .corner_radius(CornerRadius::same(10))
+                                .min_size(Vec2::new(btn_w, 32.0));
+                                if ui.add_enabled(can_add, btn).clicked() {
+                                    clicked = true;
+                                }
+                                if clicked || (enter && can_add) {
+                                    let text = state.fact_input.trim().to_string();
+                                    if !text.is_empty() {
+                                        state.fact_input.clear();
+                                        let _ = ctx.tx.send(BackendMsg::AddFact(text));
                                     }
-                                    if clicked || (enter && can_add) {
-                                        let text = state.fact_input.trim().to_string();
-                                        if !text.is_empty() {
-                                            state.fact_input.clear();
-                                            let _ = ctx.tx.send(BackendMsg::AddFact(text));
-                                        }
-                                    }
-                                });
+                                }
                             });
-                        ui.add_space(12.0);
+                        });
+                        ui.add_space(14.0);
 
                         // Facts list.
                         ui.horizontal(|ui| {
@@ -185,22 +178,17 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut MemoryUi) {
                         });
                         ui.add_space(6.0);
                         if visible_facts.is_empty() {
-                            Frame::new()
-                                .fill(theme.card)
-                                .stroke(Stroke::new(1.0, theme.border))
-                                .corner_radius(CornerRadius::same(11))
-                                .inner_margin(Margin::same(14))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(ctx.t("memory_empty_facts"))
-                                                .size(12.0)
-                                                .color(theme.muted),
-                                        )
-                                        .wrap_mode(TextWrapMode::Wrap),
-                                    );
-                                });
+                            theme::card_frame(theme, 12).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(ctx.t("memory_empty_facts"))
+                                            .size(12.0)
+                                            .color(theme.muted),
+                                    )
+                                    .wrap_mode(TextWrapMode::Wrap),
+                                );
+                            });
                         } else {
                             for fact in &visible_facts {
                                 if let Some(id) = fact_row(ui, ctx, fact) {
@@ -208,10 +196,10 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut MemoryUi) {
                                     ui.ctx().request_repaint();
                                     let _ = ctx.tx.send(BackendMsg::DeleteFact(id));
                                 }
-                                ui.add_space(6.0);
+                                ui.add_space(8.0);
                             }
                         }
-                        ui.add_space(12.0);
+                        ui.add_space(14.0);
 
                         // Notes.
                         ui.horizontal(|ui| {
@@ -230,22 +218,17 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut MemoryUi) {
                         });
                         ui.add_space(6.0);
                         if visible_notes.is_empty() {
-                            Frame::new()
-                                .fill(theme.card)
-                                .stroke(Stroke::new(1.0, theme.border))
-                                .corner_radius(CornerRadius::same(11))
-                                .inner_margin(Margin::same(14))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(ctx.t("memory_empty_notes"))
-                                                .size(12.0)
-                                                .color(theme.muted),
-                                        )
-                                        .wrap_mode(TextWrapMode::Wrap),
-                                    );
-                                });
+                            theme::card_frame(theme, 12).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(ctx.t("memory_empty_notes"))
+                                            .size(12.0)
+                                            .color(theme.muted),
+                                    )
+                                    .wrap_mode(TextWrapMode::Wrap),
+                                );
+                            });
                         } else {
                             for note in &visible_notes {
                                 if let Some(id) = note_row(ui, ctx, note) {
@@ -253,7 +236,7 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut MemoryUi) {
                                     ui.ctx().request_repaint();
                                     let _ = ctx.tx.send(BackendMsg::DeleteNote(id));
                                 }
-                                ui.add_space(6.0);
+                                ui.add_space(8.0);
                             }
                         }
                         ui.add_space(8.0);
@@ -276,105 +259,95 @@ pub fn show(ui: &mut Ui, ctx: &Ctx, state: &mut MemoryUi) {
 fn fact_row(ui: &mut Ui, ctx: &Ctx, fact: &MemoryFact) -> Option<i64> {
     let theme = ctx.theme;
     let mut clicked_id: Option<i64> = None;
-    Frame::new()
-        .fill(theme.card)
-        .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(11, 9))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
-                        widgets::pill(ui, &format!("#{}", fact.id), theme.faint, theme.bg);
-                        if !fact.created_at.trim().is_empty() {
-                            ui.add(
-                                Label::new(
-                                    RichText::new(format!(
-                                        "{} {}",
-                                        ctx.t("memory_created"),
-                                        widgets::shorten_middle(&fact.created_at, 19)
-                                    ))
-                                    .size(10.0)
-                                    .color(theme.faint),
-                                )
-                                .selectable(false),
-                            );
-                        }
-                    });
-                    ui.add(
-                        Label::new(RichText::new(&fact.content).size(12.5).color(theme.text))
-                            .wrap_mode(TextWrapMode::Wrap)
-                            .selectable(true),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                    let del = widgets::ghost_button(ui, theme, ctx.t("delete"), true);
-                    if del.on_hover_text(ctx.t("memory_delete_tip")).clicked() {
-                        clicked_id = Some(fact.id);
+    theme::card_frame(theme, 12).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
+                    widgets::pill(ui, &format!("#{}", fact.id), theme.faint, theme.bg);
+                    if !fact.created_at.trim().is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(format!(
+                                    "{} {}",
+                                    ctx.t("memory_created"),
+                                    widgets::shorten_middle(&fact.created_at, 19)
+                                ))
+                                .size(10.0)
+                                .color(theme.faint),
+                            )
+                            .selectable(false),
+                        );
                     }
                 });
+                ui.add(
+                    Label::new(RichText::new(&fact.content).size(12.5).color(theme.text))
+                        .wrap_mode(TextWrapMode::Wrap)
+                        .selectable(true),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                let del = widgets::ghost_button(ui, theme, ctx.t("delete"), true);
+                if del.on_hover_text(ctx.t("memory_delete_tip")).clicked() {
+                    clicked_id = Some(fact.id);
+                }
             });
         });
+    });
     clicked_id
 }
 
 fn note_row(ui: &mut Ui, ctx: &Ctx, note: &NoteInfo) -> Option<i64> {
     let theme = ctx.theme;
     let mut clicked_id: Option<i64> = None;
-    Frame::new()
-        .fill(theme.card)
-        .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(11, 9))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
-                        let title = if note.title.trim().is_empty() {
-                            "—"
-                        } else {
-                            note.title.as_str()
-                        };
+    theme::card_frame(theme, 12).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
+                    let title = if note.title.trim().is_empty() {
+                        "—"
+                    } else {
+                        note.title.as_str()
+                    };
+                    ui.add(
+                        Label::new(RichText::new(title).size(12.5).strong().color(theme.text))
+                            .wrap_mode(TextWrapMode::Wrap)
+                            .selectable(true),
+                    );
+                    if !note.created_at.trim().is_empty() {
                         ui.add(
-                            Label::new(RichText::new(title).size(12.5).strong().color(theme.text))
-                                .wrap_mode(TextWrapMode::Wrap)
-                                .selectable(true),
-                        );
-                        if !note.created_at.trim().is_empty() {
-                            ui.add(
-                                Label::new(
-                                    RichText::new(widgets::shorten_middle(&note.created_at, 19))
-                                        .size(10.0)
-                                        .color(theme.faint),
-                                )
-                                .selectable(false),
-                            );
-                        }
-                    });
-                    if !note.body.trim().is_empty() {
-                        ui.add(
-                            Label::new(RichText::new(&note.body).size(12.0).color(theme.muted))
-                                .wrap_mode(TextWrapMode::Wrap)
-                                .selectable(true),
+                            Label::new(
+                                RichText::new(widgets::shorten_middle(&note.created_at, 19))
+                                    .size(10.0)
+                                    .color(theme.faint),
+                            )
+                            .selectable(false),
                         );
                     }
                 });
-                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                    let del = widgets::ghost_button(ui, theme, ctx.t("delete"), true);
-                    if del.clicked() {
-                        clicked_id = Some(note.id);
-                    }
-                });
+                if !note.body.trim().is_empty() {
+                    ui.add(
+                        Label::new(RichText::new(&note.body).size(12.0).color(theme.muted))
+                            .wrap_mode(TextWrapMode::Wrap)
+                            .selectable(true),
+                    );
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                let del = widgets::ghost_button(ui, theme, ctx.t("delete"), true);
+                if del.clicked() {
+                    clicked_id = Some(note.id);
+                }
             });
         });
+    });
     clicked_id
 }
 

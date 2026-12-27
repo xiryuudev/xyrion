@@ -4,8 +4,7 @@
 use std::collections::HashMap;
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Label, Layout, Margin, RichText, ScrollArea, Stroke,
-    TextEdit, TextWrapMode, Ui, Vec2,
+    self, Align, Label, Layout, Margin, RichText, ScrollArea, TextEdit, TextWrapMode, Ui, Vec2,
 };
 
 use crate::state::{with_shared, BackendMsg, SkillInfo};
@@ -283,58 +282,53 @@ fn skill_detail(ui: &mut Ui, ctx: &Ctx, state: &mut SkillsUi, skill: &SkillInfo)
     ui.add_space(8.0);
 
     // Manifest card.
-    eframe::egui::Frame::new()
-        .fill(theme.panel)
-        .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, 11))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 5.0;
-            if !skill.description.trim().is_empty() {
-                detail_row(
-                    ui,
-                    theme,
-                    ctx.t("skills_description"),
-                    &skill.description,
-                    false,
-                );
-            }
+    theme::card_frame(theme, 12).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 5.0;
+        if !skill.description.trim().is_empty() {
             detail_row(
                 ui,
                 theme,
-                ctx.t("skills_last_used"),
-                skill.last_used.as_deref().unwrap_or(ctx.t("skills_never")),
-                true,
+                ctx.t("skills_description"),
+                &skill.description,
+                false,
             );
-            if !skill.path.trim().is_empty() {
-                detail_row(ui, theme, ctx.t("skills_path"), &skill.path, true);
-            }
-            ui.add_space(4.0);
-            ui.add(
-                Label::new(
-                    RichText::new(ctx.t("skills_params"))
-                        .size(11.5)
-                        .color(theme.muted),
-                )
-                .selectable(false),
+        }
+        detail_row(
+            ui,
+            theme,
+            ctx.t("skills_last_used"),
+            skill.last_used.as_deref().unwrap_or(ctx.t("skills_never")),
+            true,
+        );
+        if !skill.path.trim().is_empty() {
+            detail_row(ui, theme, ctx.t("skills_path"), &skill.path, true);
+        }
+        ui.add_space(4.0);
+        ui.add(
+            Label::new(
+                RichText::new(ctx.t("skills_params"))
+                    .size(11.5)
+                    .color(theme.muted),
+            )
+            .selectable(false),
+        );
+        let params = skill.params_json.trim();
+        if params.is_empty() || params == "{}" || params == "null" {
+            ui.label(
+                RichText::new(ctx.t("skills_params_empty"))
+                    .size(11.5)
+                    .italics()
+                    .color(theme.faint),
             );
-            let params = skill.params_json.trim();
-            if params.is_empty() || params == "{}" || params == "null" {
-                ui.label(
-                    RichText::new(ctx.t("skills_params_empty"))
-                        .size(11.5)
-                        .italics()
-                        .color(theme.faint),
-                );
-            } else {
-                let pretty = serde_json::from_str::<serde_json::Value>(params)
-                    .ok()
-                    .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                    .unwrap_or_else(|| params.to_string());
-                widgets::mono_block(ui, theme, &pretty, 170.0, false, None);
-            }
-        });
+        } else {
+            let pretty = serde_json::from_str::<serde_json::Value>(params)
+                .ok()
+                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                .unwrap_or_else(|| params.to_string());
+            widgets::mono_block(ui, theme, &pretty, 170.0, false, None);
+        }
+    });
     ui.add_space(10.0);
 
     // Code viewer.
@@ -363,14 +357,7 @@ fn skill_detail(ui: &mut Ui, ctx: &Ctx, state: &mut SkillsUi, skill: &SkillInfo)
                 .color(theme.faint),
         );
     } else {
-        widgets::mono_block(
-            ui,
-            theme,
-            &skill.code,
-            300.0,
-            true,
-            Some(Color32::from_rgb(196, 228, 246)),
-        );
+        widgets::mono_block(ui, theme, &skill.code, 300.0, true, Some(theme.text));
     }
     ui.add_space(12.0);
 

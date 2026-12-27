@@ -277,7 +277,7 @@ impl Worker {
                 }
                 // Orb as AI cursor: glide to the target; move the real pointer
                 // only when explicitly requested.
-                let orb_mode = cfg.ui.window_mode == "orb" && cfg.overlay.orb_enabled;
+                let orb_mode = cfg.overlay.orb_enabled;
                 if let Some((x, y)) = last_xy {
                     if orb_mode {
                         let _ = crate::overlay::orb_glide(&self.shared, x, y, &last_label);

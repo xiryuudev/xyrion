@@ -36,7 +36,7 @@ fn diff_job(theme: &theme::Theme, diff: &str) -> (LayoutJob, usize) {
                 theme::with_alpha(theme.error, 0.07),
             )
         } else {
-            (Color32::from_rgb(190, 212, 230), Color32::TRANSPARENT)
+            (theme.muted, Color32::TRANSPARENT)
         };
         job.append(
             line,
@@ -118,8 +118,8 @@ fn diff_card(ui: &mut Ui, ctx: &Ctx, entry: &DiffEntry) {
     Frame::new()
         .fill(theme.card)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(13, 10))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
@@ -221,42 +221,37 @@ fn diff_card(ui: &mut Ui, ctx: &Ctx, entry: &DiffEntry) {
                 );
             } else {
                 let (job, total) = diff_job(theme, &entry.diff);
-                Frame::new()
-                    .fill(theme.bg)
-                    .stroke(Stroke::new(1.0, theme.border))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ScrollArea::both()
-                            .id_salt(("diff_body", entry.id))
-                            .max_height(330.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.add(
-                                    Label::new(job)
-                                        .selectable(true)
-                                        .wrap_mode(TextWrapMode::Extend),
+                theme::inset_frame(theme).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ScrollArea::both()
+                        .id_salt(("diff_body", entry.id))
+                        .max_height(330.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                Label::new(job)
+                                    .selectable(true)
+                                    .wrap_mode(TextWrapMode::Extend),
+                            );
+                            if total > MAX_DIFF_LINES {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "… {} {}",
+                                        total - MAX_DIFF_LINES,
+                                        if ctx.lang.code() == "id" {
+                                            "baris lagi tidak ditampilkan"
+                                        } else {
+                                            "more lines not shown"
+                                        }
+                                    ))
+                                    .size(10.5)
+                                    .italics()
+                                    .color(theme.faint),
                                 );
-                                if total > MAX_DIFF_LINES {
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "… {} {}",
-                                            total - MAX_DIFF_LINES,
-                                            if ctx.lang.code() == "id" {
-                                                "baris lagi tidak ditampilkan"
-                                            } else {
-                                                "more lines not shown"
-                                            }
-                                        ))
-                                        .size(10.5)
-                                        .italics()
-                                        .color(theme.faint),
-                                    );
-                                }
-                            });
-                    });
+                            }
+                        });
+                });
             }
         });
 }

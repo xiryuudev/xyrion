@@ -8,7 +8,8 @@ use xyrion::state::new_shared;
 const HELP: &str = r#"Xyrion — a holographic, local-first voice assistant for Linux
 
 USAGE:
-  xyrion                 Launch the desktop app
+  xyrion                 Launch the desktop app (or open the dashboard if already running)
+  xyrion --autostart     Start hidden to tray+orb; no-op if an instance is already running
   xyrion trigger         Tell the running app to start listening (bind this to a hotkey)
   xyrion toggle          Start listening when idle, stop when active
   xyrion ask <text>      Send a text request to the running app
@@ -33,6 +34,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let paths = AppPaths::discover();
     install_panic_hook(&paths);
+    if args.first().map(String::as_str) == Some("--autostart") {
+        return run_gui(&paths, true);
+    }
     match args.first().map(String::as_str) {
         Some("-h") | Some("--help") => {
             println!("{HELP}");
@@ -105,7 +109,7 @@ fn main() -> ExitCode {
             eprintln!("unknown command: {other}\n\n{HELP}");
             ExitCode::from(2)
         }
-        None => run_gui(&paths),
+        None => run_gui(&paths, false),
     }
 }
 
@@ -300,7 +304,18 @@ fn cli_ipc(paths: &AppPaths, command: &str) -> ExitCode {
     }
 }
 
-fn run_gui(paths: &AppPaths) -> ExitCode {
+fn run_gui(paths: &AppPaths, autostart: bool) -> ExitCode {
+    // Single-instance: a desktop/terminal launch while Xyrion is already
+    // running opens the existing instance's dashboard and exits. `--autostart`
+    // (login) stays silent instead of forcing the dashboard open.
+    if xyrion::ipc::instance_alive(paths) {
+        if !autostart {
+            if let Err(e) = xyrion::ipc::send(paths, "dashboard") {
+                eprintln!("xyrion: gagal membuka dashboard instance lama: {e}");
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     let config = match Config::ensure(paths) {
         Ok(c) => c,
         Err(e) => {
@@ -325,7 +340,7 @@ fn run_gui(paths: &AppPaths) -> ExitCode {
             .unwrap_or_default();
         xyrion::voice::prewarm_edge(&voice);
     }
-    match xyrion::ui::run(shared, tx, paths.clone()) {
+    match xyrion::ui::run(shared, tx, paths.clone(), autostart) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("UI error: {e}");

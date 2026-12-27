@@ -980,67 +980,89 @@ impl Worker {
     }
 
     /// Restore the most recent session + visible chat history from SQLite.
-    /// `Database` has no session-listing API, so this uses a short read-only
-    /// rusqlite connection (the schema is owned by `db.rs`).
     fn restore_or_create_session(&mut self) -> Result<String, String> {
-        let path = self.paths.db_file();
-        let mut restored: Option<(String, Vec<(String, String, String)>)> = None;
-        if let Ok(conn) = rusqlite::Connection::open(&path) {
-            let session: Option<String> = conn
-                .query_row(
-                    "SELECT id FROM sessions ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .ok();
-            if let Some(id) = session {
-                let mut msgs: Vec<(String, String, String)> = Vec::new();
-                if let Ok(mut stmt) = conn.prepare(
-                    "SELECT role, content, created_at FROM messages WHERE session_id = ?1 ORDER BY id DESC LIMIT 60",
-                ) {
-                    if let Ok(rows) = stmt.query_map(rusqlite::params![id], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    }) {
-                        for row in rows.flatten() {
-                            msgs.push(row);
-                        }
-                    }
-                }
-                msgs.reverse();
-                restored = Some((id, msgs));
-            }
-        }
-        if let Some((id, msgs)) = restored {
-            let sid = id.clone();
-            crate::state::with_shared(&self.shared, |s| {
-                s.active_session = sid;
-                for (role, content, created_at) in msgs {
-                    let chat_role = match role.as_str() {
-                        "user" => ChatRole::User,
-                        "assistant" => ChatRole::Assistant,
-                        _ => continue,
-                    };
-                    let time = created_at
-                        .get(11..19)
-                        .map(|t| t.to_string())
-                        .unwrap_or_else(SharedState::now_time);
-                    let mid = s.add_chat(chat_role, content, Vec::new());
-                    if let Some(m) = s.conversation.iter_mut().find(|m| m.id == mid) {
-                        m.time = time;
-                    }
-                }
-            });
-            Ok(id)
+        let sessions = self.db.list_sessions().unwrap_or_default();
+        // Restore the most recently ACTIVE session (by last message time), not
+        // simply the first list row — pinned sessions sort first but are not
+        // necessarily the last conversation the user had.
+        let by_activity = |a: &&crate::db::SessionSummary, b: &&crate::db::SessionSummary| {
+            a.last_at
+                .cmp(&b.last_at)
+                .then(a.created_at.cmp(&b.created_at))
+        };
+        let latest = sessions
+            .iter()
+            .filter(|s| s.message_count > 0)
+            .max_by(by_activity)
+            .or_else(|| sessions.iter().max_by(by_activity))
+            .map(|s| s.id.clone());
+        if let Some(id) = latest {
+            self.load_session_conversation(&id);
+            self.session_id = id;
+            self.refresh_sessions();
+            Ok(self.session_id.clone())
         } else {
             let id = self.db.create_session("Percakapan")?;
-            let sid = id.clone();
-            crate::state::with_shared(&self.shared, |s| s.active_session = sid);
+            self.session_id = id.clone();
+            crate::state::with_shared(&self.shared, |s| s.active_session = id.clone());
+            self.refresh_sessions();
             Ok(id)
         }
+    }
+
+    /// Refresh the shared session list (respecting the current search query).
+    pub(crate) fn refresh_sessions(&self) {
+        let query = crate::state::with_shared(&self.shared, |s| s.session_query.clone());
+        let list = if query.trim().is_empty() {
+            self.db.list_sessions()
+        } else {
+            self.db.search_sessions(&query)
+        };
+        if let Ok(list) = list {
+            crate::state::with_shared(&self.shared, |s| s.sessions = list);
+        }
+    }
+
+    /// Auto-title the active session from its first user message (no-op once
+    /// the title is specific or user-renamed). Refreshes the shared list.
+    pub(crate) fn auto_title_current(&self, user_text: &str) {
+        if let Ok(Some(_)) = self.db.maybe_auto_title(&self.session_id, user_text) {
+            self.refresh_sessions();
+        }
+    }
+
+    /// Attach a DB row id to the newest still-untagged chat message of `role`.
+    pub(crate) fn stamp_last_chat_db_id(&self, role: ChatRole, db_id: i64) {
+        crate::state::with_shared(&self.shared, |s| {
+            if let Some(m) = s
+                .conversation
+                .iter_mut()
+                .rev()
+                .find(|m| m.role == role && m.db_id.is_none())
+            {
+                m.db_id = Some(db_id);
+            }
+        });
+    }
+
+    /// Replace the visible chat with one session's stored transcript.
+    fn load_session_conversation(&self, session_id: &str) {
+        let msgs = self.db.session_messages(session_id).unwrap_or_default();
+        crate::state::with_shared(&self.shared, |s| {
+            s.conversation.clear();
+            for (db_id, role, content, created_at) in msgs {
+                let chat_role = match role.as_str() {
+                    "user" => ChatRole::User,
+                    "assistant" => ChatRole::Assistant,
+                    _ => continue,
+                };
+                let time = created_at
+                    .get(11..19)
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(SharedState::now_time);
+                s.add_chat_with(chat_role, content, Vec::new(), Some(db_id), &time);
+            }
+        });
     }
 
     // ── message dispatch ────────────────────────────────────────────────────
@@ -1099,6 +1121,16 @@ impl Worker {
             BackendMsg::ClearInbox => self.handle_clear_inbox(),
             BackendMsg::RollbackDiff(id) => self.handle_rollback_diff(id),
             BackendMsg::NewSession => self.handle_new_session(),
+            BackendMsg::OpenSession(id) => self.handle_open_session(&id),
+            BackendMsg::ResumeSession(id) => self.handle_resume_session(&id),
+            BackendMsg::DeleteSession(id) => self.handle_delete_session(&id),
+            BackendMsg::RenameSession { id, title } => self.handle_rename_session(&id, &title),
+            BackendMsg::PinSession { id, pinned } => self.handle_pin_session(&id, pinned),
+            BackendMsg::SearchSessions(query) => self.handle_search_sessions(&query),
+            BackendMsg::RefreshSessions => self.refresh_sessions(),
+            BackendMsg::ExportSession { id } => self.handle_export_session(id.as_deref()),
+            BackendMsg::RegenerateLast => self.handle_regenerate_last(),
+            BackendMsg::EditAndResend { db_id, text } => self.handle_edit_and_resend(db_id, &text),
             BackendMsg::RunJob(id) => self.handle_run_job(id),
             BackendMsg::FetchModels {
                 profile_name,
@@ -1894,6 +1926,7 @@ impl Worker {
                 self.session_id = id.clone();
                 crate::state::with_shared(&self.shared, |s| {
                     s.active_session = id;
+                    s.viewing_session = None;
                     s.conversation.clear();
                     s.set_state(AssistantState::Idle, "Siap");
                     s.add_activity(
@@ -1904,6 +1937,7 @@ impl Worker {
                         true,
                     );
                 });
+                self.refresh_sessions();
             }
             Err(e) => {
                 crate::state::with_shared(&self.shared, |s| {
@@ -1913,7 +1947,260 @@ impl Worker {
         }
     }
 
-    fn handle_rollback_diff(&mut self, id: u64) {
+    // ── v0.18 session history ───────────────────────────────────────────────
+
+    pub(crate) fn handle_open_session(&mut self, id: &str) {
+        if !matches!(self.db.session_title(id), Ok(Some(_))) {
+            crate::state::with_shared(&self.shared, |s| {
+                s.toast("Sesi tidak ditemukan", true);
+            });
+            self.refresh_sessions();
+            return;
+        }
+        self.load_session_conversation(id);
+        crate::state::with_shared(&self.shared, |s| {
+            s.viewing_session = Some(id.to_string());
+            s.assistant_interim.clear();
+            s.voice_interim.clear();
+            s.set_state(AssistantState::Idle, "Melihat sesi lama");
+        });
+    }
+
+    pub(crate) fn handle_resume_session(&mut self, id: &str) {
+        if !matches!(self.db.session_title(id), Ok(Some(_))) {
+            crate::state::with_shared(&self.shared, |s| {
+                s.toast("Sesi tidak ditemukan", true);
+            });
+            self.refresh_sessions();
+            return;
+        }
+        self.session_id = id.to_string();
+        // Drop the warm Live session so the next turn seeds its history from
+        // this session's transcript instead of the previous conversation.
+        self.live = None;
+        self.load_session_conversation(id);
+        crate::state::with_shared(&self.shared, |s| {
+            s.active_session = id.to_string();
+            s.viewing_session = None;
+            s.set_state(AssistantState::Idle, "Siap");
+        });
+        let title = self
+            .db
+            .session_title(id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "Percakapan".into());
+        crate::state::with_shared(&self.shared, |s| {
+            s.add_activity(
+                ActivityKind::System,
+                "Sesi dilanjutkan",
+                format!("Melanjutkan: {title}"),
+                None,
+                true,
+            );
+            s.toast(format!("Melanjutkan sesi: {title}"), false);
+        });
+        self.refresh_sessions();
+    }
+
+    pub(crate) fn handle_delete_session(&mut self, id: &str) {
+        match self.db.delete_session(id) {
+            Ok(()) => {
+                if id == self.session_id {
+                    // Active session deleted: start a fresh one.
+                    match self.db.create_session("Percakapan baru") {
+                        Ok(new_id) => {
+                            self.session_id = new_id.clone();
+                            self.live = None;
+                            crate::state::with_shared(&self.shared, |s| {
+                                s.active_session = new_id;
+                                s.viewing_session = None;
+                                s.conversation.clear();
+                            });
+                        }
+                        Err(e) => {
+                            crate::state::with_shared(&self.shared, |s| {
+                                s.toast(format!("Gagal membuat sesi baru: {e}"), true);
+                            });
+                        }
+                    }
+                } else {
+                    let viewing = crate::state::with_shared(&self.shared, |s| {
+                        s.viewing_session.as_deref() == Some(id)
+                    });
+                    if viewing {
+                        let active = self.session_id.clone();
+                        self.load_session_conversation(&active);
+                        crate::state::with_shared(&self.shared, |s| {
+                            s.viewing_session = None;
+                        });
+                    }
+                }
+                crate::state::with_shared(&self.shared, |s| {
+                    s.add_activity(
+                        ActivityKind::System,
+                        "Sesi dihapus",
+                        "Satu sesi percakapan dihapus",
+                        None,
+                        true,
+                    );
+                    s.toast("Sesi dihapus", false);
+                });
+                self.refresh_sessions();
+            }
+            Err(e) => {
+                crate::state::with_shared(&self.shared, |s| {
+                    s.toast(format!("Gagal menghapus sesi: {e}"), true);
+                });
+            }
+        }
+    }
+
+    pub(crate) fn handle_rename_session(&mut self, id: &str, title: &str) {
+        match self.db.rename_session(id, title) {
+            Ok(()) => self.refresh_sessions(),
+            Err(e) => crate::state::with_shared(&self.shared, |s| {
+                s.toast(format!("Gagal rename sesi: {e}"), true);
+            }),
+        }
+    }
+
+    pub(crate) fn handle_pin_session(&mut self, id: &str, pinned: bool) {
+        match self.db.set_session_pinned(id, pinned) {
+            Ok(()) => self.refresh_sessions(),
+            Err(e) => crate::state::with_shared(&self.shared, |s| {
+                s.toast(format!("Gagal pin sesi: {e}"), true);
+            }),
+        }
+    }
+
+    pub(crate) fn handle_search_sessions(&mut self, query: &str) {
+        crate::state::with_shared(&self.shared, |s| {
+            s.session_query = query.to_string();
+        });
+        self.refresh_sessions();
+    }
+
+    pub(crate) fn handle_export_session(&mut self, id: Option<&str>) {
+        let sid = id.unwrap_or(&self.session_id).to_string();
+        let title = self
+            .db
+            .session_title(&sid)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "Percakapan".into());
+        let msgs = self.db.session_messages(&sid).unwrap_or_default();
+        if msgs.is_empty() {
+            crate::state::with_shared(&self.shared, |s| {
+                s.toast("Sesi kosong — tidak ada yang diexport", true);
+            });
+            return;
+        }
+        let mut md = format!(
+            "# {title}\n\n> Diexport dari Xyrion · {}\n\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M")
+        );
+        for (_db_id, role, content, created_at) in &msgs {
+            let who = match role.as_str() {
+                "user" => "Kamu",
+                "assistant" => "Xyrion",
+                _ => "Sistem",
+            };
+            let time = created_at.get(11..19).unwrap_or("");
+            md.push_str(&format!("## {who} · {time}\n\n{content}\n\n"));
+        }
+        // Prefer ~/Downloads (user-visible); fall back to the data dir.
+        let home = std::env::var("HOME").unwrap_or_default();
+        let downloads = std::path::Path::new(&home).join("Downloads");
+        let dir = if downloads.is_dir() {
+            downloads
+        } else {
+            self.paths.data_dir.join("exports")
+        };
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            crate::state::with_shared(&self.shared, |s| {
+                s.toast(format!("Gagal membuat folder export: {e}"), true);
+            });
+            return;
+        }
+        let mut slug: String = title
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        while slug.contains("--") {
+            slug = slug.replace("--", "-");
+        }
+        let slug = slug.trim_matches('-').chars().take(40).collect::<String>();
+        let slug = if slug.is_empty() {
+            "sesi".to_string()
+        } else {
+            slug
+        };
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let path = dir.join(format!("xyrion-{slug}-{stamp}.md"));
+        match std::fs::write(&path, md) {
+            Ok(()) => {
+                crate::state::with_shared(&self.shared, |s| {
+                    s.toast(format!("Sesi diexport ke {}", path.display()), false);
+                    s.add_activity(
+                        ActivityKind::System,
+                        "Export sesi",
+                        format!("Markdown tersimpan di {}", path.display()),
+                        None,
+                        true,
+                    );
+                });
+            }
+            Err(e) => {
+                crate::state::with_shared(&self.shared, |s| {
+                    s.toast(format!("Gagal menulis export: {e}"), true);
+                });
+            }
+        }
+    }
+
+    pub(crate) fn handle_edit_and_resend(&mut self, db_id: i64, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        match self.db.message_role(&self.session_id, db_id) {
+            Ok(Some(r)) if r == "user" => {}
+            _ => {
+                crate::state::with_shared(&self.shared, |s| {
+                    s.toast("Pesan tidak ditemukan di sesi aktif", true);
+                });
+                return;
+            }
+        }
+        if let Err(e) = self.db.truncate_messages_from(&self.session_id, db_id) {
+            crate::state::with_shared(&self.shared, |s| {
+                s.toast(format!("Gagal mengedit pesan: {e}"), true);
+            });
+            return;
+        }
+        crate::state::with_shared(&self.shared, |s| {
+            if let Some(pos) = s.conversation.iter().position(|m| m.db_id == Some(db_id)) {
+                s.conversation.truncate(pos);
+            } else {
+                s.conversation.clear();
+            }
+        });
+        self.live = None;
+        self.handle_user_text(text, true);
+    }
+
+    pub(crate) fn handle_regenerate_last(&mut self) {
+        match self.db.last_user_message(&self.session_id) {
+            Ok(Some((db_id, text))) => self.handle_edit_and_resend(db_id, &text),
+            _ => crate::state::with_shared(&self.shared, |s| {
+                s.toast("Tidak ada pesan untuk diregenerate", true);
+            }),
+        }
+    }
+
+    pub(crate) fn handle_rollback_diff(&mut self, id: u64) {
         let entry = crate::state::with_shared(&self.shared, |s| {
             s.diffs.iter().find(|d| d.id == id).cloned()
         });
@@ -2206,8 +2493,14 @@ impl Worker {
                         s.add_chat(ChatRole::User, user_text.clone(), Vec::new());
                         s.voice_interim.clear();
                     });
-                    if let Err(e) = self.db.insert_message(&self.session_id, "user", &user_text) {
-                        eprintln!("xyrion: gagal menyimpan pesan user Live ke DB: {e}");
+                    match self.db.insert_message(&self.session_id, "user", &user_text) {
+                        Ok(db_id) => {
+                            self.stamp_last_chat_db_id(ChatRole::User, db_id);
+                            self.auto_title_current(&user_text);
+                        }
+                        Err(e) => {
+                            eprintln!("xyrion: gagal menyimpan pesan user Live ke DB: {e}")
+                        }
                     }
                     self.finish_live_turn(
                         &user_text,
@@ -2720,8 +3013,12 @@ impl Worker {
         crate::state::with_shared(&self.shared, |s| {
             s.add_chat(ChatRole::User, text.clone(), Vec::new());
         });
-        if let Err(e) = self.db.insert_message(&self.session_id, "user", &text) {
-            eprintln!("xyrion: gagal menyimpan pesan user ke DB: {e}");
+        match self.db.insert_message(&self.session_id, "user", &text) {
+            Ok(db_id) => {
+                self.stamp_last_chat_db_id(ChatRole::User, db_id);
+                self.auto_title_current(&text);
+            }
+            Err(e) => eprintln!("xyrion: gagal menyimpan pesan user ke DB: {e}"),
         }
         // v0.15: conversational turns go to Gemini Live when configured.
         // Background jobs and memory extraction stay on the HTTP profile.
@@ -2770,11 +3067,15 @@ impl Worker {
                         }
                     }
                 });
-                if let Err(e) = self
+                match self
                     .db
                     .insert_message(&self.session_id, "assistant", &reply)
                 {
-                    eprintln!("xyrion: gagal menyimpan balasan ke DB: {e}");
+                    Ok(db_id) => {
+                        self.stamp_last_chat_db_id(ChatRole::Assistant, db_id);
+                        self.refresh_sessions();
+                    }
+                    Err(e) => eprintln!("xyrion: gagal menyimpan balasan ke DB: {e}"),
                 }
                 if speak && !self.shutdown {
                     self.speak_reply(&speech, &lang);

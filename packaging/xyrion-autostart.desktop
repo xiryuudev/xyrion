@@ -2,7 +2,7 @@
 Type=Application
 Name=Xyrion
 Comment=Start Xyrion holographic voice assistant at login
-Exec=xyrion
+Exec=xyrion --autostart
 Icon=xyrion
 Terminal=false
 Categories=AudioVideo;Utility;

@@ -604,11 +604,15 @@ impl Worker {
         crate::state::with_shared(&self.shared, |s| {
             s.add_chat(ChatRole::Assistant, reply.clone(), steps);
         });
-        if let Err(e) = self
+        match self
             .db
             .insert_message(&self.session_id, "assistant", &reply)
         {
-            eprintln!("xyrion: gagal menyimpan balasan Live ke DB: {e}");
+            Ok(db_id) => {
+                self.stamp_last_chat_db_id(ChatRole::Assistant, db_id);
+                self.refresh_sessions();
+            }
+            Err(e) => eprintln!("xyrion: gagal menyimpan balasan Live ke DB: {e}"),
         }
         // Memory extraction still runs on the HTTP profile: it needs a text
         // model and must not cost a Live turn.

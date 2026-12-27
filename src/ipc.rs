@@ -73,6 +73,69 @@ fn dispatch(line: &str, shared: &Shared, tx: &BackendTx) -> Result<String, Strin
     if line == "ping" {
         return Ok("pong".into());
     }
+    // v0.18: single-instance desktop launch — surface the dashboard of the
+    // already-running instance.
+    if line == "dashboard" || line == "show" {
+        crate::state::with_shared(shared, |s| {
+            s.window_show_request += 1;
+        });
+        return Ok("dashboard".into());
+    }
+    // v0.18 session history commands (CLI/e2e/diagnostics).
+    if line == "sessions" {
+        let (list, query) = {
+            let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+            (s.sessions.clone(), s.session_query.clone())
+        };
+        if list.is_empty() {
+            return Ok("Belum ada sesi.".into());
+        }
+        let mut out = format!("Sesi ({}):", list.len());
+        if !query.trim().is_empty() {
+            out.push_str(&format!(" filter={query:?}"));
+        }
+        for s in list.iter().take(50) {
+            out.push_str(&format!(
+                "\n{} [{}] {} · {} pesan{}",
+                &s.id[..8.min(s.id.len())],
+                s.last_at,
+                crate::backend::truncate_exact(s.title.trim(), 48),
+                s.message_count,
+                if s.pinned { " · dipin" } else { "" }
+            ));
+        }
+        return Ok(out);
+    }
+    if let Some(rest) = line.strip_prefix("session ") {
+        let mut it = rest.split_whitespace();
+        let cmd = it.next().unwrap_or("");
+        let arg = it.collect::<Vec<_>>().join(" ");
+        let msg = match cmd {
+            "new" => BackendMsg::NewSession,
+            "open" => BackendMsg::OpenSession(arg.clone()),
+            "resume" => BackendMsg::ResumeSession(arg.clone()),
+            "delete" => BackendMsg::DeleteSession(arg.clone()),
+            "pin" => BackendMsg::PinSession {
+                id: arg.clone(),
+                pinned: true,
+            },
+            "unpin" => BackendMsg::PinSession {
+                id: arg.clone(),
+                pinned: false,
+            },
+            "export" => BackendMsg::ExportSession {
+                id: if arg.is_empty() { None } else { Some(arg.clone()) },
+            },
+            "regenerate" => BackendMsg::RegenerateLast,
+            _ => {
+                return Err(
+                    "session: pakai new|open <id>|resume <id>|delete <id>|pin <id>|unpin <id>|export [id]|regenerate".into(),
+                )
+            }
+        };
+        let _ = tx.send(msg);
+        return Ok(format!("session {cmd} diteruskan"));
+    }
     if line == "trigger" {
         let _ = tx.send(BackendMsg::StartListening);
         return Ok("listening".into());
@@ -226,6 +289,28 @@ fn inbox_cli(arg: &str, shared: &Shared) -> Result<String, String> {
             "inbox: perintah tidak dikenal '{other}' (list|read <id>|read-all|clear)"
         )),
     }
+}
+
+/// True when another Xyrion instance answers `ping` on the IPC socket.
+/// Used by `run_gui` as a single-instance guard: a second desktop launch
+/// forwards `dashboard` to the running instance and exits.
+pub fn instance_alive(paths: &AppPaths) -> bool {
+    let path = &paths.socket_path;
+    if !Path::new(path).exists() {
+        return false;
+    }
+    let Ok(mut stream) = UnixStream::connect(path) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(700)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    if stream.write_all(b"ping\n").is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut reply = String::new();
+    let mut reader = BufReader::new(stream);
+    let _ = reader.read_line(&mut reply);
+    reply.trim() == "pong"
 }
 
 /// Send a command to the running app and return its reply.

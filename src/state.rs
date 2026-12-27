@@ -126,6 +126,8 @@ pub struct ChatMessage {
     pub error: bool,
     /// Model thinking/reasoning for this turn (in-memory only, never persisted).
     pub thinking: Option<String>,
+    /// Row id in `messages` for persisted turns (v0.18 edit/regenerate).
+    pub db_id: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -671,6 +673,31 @@ pub enum BackendMsg {
     ClearInbox,
     RollbackDiff(u64),
     NewSession,
+    /// v0.18 session history.
+    OpenSession(String),
+    ResumeSession(String),
+    DeleteSession(String),
+    RenameSession {
+        id: String,
+        title: String,
+    },
+    PinSession {
+        id: String,
+        pinned: bool,
+    },
+    SearchSessions(String),
+    RefreshSessions,
+    /// Export a session (None = active) to Markdown.
+    ExportSession {
+        id: Option<String>,
+    },
+    /// Re-run the last user message in the active session.
+    RegenerateLast,
+    /// Edit a user message (by DB row id) and resend it; later messages are dropped.
+    EditAndResend {
+        db_id: i64,
+        text: String,
+    },
     RunJob(i64),
     /// Start the in-app wake-word trainer: record ~24 positive clips + ~25 s
     /// negatives, optionally synthesize extra clips, train a personal model
@@ -823,6 +850,13 @@ pub struct SharedState {
     pub cancel: Arc<AtomicBool>,
     pub repaint: Option<egui::Context>,
     pub active_session: String,
+    /// v0.18 session history: list shown in sidebar + Sessions page.
+    pub sessions: Vec<crate::db::SessionSummary>,
+    /// Session currently previewed read-only (Some) — user must click
+    /// "Lanjutkan" before the worker switches `active_session`.
+    pub viewing_session: Option<String>,
+    /// Last search query for the session list ("" = all).
+    pub session_query: String,
     pub thinking: ThinkingState,
     pub model_catalog: Vec<ModelEntry>,
     pub model_catalog_for: Option<String>,
@@ -877,6 +911,9 @@ impl SharedState {
             cancel: Arc::new(AtomicBool::new(false)),
             repaint: None,
             active_session: String::new(),
+            sessions: Vec::new(),
+            viewing_session: None,
+            session_query: String::new(),
             thinking: ThinkingState::default(),
             model_catalog: Vec::new(),
             model_catalog_for: None,
@@ -937,15 +974,30 @@ impl SharedState {
     }
 
     pub fn add_chat(&mut self, role: ChatRole, text: impl Into<String>, steps: Vec<String>) -> u64 {
+        let time = Self::now_time();
+        self.add_chat_with(role, text.into(), steps, None, &time)
+    }
+
+    /// Append a chat message with an explicit DB row id / timestamp (v0.18:
+    /// restoring a past session from `messages`).
+    pub fn add_chat_with(
+        &mut self,
+        role: ChatRole,
+        text: String,
+        steps: Vec<String>,
+        db_id: Option<i64>,
+        time: &str,
+    ) -> u64 {
         let id = self.next_id();
         self.conversation.push(ChatMessage {
             id,
             role,
-            text: text.into(),
-            time: Self::now_time(),
+            text,
+            time: time.to_string(),
             steps,
             error: false,
             thinking: None,
+            db_id,
         });
         id
     }

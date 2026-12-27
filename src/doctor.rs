@@ -281,11 +281,11 @@ fn check_config(paths: &AppPaths, _cfg: &Config) -> CheckItem {
             ok(
                 "config",
                 format!(
-                    "valid: {} ({} profile(s), active \"{}\", window_mode={})",
+                    "valid: {} ({} profile(s), active \"{}\", theme={})",
                     file.display(),
                     loaded.llm.profiles.len(),
                     active,
-                    loaded.ui.window_mode.trim()
+                    loaded.ui.theme_preset.trim()
                 ),
             )
         }
@@ -1617,7 +1617,7 @@ fn check_overlay(paths: &AppPaths, cfg: &Config) -> Vec<CheckItem> {
 
     // 3. overlay socket
     let sock = runtime_dir().join("xyrion-overlay.sock");
-    let orb_mode = cfg.ui.window_mode.trim().eq_ignore_ascii_case("orb");
+    let orb_mode = cfg.overlay.enabled && cfg.overlay.orb_enabled;
     let sock_item = if sock.exists() {
         ok(
             "overlay socket",
@@ -1630,57 +1630,36 @@ fn check_overlay(paths: &AppPaths, cfg: &Config) -> Vec<CheckItem> {
         );
         if orb_mode {
             it = it.with_hint(
-                "in orb mode the overlay is spawned lazily by the app; start `xyrion` (and `qs -p overlay --allow-duplicate` manually only for debugging)",
+                "the overlay is spawned lazily by the app; start `xyrion` (and `qs -p overlay --allow-duplicate` manually only for debugging)",
             );
         }
         it
     };
     items.push(sock_item);
 
-    // 4. window mode / overlay config
-    let mode_raw = cfg.ui.window_mode.trim();
-    let mode = mode_raw.to_ascii_lowercase();
-    let mode_item = match mode.as_str() {
-        "orb" => {
-            if !cfg.overlay.enabled {
-                warn(
-                    "overlay mode",
-                    "window_mode=orb but [overlay] enabled=false → falls back to compact window",
-                )
-                .with_hint("set [overlay] enabled=true to use the overlay/orb")
-            } else if !cfg.overlay.orb_enabled {
-                warn(
-                    "overlay mode",
-                    "window_mode=orb but [overlay] orb_enabled=false → falls back to compact window",
-                )
-                .with_hint("set [overlay] orb_enabled=true to use the orb overlay")
-            } else {
-                ok(
-                    "overlay mode",
-                    format!(
-                        "window_mode=orb (overlay on, orb on, reduced_motion={}, orb_persist_position={}, orb_fps={})",
-                        cfg.overlay.reduced_motion,
-                        cfg.overlay.orb_persist_position,
-                        cfg.overlay.orb_fps
-                    ),
-                )
-            }
-        }
-        "compact" | "full" => ok(
+    // 4. overlay / orb config (v0.18: dashboard + orb overlay always active)
+    let mode_item = if !cfg.overlay.enabled {
+        warn(
             "overlay mode",
-            format!("window_mode={mode} (fallback mode; v0.10 default is orb)"),
+            "[overlay] enabled=false — orb overlay disabled, `tampilkan` images open in windows",
         )
-        .with_hint("set [ui] window_mode=\"orb\" to use the orb overlay (compact stays available as fallback)"),
-        "" => warn(
+        .with_hint("set [overlay] enabled=true to restore the orb overlay")
+    } else if !cfg.overlay.orb_enabled {
+        warn(
             "overlay mode",
-            "window_mode is empty (expected orb|compact|full)",
+            "[overlay] orb_enabled=false — orb overlay disabled",
         )
-        .with_hint("set [ui] window_mode=\"orb\" | \"compact\" | \"full\""),
-        other => warn(
+        .with_hint("set [overlay] orb_enabled=true to restore the orb overlay")
+    } else {
+        ok(
             "overlay mode",
-            format!("unknown window_mode={other:?} (expected orb|compact|full)"),
+            format!(
+                "dashboard + orb overlay (overlay on, orb on, reduced_motion={}, orb_persist_position={}, orb_fps={})",
+                cfg.overlay.reduced_motion,
+                cfg.overlay.orb_persist_position,
+                cfg.overlay.orb_fps
+            ),
         )
-        .with_hint("set [ui] window_mode=\"orb\" | \"compact\" | \"full\""),
     };
     items.push(mode_item);
 

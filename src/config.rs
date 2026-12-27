@@ -91,6 +91,38 @@ impl Config {
         if !self.llm.live.enabled && self.llm.live.brain == "live" {
             self.llm.live.brain = "auto".into();
         }
+        // v0.18: compact mode removed; the dashboard is the default window at
+        // launch and themes are presets. Legacy configs still contain
+        // `window_mode` / lack `theme_preset`; detect that once (the next save
+        // drops the legacy key), reset the old `start_hidden=true` default so
+        // the dashboard appears, and clear the old cyan accent default so the
+        // preset's accent shows. User-set values are preserved from then on.
+        let raw = fs::read_to_string(paths.config_file()).unwrap_or_default();
+        let legacy_v018 = raw.contains("window_mode") || !raw.contains("theme_preset");
+        let mut v018_changed = false;
+        if legacy_v018 {
+            if self.ui.start_hidden {
+                self.ui.start_hidden = false;
+            }
+            if self.ui.accent.trim().eq_ignore_ascii_case("#22d3ee") {
+                self.ui.accent.clear();
+            }
+            v018_changed = true;
+        }
+        let preset = self.ui.theme_preset.trim().to_ascii_lowercase();
+        let preset = match preset.as_str() {
+            "dark_glass" | "neon" | "ungu" => preset,
+            _ => {
+                v018_changed = true;
+                "dark_glass".into()
+            }
+        };
+        if v018_changed {
+            self.ui.theme_preset = preset;
+            if let Err(e) = self.save(paths) {
+                eprintln!("xyrion: gagal menyimpan migrasi v0.18 (tema/start_hidden): {e}");
+            }
+        }
     }
 
     pub fn save(&self, paths: &AppPaths) -> Result<(), String> {
@@ -129,13 +161,12 @@ pub struct UiConfig {
     pub language: String,
     /// "plasma" | "reactor" | "particles"
     pub orb_preset: String,
+    /// Accent override (`#rrggbb`); empty/"auto" follows the theme preset.
     pub accent: String,
+    /// v0.18 visual theme preset: "dark_glass" (default) | "neon" | "ungu".
+    pub theme_preset: String,
     pub intensity: f32,
-    /// "compact" | "full" | "orb" (orb = overlay orb, default for this laptop;
-    /// compact/full stay as fallback options).
-    pub window_mode: String,
     pub always_on_top: bool,
-    pub compact_size: f32,
     /// Keep a system tray (StatusNotifierItem) icon while running.
     pub tray_enabled: bool,
     /// Closing the window hides it to the tray instead of quitting.
@@ -157,15 +188,14 @@ impl Default for UiConfig {
         Self {
             language: "auto".into(),
             orb_preset: "plasma".into(),
-            accent: "#22d3ee".into(),
+            accent: String::new(),
+            theme_preset: "dark_glass".into(),
             intensity: 1.0,
-            window_mode: "compact".into(),
             always_on_top: true,
-            compact_size: 420.0,
             tray_enabled: true,
             close_to_tray: true,
             minimize_to_tray: true,
-            start_hidden: true,
+            start_hidden: false,
             orb_auto_hide_ms: 6000,
             orb_pin: false,
             orb_size: 64.0,
@@ -1312,6 +1342,44 @@ pub fn normalize_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v018_migration_resets_legacy_window_and_theme_once() {
+        let root =
+            std::env::temp_dir().join(format!("xyrion-cfg-v018-{}", uuid::Uuid::new_v4().simple()));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            socket_path: root.join("x.sock"),
+        };
+        paths.ensure_dirs().unwrap();
+        // Legacy config: window_mode (removed in v0.18), old start_hidden=true
+        // default, old cyan accent default, no theme_preset.
+        let legacy = "[ui]\nwindow_mode = \"orb\"\nstart_hidden = true\naccent = \"#22d3ee\"\n";
+        fs::write(paths.config_file(), legacy).unwrap();
+        let cfg = Config::ensure(&paths).expect("ensure");
+        assert_eq!(cfg.ui.theme_preset, "dark_glass");
+        assert!(cfg.ui.accent.is_empty(), "accent lama dibersihkan");
+        assert!(!cfg.ui.start_hidden, "dashboard tampil di launch");
+        let on_disk = fs::read_to_string(paths.config_file()).unwrap();
+        assert!(
+            !on_disk.contains("window_mode"),
+            "kunci legacy hilang: {on_disk}"
+        );
+        assert!(on_disk.contains("theme_preset"));
+
+        // A user who explicitly re-enables start_hidden keeps it on next launch.
+        let mut cfg = cfg;
+        cfg.ui.start_hidden = true;
+        cfg.ui.theme_preset = "neon".into();
+        cfg.save(&paths).unwrap();
+        let cfg2 = Config::ensure(&paths).expect("ensure2");
+        assert!(
+            cfg2.ui.start_hidden,
+            "pilihan user dihormati setelah migrasi"
+        );
+        assert_eq!(cfg2.ui.theme_preset, "neon");
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn llm_limit_clamps_allow_high_values_and_keep_defaults() {

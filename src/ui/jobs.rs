@@ -942,7 +942,7 @@ fn quick_button(ui: &mut Ui, theme: &theme::Theme, text: &str) -> Response {
     )
     .fill(theme.accent_soft)
     .stroke(Stroke::new(1.0, theme.accent_border))
-    .corner_radius(CornerRadius::same(7))
+    .corner_radius(CornerRadius::same(9))
     .min_size(Vec2::new(0.0, 24.0));
     ui.add(btn)
 }
@@ -950,7 +950,7 @@ fn quick_button(ui: &mut Ui, theme: &theme::Theme, text: &str) -> Response {
 /// Toggle chip (weekday picker): accent-filled when selected.
 fn chip_toggle(ui: &mut Ui, theme: &theme::Theme, text: &str, selected: bool) -> Response {
     let btn = egui::Button::new(RichText::new(text).size(11.5).strong().color(if selected {
-        Color32::from_rgb(3, 12, 20)
+        theme.bg
     } else {
         theme.text
     }))
@@ -963,7 +963,7 @@ fn chip_toggle(ui: &mut Ui, theme: &theme::Theme, text: &str, selected: bool) ->
         1.0,
         if selected { theme.accent } else { theme.border },
     ))
-    .corner_radius(CornerRadius::same(7))
+    .corner_radius(CornerRadius::same(9))
     .min_size(Vec2::new(40.0, 26.0));
     ui.add(btn)
 }
@@ -1093,12 +1093,12 @@ fn job_card(ui: &mut Ui, ctx: &Ctx, state: &mut JobsUi, job: &JobInfo, now: &str
     Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(13, 10))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.spacing_mut().item_spacing.y = 6.0;
 
                 // Row 1: identity pills + next run.
                 ui.horizontal_wrapped(|ui| {
@@ -1299,8 +1299,8 @@ fn job_card(ui: &mut Ui, ctx: &Ctx, state: &mut JobsUi, job: &JobInfo, now: &str
                             1.0,
                             theme::mix(theme.error, theme.border, 0.50),
                         ))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(9, 6))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
@@ -1475,8 +1475,8 @@ fn editor_form(ui: &mut Ui, ctx: &Ctx, state: &mut JobsUi, now: &DateTime<Local>
     Frame::new()
         .fill(theme.panel)
         .stroke(Stroke::new(1.0, theme.accent_border))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::symmetric(16, 14))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::symmetric(18, 16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
@@ -1977,8 +1977,8 @@ fn history_section(ui: &mut Ui, ctx: &Ctx, state: &mut JobsUi, runs: &[JobRunInf
         Frame::new()
             .fill(theme::mix(theme.warn, theme.bg, 0.90))
             .stroke(Stroke::new(1.0, theme::mix(theme.warn, theme.border, 0.55)))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(Margin::symmetric(11, 8))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.add(
@@ -2014,33 +2014,28 @@ fn history_section(ui: &mut Ui, ctx: &Ctx, state: &mut JobsUi, runs: &[JobRunInf
     }
 
     if runs.is_empty() {
-        Frame::new()
-            .fill(theme.card)
-            .stroke(Stroke::new(1.0, theme.border))
-            .corner_radius(CornerRadius::same(11))
-            .inner_margin(Margin::symmetric(14, 14))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical_centered(|ui| {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(ctx.t("jobs_history_empty_title"))
-                            .size(13.0)
-                            .strong()
-                            .color(theme.text),
-                    );
-                    ui.add_space(3.0);
-                    ui.add(
-                        Label::new(
-                            RichText::new(ctx.t("jobs_history_empty_body"))
-                                .size(11.5)
-                                .color(theme.muted),
-                        )
-                        .wrap_mode(TextWrapMode::Wrap),
-                    );
-                    ui.add_space(4.0);
-                });
+        theme::card_frame(theme, 16).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(ctx.t("jobs_history_empty_title"))
+                        .size(13.0)
+                        .strong()
+                        .color(theme.text),
+                );
+                ui.add_space(3.0);
+                ui.add(
+                    Label::new(
+                        RichText::new(ctx.t("jobs_history_empty_body"))
+                            .size(11.5)
+                            .color(theme.muted),
+                    )
+                    .wrap_mode(TextWrapMode::Wrap),
+                );
+                ui.add_space(4.0);
             });
+        });
         return;
     }
 
@@ -2080,8 +2075,8 @@ fn run_card(ui: &mut Ui, ctx: &Ctx, state: &mut JobsUi, run: &JobRunInfo) {
     Frame::new()
         .fill(theme.card)
         .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(12, 8))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(13, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical(|ui| {
