@@ -980,7 +980,7 @@ impl Worker {
     }
 
     /// Restore the most recent session + visible chat history from SQLite.
-    fn restore_or_create_session(&mut self) -> Result<String, String> {
+    pub(crate) fn restore_or_create_session(&mut self) -> Result<String, String> {
         let sessions = self.db.list_sessions().unwrap_or_default();
         // Restore the most recently ACTIVE session (by last message time), not
         // simply the first list row — pinned sessions sort first but are not
@@ -998,7 +998,10 @@ impl Worker {
             .map(|s| s.id.clone());
         if let Some(id) = latest {
             self.load_session_conversation(&id);
-            self.session_id = id;
+            self.session_id = id.clone();
+            // Keep SharedState in sync: the session pill, sidebar highlight and
+            // wake/new-chat logic all key off `active_session`.
+            crate::state::with_shared(&self.shared, |s| s.active_session = id.clone());
             self.refresh_sessions();
             Ok(self.session_id.clone())
         } else {
@@ -1542,12 +1545,6 @@ impl Worker {
                 });
             }
         }
-    }
-
-    // ── wake ────────────────────────────────────────────────────────────────
-
-    fn bump_window_show_request(&mut self) {
-        crate::state::with_shared(&self.shared, |s| s.window_show_request += 1);
     }
 
     /// Open a media preview artifact requested by the UI (drag & drop, inline
@@ -2299,8 +2296,10 @@ impl Worker {
         }
         self.background = false;
         self.cancel.store(false, Ordering::SeqCst);
-        // Surface/focus the main window when a listening turn starts (wake/hotkey/PTT).
-        self.bump_window_show_request();
+        // v0.18: wake/hotkey/PTT must NOT surface the dashboard window — the
+        // orb overlay (always active) is the listening indicator. Only explicit
+        // "open dashboard" paths (tray, orb bubble/menu, IPC `dashboard`,
+        // scheduled chat delivery) bump `window_show_request`.
         let cfg = self.config();
         crate::state::with_shared(&self.shared, |s| {
             s.voice_interim.clear();

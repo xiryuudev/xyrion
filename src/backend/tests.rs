@@ -5239,3 +5239,47 @@ fn v018_session_handlers_open_resume_rename_pin_export_delete() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// v0.18: startup restore must set `active_session` (session pill / sidebar
+/// highlight) and pick the most recently ACTIVE session, not a pinned older one.
+#[test]
+fn v018_restore_sets_active_session_and_picks_newest_active() {
+    let (paths, root) = temp_paths("restore-active");
+    let db = Database::open(&paths.db_file()).expect("db");
+    let old = db.create_session("Lama").unwrap();
+    let _ = db.insert_message(&old, "user", "pesan lama").unwrap();
+    let new = db.create_session("Baru").unwrap();
+    let _ = db.insert_message(&new, "user", "pesan baru").unwrap();
+    db.set_session_pinned(&old, true).unwrap();
+    let conn = rusqlite::Connection::open(paths.db_file()).expect("conn");
+    conn.execute(
+        "UPDATE messages SET created_at = '2026-12-27 18:00:00' WHERE session_id = ?1",
+        [&new],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE messages SET created_at = '2026-12-20 10:00:00' WHERE session_id = ?1",
+        [&old],
+    )
+    .unwrap();
+    drop(conn);
+    drop(db);
+
+    let shared = new_shared(test_config(0));
+    let (_tx, rx) = std::sync::mpsc::channel::<BackendMsg>();
+    let mut worker = crate::backend::Worker::new(shared.clone(), paths, rx).expect("worker");
+    worker.restore_or_create_session().expect("restore");
+    assert_eq!(
+        worker.session_id, new,
+        "restore harus memilih sesi aktif terbaru, bukan yang dipin"
+    );
+    with_shared(&shared, |s| {
+        assert_eq!(
+            s.active_session, new,
+            "active_session harus terisi saat restore"
+        );
+        assert_eq!(s.conversation.len(), 1);
+        assert_eq!(s.conversation[0].text, "pesan baru");
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}

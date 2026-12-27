@@ -24,6 +24,11 @@ pub struct ChatUi {
     editing: Option<(i64, String)>,
     /// Focus the composer on the next enabled frame (after a suggestion click).
     focus_input: bool,
+    /// Session identity of the previous frame (viewing id + active session);
+    /// when it changes we jump the transcript to the bottom once.
+    last_session_key: String,
+    /// Set on session change; consumed by the ScrollArea builder.
+    jump_to_bottom: bool,
 }
 
 impl Default for ChatUi {
@@ -34,6 +39,8 @@ impl Default for ChatUi {
             model_menu_open: false,
             editing: None,
             focus_input: false,
+            last_session_key: String::new(),
+            jump_to_bottom: false,
         }
     }
 }
@@ -777,19 +784,27 @@ fn message(
                     );
                 });
                 ui.add_space(2.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    if !viewing && !busy {
-                        if let Some(db_id) = msg.db_id {
-                            if action_button(ui, theme, tr(ctx, "Ubah", "Edit")) {
-                                state.editing = Some((db_id, msg.text.clone()));
+                // Fixed-height row: `with_layout(... Align::Center)` directly in
+                // the transcript column would take the remaining ScrollArea
+                // height and vertically centre the buttons, pushing the next
+                // message far down (intermittent huge-gap bug).
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 22.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if !viewing && !busy {
+                            if let Some(db_id) = msg.db_id {
+                                if action_button(ui, theme, tr(ctx, "Ubah", "Edit")) {
+                                    state.editing = Some((db_id, msg.text.clone()));
+                                }
                             }
                         }
-                    }
-                    if action_button(ui, theme, tr(ctx, "Salin", "Copy")) {
-                        copy_message(ui.ctx(), ctx, &msg.text);
-                    }
-                });
+                        if action_button(ui, theme, tr(ctx, "Salin", "Copy")) {
+                            copy_message(ui.ctx(), ctx, &msg.text);
+                        }
+                    },
+                );
                 ui.add_space(8.0);
             }
         }
@@ -940,19 +955,24 @@ fn message(
             }
 
             // Action row: copy always, regenerate only on the final assistant
-            // message of a live (non-preview), idle session.
+            // message of a live (non-preview), idle session. Explicit 22px row
+            // height (see the user-message action row comment).
             ui.add_space(2.0);
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if action_button(ui, theme, tr(ctx, "Salin", "Copy")) {
-                    copy_message(ui.ctx(), ctx, &msg.text);
-                }
-                if last_assistant == Some(idx) && !viewing && !busy {
-                    if action_button(ui, theme, tr(ctx, "Buat ulang", "Regenerate")) {
-                        let _ = ctx.tx.send(BackendMsg::RegenerateLast);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 22.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if action_button(ui, theme, tr(ctx, "Salin", "Copy")) {
+                        copy_message(ui.ctx(), ctx, &msg.text);
                     }
-                }
-            });
+                    if last_assistant == Some(idx) && !viewing && !busy {
+                        if action_button(ui, theme, tr(ctx, "Buat ulang", "Regenerate")) {
+                            let _ = ctx.tx.send(BackendMsg::RegenerateLast);
+                        }
+                    }
+                },
+            );
             ui.add_space(10.0);
         }
     }
@@ -1314,103 +1334,117 @@ pub fn show(
         .iter()
         .rposition(|m| m.role == ChatRole::Assistant)
         .filter(|&i| i + 1 == msgs.len());
-    ScrollArea::vertical()
+    // Jump to the newest message whenever the displayed session changes
+    // (app start restore, Open/Resume session, new chat) — a fresh ScrollArea
+    // otherwise starts at offset 0 (oldest message).
+    let session_key = format!("{:?}|{}", viewing_id, snap.active_session);
+    if state.last_session_key != session_key {
+        state.last_session_key = session_key;
+        state.jump_to_bottom = true;
+    }
+    let mut scroll = ScrollArea::vertical()
         .id_salt("chat_scroll")
         .max_height(ui.available_height().max(80.0))
         .auto_shrink([false, false])
-        .stick_to_bottom(true)
-        .show(ui, |ui| {
-            // Pin the transcript content to the viewport width. A wide child
-            // (long token, table, code block, tool step) must never widen the
-            // scroll content, because right-aligned user bubbles would then be
-            // anchored to the expanded right edge and clipped by the window.
-            ui.set_width(max_w);
-            ui.set_max_width(max_w);
-            if msgs.is_empty() {
-                widgets::empty_state(
-                    ui,
-                    theme,
-                    ctx.t("chat_empty_title"),
-                    ctx.t("chat_empty_body"),
-                );
-                if !viewing {
-                    suggestions(ui, ctx, state);
-                }
-            } else {
-                for idx in 0..msgs.len() {
-                    ui.scope(|ui| {
-                        ui.set_width(max_w);
-                        ui.set_max_width(max_w);
-                        message(
-                            ui,
-                            ctx,
-                            idx,
-                            msgs,
-                            last_assistant,
-                            viewing,
-                            busy,
-                            state,
-                            media_ui,
-                            mctx,
-                        );
-                    });
-                }
-                // Live thinking preview while the model reasons (hidden while
-                // waiting for user input so the input panel is the focus).
-                if snap.thinking.active
-                    && !reasoning_off(ctx)
-                    && snap.state != AssistantState::AwaitingInput
-                {
-                    let elapsed = snap
-                        .thinking
-                        .started
-                        .map(|s| s.elapsed().as_secs())
-                        .unwrap_or(0);
-                    let title = format!("Thinking · {elapsed}s");
-                    egui::CollapsingHeader::new(
-                        RichText::new(title)
-                            .size(11.5)
-                            .monospace()
-                            .color(theme.muted),
-                    )
-                    .id_salt("chat_live_thinking")
-                    .default_open(true)
-                    .show_background(false)
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("chat_live_thinking_scroll")
-                            .max_height(220.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                let text = snap.thinking.text.trim();
-                                if text.is_empty() {
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new("…")
-                                                .size(11.0)
-                                                .monospace()
-                                                .color(theme.faint),
-                                        )
-                                        .selectable(false),
-                                    );
-                                } else {
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(text)
-                                                .size(11.0)
-                                                .monospace()
-                                                .color(theme.muted),
-                                        )
-                                        .wrap_mode(TextWrapMode::Wrap)
-                                        .selectable(true),
-                                    );
-                                }
-                            });
-                    });
-                    ui.add_space(6.0);
-                }
+        .stick_to_bottom(true);
+    if state.jump_to_bottom {
+        // A huge FINITE offset: egui clamps it to the content height in
+        // `clamped_offset`; f32::INFINITY makes layout rects NaN and panics.
+        scroll = scroll.vertical_scroll_offset(1.0e6);
+        state.jump_to_bottom = false;
+    }
+    scroll.show(ui, |ui| {
+        // Pin the transcript content to the viewport width. A wide child
+        // (long token, table, code block, tool step) must never widen the
+        // scroll content, because right-aligned user bubbles would then be
+        // anchored to the expanded right edge and clipped by the window.
+        ui.set_width(max_w);
+        ui.set_max_width(max_w);
+        if msgs.is_empty() {
+            widgets::empty_state(
+                ui,
+                theme,
+                ctx.t("chat_empty_title"),
+                ctx.t("chat_empty_body"),
+            );
+            if !viewing {
+                suggestions(ui, ctx, state);
             }
-        });
+        } else {
+            for idx in 0..msgs.len() {
+                ui.scope(|ui| {
+                    ui.set_width(max_w);
+                    ui.set_max_width(max_w);
+                    message(
+                        ui,
+                        ctx,
+                        idx,
+                        msgs,
+                        last_assistant,
+                        viewing,
+                        busy,
+                        state,
+                        media_ui,
+                        mctx,
+                    );
+                });
+            }
+            // Live thinking preview while the model reasons (hidden while
+            // waiting for user input so the input panel is the focus).
+            if snap.thinking.active
+                && !reasoning_off(ctx)
+                && snap.state != AssistantState::AwaitingInput
+            {
+                let elapsed = snap
+                    .thinking
+                    .started
+                    .map(|s| s.elapsed().as_secs())
+                    .unwrap_or(0);
+                let title = format!("Thinking · {elapsed}s");
+                egui::CollapsingHeader::new(
+                    RichText::new(title)
+                        .size(11.5)
+                        .monospace()
+                        .color(theme.muted),
+                )
+                .id_salt("chat_live_thinking")
+                .default_open(true)
+                .show_background(false)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("chat_live_thinking_scroll")
+                        .max_height(220.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            let text = snap.thinking.text.trim();
+                            if text.is_empty() {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new("…")
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(theme.faint),
+                                    )
+                                    .selectable(false),
+                                );
+                            } else {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(text)
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(theme.muted),
+                                    )
+                                    .wrap_mode(TextWrapMode::Wrap)
+                                    .selectable(true),
+                                );
+                            }
+                        });
+                });
+                ui.add_space(6.0);
+            }
+        }
+    });
 
     if finish_requested || finish_enter {
         let _ = ctx.tx.send(BackendMsg::FinishListening);
