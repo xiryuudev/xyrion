@@ -297,20 +297,6 @@ impl SettingsUi {
             "off" => "off".into(),
             _ => "auto".into(),
         };
-        // Cloud wake verification: cloud-first ("always", default) or local
-        // only ("off"). The legacy "auto" behaved exactly like "always" in
-        // worker dispatch, so it (and any unknown/blank value) normalizes to
-        // "always" — behavior-preserving.
-        d.voice.wake_verify_cloud = match d
-            .voice
-            .wake_verify_cloud
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "off" => "off".into(),
-            _ => "always".into(),
-        };
         d.voice.stt_gemini_api_key = d.voice.stt_gemini_api_key.trim().to_string();
         d.voice.stt_groq_api_key = d.voice.stt_groq_api_key.trim().to_string();
         d.voice.stt_gemini_model = d.voice.stt_gemini_model.trim().to_string();
@@ -328,13 +314,6 @@ impl SettingsUi {
         }
         d.voice.stt_vocabulary = seen_vocab;
         d.audio.wake_engine = wake_train::normalize_wake_engine(&d.audio.wake_engine).to_string();
-        // Post-wake phrase verification mode: strict (recommended default),
-        // lenient or off; anything unknown (or blank) falls back to strict.
-        d.audio.wake_verify = match d.audio.wake_verify.trim().to_ascii_lowercase().as_str() {
-            "lenient" => "lenient".into(),
-            "off" => "off".into(),
-            _ => "strict".into(),
-        };
         d.audio.wake_kws_threshold = if d.audio.wake_kws_threshold.is_finite() {
             d.audio.wake_kws_threshold.clamp(0.05, 0.8)
         } else {
@@ -3210,90 +3189,6 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 );
                 ui.end_row();
 
-                // Post-wake phrase verification: strict (default/recommended),
-                // lenient, or off (legacy; can accept random speech).
-                widgets::form_label(
-                    ui,
-                    theme,
-                    ctx.t("set_wake_phrase_verify"),
-                    ctx.t("set_wake_verify_hint"),
-                );
-                let verify_mode = state.draft.audio.wake_verify.trim().to_ascii_lowercase();
-                let verify_label = match verify_mode.as_str() {
-                    "lenient" => ctx.t("set_wake_verify_lenient"),
-                    "off" => ctx.t("set_wake_verify_off"),
-                    _ => ctx.t("set_wake_verify_strict"),
-                };
-                widgets::combo(
-                    ui,
-                    theme,
-                    "set_wake_phrase_verify",
-                    340.0,
-                    verify_label,
-                    |ui| {
-                        for (value, key) in [
-                            ("strict", "set_wake_verify_strict"),
-                            ("lenient", "set_wake_verify_lenient"),
-                            ("off", "set_wake_verify_off"),
-                        ] {
-                            ui.selectable_value(
-                                &mut state.draft.audio.wake_verify,
-                                value.to_string(),
-                                RichText::new(ctx.t(key)).size(12.5).color(theme.text),
-                            );
-                        }
-                    },
-                );
-                ui.end_row();
-
-                // Verify via cloud/local. Only used while phrase verification
-                // runs above; greyed out (with an explanatory hint below the
-                // grid) when verification is Off.
-                widgets::form_label(
-                    ui,
-                    theme,
-                    ctx.t("set_wake_verify_via"),
-                    ctx.t("set_wake_verify_cloud_hint"),
-                );
-                let verify_off = state
-                    .draft
-                    .audio
-                    .wake_verify
-                    .trim()
-                    .eq_ignore_ascii_case("off");
-                let wake_cloud = state
-                    .draft
-                    .voice
-                    .wake_verify_cloud
-                    .trim()
-                    .to_ascii_lowercase();
-                let wake_cloud_label = match wake_cloud.as_str() {
-                    "off" => ctx.t("set_wake_verify_cloud_off"),
-                    _ => ctx.t("set_wake_verify_cloud_always"),
-                };
-                ui.add_enabled_ui(!verify_off, |ui| {
-                    widgets::combo(
-                        ui,
-                        theme,
-                        "set_wake_verify_cloud",
-                        340.0,
-                        wake_cloud_label,
-                        |ui| {
-                            for (value, key) in [
-                                ("always", "set_wake_verify_cloud_always"),
-                                ("off", "set_wake_verify_cloud_off"),
-                            ] {
-                                ui.selectable_value(
-                                    &mut state.draft.voice.wake_verify_cloud,
-                                    value.to_string(),
-                                    RichText::new(ctx.t(key)).size(12.5).color(theme.text),
-                                );
-                            }
-                        },
-                    );
-                });
-                ui.end_row();
-
                 widgets::form_label(ui, theme, ctx.t("set_wake_phrase"), "");
                 text_field(
                     ui,
@@ -3355,25 +3250,6 @@ fn voice_section(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi) {
                 );
                 ui.end_row();
             });
-            // Show the verification explanation inline (not only as the row's
-            // hover tooltip), then a warning banner when verification is off.
-            hint_text(ui, theme, ctx.t("set_wake_verify_hint"));
-            if state
-                .draft
-                .audio
-                .wake_verify
-                .trim()
-                .eq_ignore_ascii_case("off")
-            {
-                ui.add_space(4.0);
-                hint_text(ui, theme, ctx.t("set_wake_verify_via_unused"));
-                widgets::banner(
-                    ui,
-                    theme,
-                    ctx.t("set_wake_verify_off_warn"),
-                    widgets::BannerKind::Warn,
-                );
-            }
             hint_text(ui, theme, ctx.t("set_wake_note"));
 
             // Personal wake-word training lives right after the Audio & wake
@@ -4397,68 +4273,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_wake_verify_accepts_strict_lenient_off_and_falls_back() {
-        let mut s = SettingsUi::new(&Config::default());
-        assert_eq!(s.draft.audio.wake_verify, "strict");
-
-        s.draft.audio.wake_verify = " Lenient ".into();
-        s.normalize();
-        assert_eq!(s.draft.audio.wake_verify, "lenient");
-
-        s.draft.audio.wake_verify = "OFF".into();
-        s.normalize();
-        assert_eq!(s.draft.audio.wake_verify, "off");
-
-        s.draft.audio.wake_verify = "strict".into();
-        s.normalize();
-        assert_eq!(s.draft.audio.wake_verify, "strict");
-
-        for bogus in ["", "nope", "strictish", "on"] {
-            s.draft.audio.wake_verify = bogus.into();
-            s.normalize();
-            assert_eq!(s.draft.audio.wake_verify, "strict", "input {bogus:?}");
-        }
-    }
-
-    #[test]
-    fn wake_verify_keys_exist_in_en_and_id() {
-        for key in [
-            "set_wake_phrase_verify",
-            "set_wake_verify_strict",
-            "set_wake_verify_lenient",
-            "set_wake_verify_off",
-            "set_wake_verify_hint",
-            "set_wake_verify_off_warn",
-        ] {
-            assert!(
-                !crate::i18n::t(crate::i18n::Lang::En, key).is_empty(),
-                "missing EN translation for {key}"
-            );
-            assert!(
-                !crate::i18n::t(crate::i18n::Lang::Id, key).is_empty(),
-                "missing ID translation for {key}"
-            );
-        }
-        // Clear group/option labels for the merged verification group.
-        assert_eq!(
-            crate::i18n::t(crate::i18n::Lang::En, "set_wake_phrase_verify"),
-            "Wake-phrase verification"
-        );
-        assert_eq!(
-            crate::i18n::t(crate::i18n::Lang::Id, "set_wake_phrase_verify"),
-            "Verifikasi frasa wake"
-        );
-        assert_eq!(
-            crate::i18n::t(crate::i18n::Lang::En, "set_wake_verify_off"),
-            "Off — accept commands without phrase check"
-        );
-        assert_eq!(
-            crate::i18n::t(crate::i18n::Lang::Id, "set_wake_verify_off"),
-            "Mati — langsung terima perintah tanpa cek frasa"
-        );
-    }
-
-    #[test]
     fn synthetic_negatives_default_on_and_follow_config() {
         // Defaults: config.wake_synthetic_neg = true and the wizard checkbox on.
         let s = SettingsUi::new(&Config::default());
@@ -4517,60 +4331,13 @@ mod tests {
     }
 
     #[test]
-    fn normalize_wake_verify_cloud_is_always_or_off() {
-        let mut s = SettingsUi::new(&Config::default());
-        assert_eq!(s.draft.voice.wake_verify_cloud, "always");
-
-        // Legacy "auto" behaved exactly like "always", so it normalizes there.
-        for (raw, want) in [
-            (" Auto ", "always"),
-            ("AUTO", "always"),
-            ("OFF", "off"),
-            ("always", "always"),
-            (" off ", "off"),
-        ] {
-            s.draft.voice.wake_verify_cloud = raw.into();
-            s.normalize();
-            assert_eq!(s.draft.voice.wake_verify_cloud, want, "input {raw:?}");
-        }
-
-        // Blank/unknown values keep the recommended, fastest "always".
-        for bogus in ["", "   ", "on", "cloud", "strict"] {
-            s.draft.voice.wake_verify_cloud = bogus.into();
-            s.normalize();
-            assert_eq!(s.draft.voice.wake_verify_cloud, "always", "input {bogus:?}");
-        }
-    }
-
-    #[test]
-    fn normalize_wake_verify_cloud_only_yields_always_or_off() {
-        // The combo only ever offers Cloud-first / Local-only, so no other
-        // stored value (including legacy "auto") may survive normalize().
-        let mut s = SettingsUi::new(&Config::default());
-        for raw in ["always", "off", "auto", "", "  ", "on", "AUTO", "cloud"] {
-            s.draft.voice.wake_verify_cloud = raw.into();
-            s.normalize();
-            assert!(
-                matches!(s.draft.voice.wake_verify_cloud.as_str(), "always" | "off"),
-                "input {raw:?} normalized to {:?}",
-                s.draft.voice.wake_verify_cloud
-            );
-        }
-    }
-
-    #[test]
-    fn stt_live_and_wake_verify_cloud_keys_exist_in_en_and_id() {
+    fn stt_live_keys_exist_in_en_and_id() {
         for key in [
             "set_stt_live",
             "set_stt_live_hint",
             "set_stt_live_auto",
             "set_stt_live_on",
             "set_stt_live_off",
-            "set_wake_verify_via",
-            "set_wake_verify_via_unused",
-            "set_wake_verify_cloud_hint",
-            "set_wake_verify_cloud_always",
-            "set_wake_verify_cloud_off",
         ] {
             assert!(
                 !crate::i18n::t(crate::i18n::Lang::En, key).is_empty(),
@@ -4594,36 +4361,6 @@ mod tests {
         // Auto order is documented as Groq first.
         assert!(crate::i18n::t(crate::i18n::Lang::En, "set_stt_engine_auto").contains("Groq"));
         assert!(crate::i18n::t(crate::i18n::Lang::Id, "set_stt_engine_hint").contains("Groq"));
-        // The cloud wake hint must carry the privacy warning about pre-roll audio.
-        assert!(
-            crate::i18n::t(crate::i18n::Lang::En, "set_wake_verify_cloud_hint")
-                .to_ascii_lowercase()
-                .contains("privacy")
-        );
-        assert!(
-            crate::i18n::t(crate::i18n::Lang::Id, "set_wake_verify_cloud_hint").contains("Privasi")
-        );
-        // Verify-via offers exactly Cloud-first / Local-only (no fake "Auto").
-        assert_eq!(
-            crate::i18n::t(crate::i18n::Lang::En, "set_wake_verify_via"),
-            "Verify via"
-        );
-        assert_eq!(
-            crate::i18n::t(crate::i18n::Lang::Id, "set_wake_verify_via"),
-            "Verifikasi via"
-        );
-        assert_eq!(
-            crate::i18n::t(crate::i18n::Lang::En, "set_wake_verify_cloud_always"),
-            "Cloud first"
-        );
-        assert_eq!(
-            crate::i18n::t(crate::i18n::Lang::Id, "set_wake_verify_cloud_off"),
-            "Lokal saja"
-        );
-        assert!(
-            crate::i18n::t(crate::i18n::Lang::En, "set_wake_verify_cloud_auto").is_empty(),
-            "the dropped Auto option must not keep a translation"
-        );
     }
 
     // ── v0.15 Live brain + v0.14 TTS provider order ──────────────────────

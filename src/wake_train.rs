@@ -49,6 +49,9 @@ const NEG_CHUNKS: u32 = 4;
 const NEG_GAP_MS: u64 = 600;
 /// Number of recording phases in the v0.10 wizard (3 positive + 3 negative).
 pub const PHASE_TOTAL: u32 = 6;
+/// Quick retrain uses only the newest N hard-negative clips (24 min of audio
+/// for all 244 clips made feature extraction alone take ~8 min).
+const QUICK_HARD_NEG_LIMIT: usize = 80;
 
 /// Overall progress estimate for recording phase `phase_index` (1..=6) at
 /// fraction `frac` (0..=1) of that phase.
@@ -583,6 +586,48 @@ pub fn start_training(
     if phrase.chars().count() > 48 {
         return Err("Frasa wake terlalu panjang (maks 48 karakter).".into());
     }
+    spawn_training(shared, paths, phrase, synthetic, false, cancel)
+}
+
+/// v0.19: quick retrain from the existing corpus — no 4-stage recording.
+/// Uses the latest training session + the 80 newest hard-negative clips + all
+/// near-miss bank clips, synthetic negatives off, and the saved model's phrase.
+/// The old model is backed up and restored automatically if training fails or
+/// is cancelled.
+pub fn start_quick_retrain(
+    shared: Shared,
+    paths: AppPaths,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let info = load_model_info(&paths)
+        .ok_or_else(|| "Belum ada model wake pribadi untuk di-retrain.".to_string())?;
+    let phrase = if info.phrase.trim().is_empty() {
+        let p = crate::state::with_shared(&shared, |s| s.config.audio.wake_phrase.clone());
+        if p.trim().is_empty() {
+            "Hei Xyrion".to_string()
+        } else {
+            p.trim().to_string()
+        }
+    } else {
+        info.phrase.trim().to_string()
+    };
+    if latest_training_session(&paths).is_none() {
+        return Err(
+            "Sesi latih lama tidak ditemukan (wake-training/*/pos & neg). Jalankan latih penuh 4 tahap dulu."
+                .into(),
+        );
+    }
+    spawn_training(shared, paths, phrase, false, true, cancel)
+}
+
+fn spawn_training(
+    shared: Shared,
+    paths: AppPaths,
+    phrase: String,
+    synthetic: bool,
+    quick: bool,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), String> {
     let already = crate::state::with_shared(&shared, |s| s.wake_train.active);
     if already {
         return Err("Pelatihan wake masih berjalan.".into());
@@ -599,17 +644,21 @@ pub fn start_training(
         s.wake_train = WakeTrainState {
             active: true,
             stage: "preparing".into(),
-            message: "Menyiapkan pelatihan…".into(),
+            message: if quick {
+                "Menyiapkan retrain cepat dari klip terbaru…".into()
+            } else {
+                "Menyiapkan pelatihan…".into()
+            },
             phrase: phrase.clone(),
             pos_done: 0,
-            pos_target: POS_TARGET,
-            pos_far_from: POS_FAR_FROM,
+            pos_target: if quick { 0 } else { POS_TARGET },
+            pos_far_from: if quick { 0 } else { POS_FAR_FROM },
             neg_done_ms: 0,
-            neg_target_ms: NEG_TARGET_MS,
+            neg_target_ms: if quick { 0 } else { NEG_TARGET_MS },
             progress: 0.0,
             phase: String::new(),
             phase_index: 0,
-            phase_total: PHASE_TOTAL,
+            phase_total: if quick { 0 } else { PHASE_TOTAL },
             error: None,
             result: None,
             model: s.wake_train.model.clone(),
@@ -618,7 +667,7 @@ pub fn start_training(
     let thread_shared = shared.clone();
     let spawned = std::thread::Builder::new()
         .name("xyrion-wake-train".into())
-        .spawn(move || run_training(thread_shared, paths, phrase, synthetic, cancel));
+        .spawn(move || run_training(thread_shared, paths, phrase, synthetic, quick, cancel));
     if let Err(e) = spawned {
         let msg = format!("gagal membuat thread pelatihan: {e}");
         update(&shared, |t| {
@@ -630,6 +679,72 @@ pub fn start_training(
         return Err(msg);
     }
     Ok(())
+}
+
+/// Latest existing training session directory (timestamped name) that has
+/// both `pos/` and `neg/` subdirectories. Used by quick retrain.
+fn latest_training_session(paths: &AppPaths) -> Option<PathBuf> {
+    let root = training_root(paths);
+    let mut dirs: Vec<PathBuf> = fs::read_dir(&root)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir() && p.join("pos").is_dir() && p.join("neg").is_dir())
+        .collect();
+    dirs.sort();
+    dirs.pop()
+}
+
+/// Backup of the current model files for quick retrain. Restores on drop
+/// unless `commit()` is called, so any failure/cancel path keeps the old model.
+struct ModelBackup {
+    dir: PathBuf,
+    active: bool,
+}
+
+impl ModelBackup {
+    fn create(paths: &AppPaths) -> Result<Option<Self>, String> {
+        let dir = model_dir(paths);
+        let model = dir.join("model.json");
+        if !model.is_file() {
+            return Ok(None);
+        }
+        fs::copy(&model, dir.join("model.json.bak"))
+            .map_err(|e| format!("backup model.json: {e}"))?;
+        let metrics = dir.join("metrics.json");
+        if metrics.is_file() {
+            fs::copy(&metrics, dir.join("metrics.json.bak"))
+                .map_err(|e| format!("backup metrics.json: {e}"))?;
+        }
+        Ok(Some(Self { dir, active: true }))
+    }
+
+    fn commit(mut self) {
+        self.active = false;
+        let _ = fs::remove_file(self.dir.join("model.json.bak"));
+        let _ = fs::remove_file(self.dir.join("metrics.json.bak"));
+    }
+}
+
+impl Drop for ModelBackup {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let model_bak = self.dir.join("model.json.bak");
+        if model_bak.is_file() {
+            if let Err(e) = fs::copy(&model_bak, self.dir.join("model.json")) {
+                eprintln!("xyrion wake train: gagal restore model.json: {e}");
+            }
+        }
+        let metrics_bak = self.dir.join("metrics.json.bak");
+        if metrics_bak.is_file() {
+            if let Err(e) = fs::copy(&metrics_bak, self.dir.join("metrics.json")) {
+                eprintln!("xyrion wake train: gagal restore metrics.json: {e}");
+            }
+        }
+        let _ = fs::remove_file(model_bak);
+        let _ = fs::remove_file(metrics_bak);
+    }
 }
 
 /// Build the trainer CLI arguments (everything except the Python interpreter,
@@ -673,18 +788,14 @@ fn trainer_args(
 /// v0.12: verify the runtime near-miss feedback bank in batch before a Retrain.
 ///
 /// The "Tadi aku panggil" button saves the last ~12 s into
-/// `<data>/wake-training/near-miss/miss-*.wav` (+ JSON). At Retrain we run the
-/// SAME local Whisper verification used for live wake turns on each clip and
-/// write `verified: true|false` + transcript/model/time back into its JSON.
+/// `<data>/wake-training/near-miss/miss-*.wav` (+ JSON). At Retrain we run a
+/// local Whisper verification (fixed base model, threshold 0.5) on each clip
+/// and write `verified: true|false` + transcript/model/time back into its JSON.
 /// `wake_train.py --near-miss-dir` then adds only `verified=true` clips as
 /// extra near positives (unverified clips stay diagnostic/eval only).
 /// Already-processed clips (JSON has a boolean `verified`) are skipped, so
 /// repeated Retrains are cheap. Never calls cloud STT.
-fn verify_near_miss_bank(
-    paths: &AppPaths,
-    audio: &crate::config::AudioConfig,
-    phrase: &str,
-) -> (u32, u32, u32) {
+fn verify_near_miss_bank(paths: &AppPaths, phrase: &str) -> (u32, u32, u32) {
     let dir = crate::voice::wake_near_miss_dir(paths);
     let Ok(entries) = fs::read_dir(&dir) else {
         return (0, 0, 0);
@@ -699,11 +810,7 @@ fn verify_near_miss_bank(
         })
         .collect();
     wavs.sort();
-    let threshold = if audio.wake_verify_threshold.is_finite() {
-        audio.wake_verify_threshold.clamp(0.05, 1.0)
-    } else {
-        0.5
-    };
+    let threshold = 0.5f32;
     let mut checked = 0u32;
     let mut verified = 0u32;
     let mut failed = 0u32;
@@ -725,7 +832,7 @@ fn verify_near_miss_bank(
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let t0 = Instant::now();
         let result = crate::voice::read_wav_16k_mono(&wav)
-            .and_then(|samples| crate::voice::verify_wake_local(paths, audio, &samples));
+            .and_then(|samples| crate::voice::verify_wake_local(paths, &samples));
         let elapsed = t0.elapsed().as_millis() as u64;
         meta.insert("verified_by".into(), Value::from("retrain"));
         meta.insert("verified_at".into(), Value::from(now));
@@ -764,10 +871,21 @@ fn run_training(
     paths: AppPaths,
     phrase: String,
     synthetic: bool,
+    quick: bool,
     cancel: Arc<AtomicBool>,
 ) {
     let started = Instant::now();
-    let cfg_audio = crate::state::with_shared(&shared, |s| s.config.audio.clone());
+    let backup = if quick {
+        match ModelBackup::create(&paths) {
+            Ok(b) => b,
+            Err(e) => {
+                fail_training(&shared, &format!("gagal backup model lama: {e}"));
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     update(&shared, |t| {
         t.stage = "preparing".into();
@@ -817,135 +935,157 @@ fn run_training(
         return;
     }
 
-    // 2) Session directory + hard-negative bank dir.
-    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let mut session = training_root(&paths).join(&ts);
-    let mut n = 1;
-    while session.exists() {
-        session = training_root(&paths).join(format!("{ts}-{n}"));
-        n += 1;
-    }
+    // 2) Session directory + hard-negative bank dir. Quick retrain reuses the
+    // latest existing session (no recording); full training creates a new one.
+    let session = if quick {
+        match latest_training_session(&paths) {
+            Some(s) => s,
+            None => {
+                fail_training(
+                    &shared,
+                    "Sesi latih lama tidak ditemukan (wake-training/*/pos & neg).",
+                );
+                return;
+            }
+        }
+    } else {
+        let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let mut session = training_root(&paths).join(&ts);
+        let mut n = 1;
+        while session.exists() {
+            session = training_root(&paths).join(format!("{ts}-{n}"));
+            n += 1;
+        }
+        session
+    };
     let pos_dir = session.join("pos");
     let neg_dir = session.join("neg");
-    if let Err(e) = fs::create_dir_all(&pos_dir)
-        .and_then(|_| fs::create_dir_all(&neg_dir))
-        .and_then(|_| fs::create_dir_all(crate::voice::wake_hard_negatives_dir(&paths)))
-    {
-        fail_training(&shared, &format!("gagal membuat folder sesi: {e}"));
+    if !quick {
+        if let Err(e) = fs::create_dir_all(&pos_dir)
+            .and_then(|_| fs::create_dir_all(&neg_dir))
+            .and_then(|_| fs::create_dir_all(crate::voice::wake_hard_negatives_dir(&paths)))
+        {
+            fail_training(&shared, &format!("gagal membuat folder sesi: {e}"));
+            return;
+        }
+    } else if let Err(e) = fs::create_dir_all(crate::voice::wake_hard_negatives_dir(&paths)) {
+        fail_training(&shared, &format!("gagal membuat folder hard-negative: {e}"));
         return;
     }
 
-    // Give the wake listener time to drop its microphone stream (it backs off
-    // as soon as `wake_train.active` is set).
-    sleep_cancel(400, &cancel);
+    if !quick {
+        let cfg_audio = crate::state::with_shared(&shared, |s| s.config.audio.clone());
+        // Give the wake listener time to drop its microphone stream (it backs off
+        // as soon as `wake_train.active` is set).
+        sleep_cancel(400, &cancel);
 
-    // 3) Record positives (v0.10): near(16) -> mid(12) -> far(12) = 40 clips,
-    // 2 s each with ~0.65 s gaps. Each distance is its own class under
-    // `pos/{near,mid,far}/` so the trainer can hold out per class and report
-    // far recall.
-    let pos_plan: [(&str, &str, u32, u32); 3] = [
-        (
-            "near",
-            "dekat laptop (duduk normal, ~0,3–0,6 m)",
-            POS_NEAR,
-            1,
-        ),
-        ("mid", "jarak sedang (~1,2–1,8 m dari laptop)", POS_MID, 2),
-        (
-            "far",
-            "dari jauh/berdiri (2,5–3,5 m, volume biasa)",
-            POS_FAR,
-            3,
-        ),
-    ];
-    let mut silent = 0u32;
-    let mut pos_index = 0u32;
-    for (class_dir, hint, count, phase_idx) in pos_plan {
-        if cancel.load(Ordering::SeqCst) {
-            cancel_training_state(&shared);
-            return;
-        }
-        let dir = pos_dir.join(class_dir);
-        if let Err(e) = fs::create_dir_all(&dir) {
-            fail_training(&shared, &format!("gagal membuat folder positif: {e}"));
-            return;
-        }
-        update(&shared, |t| {
-            t.stage = "recording_pos".into();
-            t.phase = class_dir.to_string();
-            t.phase_index = phase_idx;
-            t.phase_total = PHASE_TOTAL;
-            t.pos_target = POS_TARGET;
-            t.pos_far_from = POS_FAR_FROM;
-            t.pos_done = pos_index;
-            t.message = format!(
-                "Fase {phase_idx}/{PHASE_TOTAL} — {count} klip: ucapkan \"{phrase}\" {hint}. Bersiap…"
-            );
-            t.progress = recording_progress(phase_idx, 0.0);
-        });
-        sleep_cancel(900, &cancel);
-        for i in 1..=count {
+        // 3) Record positives (v0.10): near(16) -> mid(12) -> far(12) = 40 clips,
+        // 2 s each with ~0.65 s gaps. Each distance is its own class under
+        // `pos/{near,mid,far}/` so the trainer can hold out per class and report
+        // far recall.
+        let pos_plan: [(&str, &str, u32, u32); 3] = [
+            (
+                "near",
+                "dekat laptop (duduk normal, ~0,3–0,6 m)",
+                POS_NEAR,
+                1,
+            ),
+            ("mid", "jarak sedang (~1,2–1,8 m dari laptop)", POS_MID, 2),
+            (
+                "far",
+                "dari jauh/berdiri (2,5–3,5 m, volume biasa)",
+                POS_FAR,
+                3,
+            ),
+        ];
+        let mut silent = 0u32;
+        let mut pos_index = 0u32;
+        for (class_dir, hint, count, phase_idx) in pos_plan {
             if cancel.load(Ordering::SeqCst) {
                 cancel_training_state(&shared);
                 return;
             }
-            pos_index += 1;
-            update(&shared, |t| {
-                t.pos_done = pos_index - 1;
-                t.message = format!(
-                    "Fase {phase_idx}/{PHASE_TOTAL} · REKAM {pos_index}/{POS_TARGET} — ucapkan \"{phrase}\" {hint}"
-                );
-                t.progress = recording_progress(phase_idx, (i - 1) as f32 / count as f32);
-            });
-            let samples = match crate::voice::record_training_clip(
-                &cfg_audio,
-                Duration::from_millis(POS_CLIP_MS),
-                &cancel,
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    if cancel.load(Ordering::SeqCst) {
-                        cancel_training_state(&shared);
-                    } else {
-                        fail_training(&shared, &format!("gagal merekam: {e}"));
-                    }
-                    return;
-                }
-            };
-            if rms(&samples) < 0.0025 {
-                silent += 1;
-            }
-            let path = dir.join(format!("pos_{pos_index:02}.wav"));
-            if let Err(e) = write_wav_16k(&path, &samples) {
-                fail_training(&shared, &format!("gagal menyimpan rekaman: {e}"));
+            let dir = pos_dir.join(class_dir);
+            if let Err(e) = fs::create_dir_all(&dir) {
+                fail_training(&shared, &format!("gagal membuat folder positif: {e}"));
                 return;
             }
             update(&shared, |t| {
+                t.stage = "recording_pos".into();
+                t.phase = class_dir.to_string();
+                t.phase_index = phase_idx;
+                t.phase_total = PHASE_TOTAL;
+                t.pos_target = POS_TARGET;
+                t.pos_far_from = POS_FAR_FROM;
                 t.pos_done = pos_index;
-                t.progress = recording_progress(phase_idx, i as f32 / count as f32);
+                t.message = format!(
+                "Fase {phase_idx}/{PHASE_TOTAL} — {count} klip: ucapkan \"{phrase}\" {hint}. Bersiap…"
+            );
+                t.progress = recording_progress(phase_idx, 0.0);
             });
-            if i < count {
-                sleep_cancel(POS_GAP_MS, &cancel);
+            sleep_cancel(900, &cancel);
+            for i in 1..=count {
+                if cancel.load(Ordering::SeqCst) {
+                    cancel_training_state(&shared);
+                    return;
+                }
+                pos_index += 1;
+                update(&shared, |t| {
+                    t.pos_done = pos_index - 1;
+                    t.message = format!(
+                    "Fase {phase_idx}/{PHASE_TOTAL} · REKAM {pos_index}/{POS_TARGET} — ucapkan \"{phrase}\" {hint}"
+                );
+                    t.progress = recording_progress(phase_idx, (i - 1) as f32 / count as f32);
+                });
+                let samples = match crate::voice::record_training_clip(
+                    &cfg_audio,
+                    Duration::from_millis(POS_CLIP_MS),
+                    &cancel,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if cancel.load(Ordering::SeqCst) {
+                            cancel_training_state(&shared);
+                        } else {
+                            fail_training(&shared, &format!("gagal merekam: {e}"));
+                        }
+                        return;
+                    }
+                };
+                if rms(&samples) < 0.0025 {
+                    silent += 1;
+                }
+                let path = dir.join(format!("pos_{pos_index:02}.wav"));
+                if let Err(e) = write_wav_16k(&path, &samples) {
+                    fail_training(&shared, &format!("gagal menyimpan rekaman: {e}"));
+                    return;
+                }
+                update(&shared, |t| {
+                    t.pos_done = pos_index;
+                    t.progress = recording_progress(phase_idx, i as f32 / count as f32);
+                });
+                if i < count {
+                    sleep_cancel(POS_GAP_MS, &cancel);
+                }
             }
         }
-    }
-    if silent >= POS_TARGET {
-        fail_training(
-            &shared,
-            "Tidak ada suara yang terekam. Cek mikrofon / izin mikrofon, lalu coba lagi.",
-        );
-        return;
-    }
+        if silent >= POS_TARGET {
+            fail_training(
+                &shared,
+                "Tidak ada suara yang terekam. Cek mikrofon / izin mikrofon, lalu coba lagi.",
+            );
+            return;
+        }
 
-    // 4) Record negatives (v0.10): talk 4×5 s, media 4×5 s, ambient 4×5 s =
-    // 60 s across three phases. Ambient chunks are also copied to
-    // `noise/ambient_*.wav` as pure fan/room negatives + noise source.
-    let noise_dir = session.join("noise");
-    if let Err(e) = fs::create_dir_all(&noise_dir) {
-        fail_training(&shared, &format!("gagal membuat folder noise: {e}"));
-        return;
-    }
-    let neg_plan: [(&str, &str, &str, u32); 3] = [
+        // 4) Record negatives (v0.10): talk 4×5 s, media 4×5 s, ambient 4×5 s =
+        // 60 s across three phases. Ambient chunks are also copied to
+        // `noise/ambient_*.wav` as pure fan/room negatives + noise source.
+        let noise_dir = session.join("noise");
+        if let Err(e) = fs::create_dir_all(&noise_dir) {
+            fail_training(&shared, &format!("gagal membuat folder noise: {e}"));
+            return;
+        }
+        let neg_plan: [(&str, &str, &str, u32); 3] = [
         (
             "talk",
             "neg_talk",
@@ -965,88 +1105,90 @@ fn run_training(
             6,
         ),
     ];
-    let mut neg_rms: Vec<f32> = Vec::with_capacity((NEG_CHUNKS * 3) as usize);
-    for (class_dir, phase_name, hint, phase_idx) in neg_plan {
-        if cancel.load(Ordering::SeqCst) {
-            cancel_training_state(&shared);
-            return;
-        }
-        let dir = neg_dir.join(class_dir);
-        if let Err(e) = fs::create_dir_all(&dir) {
-            fail_training(&shared, &format!("gagal membuat folder negatif: {e}"));
-            return;
-        }
-        let copy_noise = class_dir == "ambient";
-        update(&shared, |t| {
-            t.stage = "recording_neg".into();
-            t.phase = phase_name.to_string();
-            t.phase_index = phase_idx;
-            t.phase_total = PHASE_TOTAL;
-            t.neg_target_ms = NEG_TARGET_MS;
-            t.neg_done_ms = 0;
-            t.message = format!(
-                "Fase {phase_idx}/{PHASE_TOTAL} · Rekam negatif {class_dir} 0/{NEG_TARGET_MS} dtk — {hint}"
-            );
-            t.progress = recording_progress(phase_idx, 0.0);
-        });
-        sleep_cancel(800, &cancel);
-        for j in 1..=NEG_CHUNKS {
+        let mut neg_rms: Vec<f32> = Vec::with_capacity((NEG_CHUNKS * 3) as usize);
+        for (class_dir, phase_name, hint, phase_idx) in neg_plan {
             if cancel.load(Ordering::SeqCst) {
                 cancel_training_state(&shared);
                 return;
             }
-            let samples = match crate::voice::record_training_clip(
-                &cfg_audio,
-                Duration::from_millis(NEG_CHUNK_MS),
-                &cancel,
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    if cancel.load(Ordering::SeqCst) {
-                        cancel_training_state(&shared);
-                    } else {
-                        fail_training(&shared, &format!("gagal merekam negatif: {e}"));
-                    }
-                    return;
-                }
-            };
-            neg_rms.push(rms(&samples));
-            let path = dir.join(format!("neg_{j:02}.wav"));
-            if let Err(e) = write_wav_16k(&path, &samples) {
-                fail_training(&shared, &format!("gagal menyimpan rekaman negatif: {e}"));
+            let dir = neg_dir.join(class_dir);
+            if let Err(e) = fs::create_dir_all(&dir) {
+                fail_training(&shared, &format!("gagal membuat folder negatif: {e}"));
                 return;
             }
-            if copy_noise {
-                let noise_path = noise_dir.join(format!("ambient_{j:02}.wav"));
-                if let Err(e) = write_wav_16k(&noise_path, &samples) {
-                    fail_training(&shared, &format!("gagal menyimpan rekaman ambient: {e}"));
+            let copy_noise = class_dir == "ambient";
+            update(&shared, |t| {
+                t.stage = "recording_neg".into();
+                t.phase = phase_name.to_string();
+                t.phase_index = phase_idx;
+                t.phase_total = PHASE_TOTAL;
+                t.neg_target_ms = NEG_TARGET_MS;
+                t.neg_done_ms = 0;
+                t.message = format!(
+                "Fase {phase_idx}/{PHASE_TOTAL} · Rekam negatif {class_dir} 0/{NEG_TARGET_MS} dtk — {hint}"
+            );
+                t.progress = recording_progress(phase_idx, 0.0);
+            });
+            sleep_cancel(800, &cancel);
+            for j in 1..=NEG_CHUNKS {
+                if cancel.load(Ordering::SeqCst) {
+                    cancel_training_state(&shared);
                     return;
                 }
-            }
-            let done = j * NEG_CHUNK_MS as u32;
-            update(&shared, |t| {
-                t.neg_done_ms = done;
-                t.progress = recording_progress(phase_idx, j as f32 / NEG_CHUNKS as f32);
-                t.message = format!(
+                let samples = match crate::voice::record_training_clip(
+                    &cfg_audio,
+                    Duration::from_millis(NEG_CHUNK_MS),
+                    &cancel,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if cancel.load(Ordering::SeqCst) {
+                            cancel_training_state(&shared);
+                        } else {
+                            fail_training(&shared, &format!("gagal merekam negatif: {e}"));
+                        }
+                        return;
+                    }
+                };
+                neg_rms.push(rms(&samples));
+                let path = dir.join(format!("neg_{j:02}.wav"));
+                if let Err(e) = write_wav_16k(&path, &samples) {
+                    fail_training(&shared, &format!("gagal menyimpan rekaman negatif: {e}"));
+                    return;
+                }
+                if copy_noise {
+                    let noise_path = noise_dir.join(format!("ambient_{j:02}.wav"));
+                    if let Err(e) = write_wav_16k(&noise_path, &samples) {
+                        fail_training(&shared, &format!("gagal menyimpan rekaman ambient: {e}"));
+                        return;
+                    }
+                }
+                let done = j * NEG_CHUNK_MS as u32;
+                update(&shared, |t| {
+                    t.neg_done_ms = done;
+                    t.progress = recording_progress(phase_idx, j as f32 / NEG_CHUNKS as f32);
+                    t.message = format!(
                     "Fase {phase_idx}/{PHASE_TOTAL} · Rekam negatif {class_dir} {done}/{NEG_TARGET_MS} dtk — {hint}"
                 );
-            });
-            if j < NEG_CHUNKS {
-                sleep_cancel(NEG_GAP_MS, &cancel);
+                });
+                if j < NEG_CHUNKS {
+                    sleep_cancel(NEG_GAP_MS, &cancel);
+                }
             }
         }
-    }
-    // Sanity-check the recordings before spending a minute training. A muted
-    // mic produces digital silence for the negatives (no fan/room noise at all),
-    // and positives quieter than the background can never separate from it.
-    let neg_max_rms = neg_rms.iter().copied().fold(0.0f32, f32::max);
-    if neg_max_rms < 0.0003 {
-        fail_training(
+        // Sanity-check the recordings before spending a minute training. A muted
+        // mic produces digital silence for the negatives (no fan/room noise at all),
+        // and positives quieter than the background can never separate from it.
+        let neg_max_rms = neg_rms.iter().copied().fold(0.0f32, f32::max);
+        if neg_max_rms < 0.0003 {
+            fail_training(
             &shared,
             "Rekaman negatif benar-benar hening (mikrofon mati?). Pastikan mic aktif — bicara biasa dengan suaramu sambil suara ruangan/kipas tetap terdengar selama 60 dtk, lalu coba lagi.",
         );
-        return;
-    }
+            return;
+        }
+    } // end if !quick (recording stages)
+
     // 4b) v0.12: batch-verify near-miss feedback clips with local Whisper
     // (never cloud). Verified clips become extra near positives in the trainer.
     let nm_bank = crate::voice::wake_near_miss_dir(&paths);
@@ -1055,7 +1197,7 @@ fn run_training(
             t.message = "Memverifikasi bank near-miss (feedback panggilan terlewat)…".into();
             t.progress = 0.78;
         });
-        let (checked, verified, failed) = verify_near_miss_bank(&paths, &cfg_audio, &phrase);
+        let (checked, verified, failed) = verify_near_miss_bank(&paths, &phrase);
         if checked > 0 {
             update(&shared, |t| {
                 t.message = format!(
@@ -1073,8 +1215,8 @@ fn run_training(
     update(&shared, |t| {
         t.stage = "training".into();
         t.phase = "training".into();
-        t.phase_index = PHASE_TOTAL;
-        t.phase_total = PHASE_TOTAL;
+        t.phase_index = if quick { 0 } else { PHASE_TOTAL };
+        t.phase_total = if quick { 0 } else { PHASE_TOTAL };
         t.message = if synthetic {
             "Membuat sampel sintetis negatif & melatih model…".into()
         } else {
@@ -1088,16 +1230,21 @@ fn run_training(
         return;
     }
     let mut cmd = Command::new(&python);
+    let mut targs = trainer_args(
+        &session,
+        &model_out,
+        &feature_dir(&paths),
+        &phrase,
+        synthetic,
+        &crate::voice::wake_hard_negatives_dir(&paths),
+        &crate::voice::wake_near_miss_dir(&paths),
+    );
+    if quick {
+        targs.push("--hard-neg-limit".into());
+        targs.push(QUICK_HARD_NEG_LIMIT.to_string().into());
+    }
     cmd.arg(scripts.join("wake_train.py"))
-        .args(trainer_args(
-            &session,
-            &model_out,
-            &feature_dir(&paths),
-            &phrase,
-            synthetic,
-            &crate::voice::wake_hard_negatives_dir(&paths),
-            &crate::voice::wake_near_miss_dir(&paths),
-        ))
+        .args(targs)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1174,8 +1321,8 @@ fn run_training(
                     let msg = parts.next().unwrap_or("").trim();
                     update(&shared, |t| {
                         t.stage = "training".into();
-                        t.phase_index = PHASE_TOTAL;
-                        t.phase_total = PHASE_TOTAL;
+                        t.phase_index = if quick { 0 } else { PHASE_TOTAL };
+                        t.phase_total = if quick { 0 } else { PHASE_TOTAL };
                         t.phase = if pct >= 60.0 {
                             "evaluating".into()
                         } else {
@@ -1258,12 +1405,15 @@ fn run_training(
     }
     let metrics = metrics.expect("checked above");
     let elapsed = started.elapsed().as_secs_f32();
-    let hard_neg_count =
+    let hard_neg_count = if quick {
+        metrics.hard_neg_count
+    } else {
         metrics
             .hard_neg_count
             .max(count_wav_files(&crate::voice::wake_hard_negatives_dir(
                 &paths,
-            )));
+            )))
+    };
     let near_miss_count = metrics
         .near_miss_count
         .max(count_wav_files(&crate::voice::wake_near_miss_dir(&paths)));
@@ -1318,14 +1468,21 @@ fn run_training(
         t.active = false;
         t.stage = "done".into();
         t.phase = "done".into();
-        t.phase_index = PHASE_TOTAL;
-        t.phase_total = PHASE_TOTAL;
+        t.phase_index = if quick { 0 } else { PHASE_TOTAL };
+        t.phase_total = if quick { 0 } else { PHASE_TOTAL };
         t.error = None;
         t.progress = 1.0;
-        t.message = format!("{summary} · rekaman: {session_str}");
+        t.message = if quick {
+            format!("{summary} · retrain cepat dari {session_str}")
+        } else {
+            format!("{summary} · rekaman: {session_str}")
+        };
         t.result = Some(metrics.clone());
         t.model = Some(info);
     });
+    if let Some(b) = backup {
+        b.commit();
+    }
     // Keep the configured wake phrase in sync with the trained phrase so the
     // KWS/Whisper fallback and the Settings field match what was just trained.
     let (cfg, phrase_changed) = crate::state::with_shared(&shared, |s| {
@@ -1500,6 +1657,7 @@ mod tests {
         assert_eq!(POS_FAR, 12);
         assert_eq!(POS_FAR_FROM, 29);
         assert_eq!(PHASE_TOTAL, 6);
+        assert_eq!(QUICK_HARD_NEG_LIMIT, 80);
         assert_eq!(NEG_TARGET_MS, 20_000);
         assert_eq!(NEG_CHUNKS, 4);
         assert_eq!(NEG_CHUNK_MS, 5000);
@@ -1670,11 +1828,10 @@ mod tests {
         write_wav_16k(&wav, &vec![0.02f32; 16_000]).unwrap();
         let meta = bank.join("miss-test.json");
         fs::write(&meta, r#"{"kind":"miss","phrase":"Hei Xyrion"}"#).unwrap();
-        let audio = crate::config::AudioConfig::default();
         // No Whisper model in the temp data dir -> the clip is marked
         // verified=false with an error, never silently included; the batch
         // reports one failure instead of panicking.
-        let (checked, verified, failed) = verify_near_miss_bank(&p, &audio, "Hei Xyrion");
+        let (checked, verified, failed) = verify_near_miss_bank(&p, "Hei Xyrion");
         assert_eq!((checked, verified, failed), (1, 0, 1));
         let v: Value = serde_json::from_str(&fs::read_to_string(&meta).unwrap()).unwrap();
         assert_eq!(v["verified"], Value::Bool(false));
@@ -1683,7 +1840,7 @@ mod tests {
         assert!(v["verified_at"].as_str().is_some());
         // A second Retrain skips clips whose JSON already has a boolean
         // `verified` (no repeated Whisper work, no loop).
-        assert_eq!(verify_near_miss_bank(&p, &audio, "Hei Xyrion"), (0, 0, 0));
+        assert_eq!(verify_near_miss_bank(&p, "Hei Xyrion"), (0, 0, 0));
         let _ = fs::remove_dir_all(&p.data_dir);
     }
 
@@ -1735,7 +1892,6 @@ mod tests {
             eprintln!("skip: no recorded positive clip available");
             return;
         }
-        let audio = crate::config::AudioConfig::default();
         let mut verified_one: Option<(PathBuf, Value)> = None;
         for (idx, clip) in clips.iter().enumerate() {
             let p = temp_paths(&format!("nearmissreal{idx}"));
@@ -1749,7 +1905,7 @@ mod tests {
             fs::copy(clip, &wav).unwrap();
             let meta = bank.join("miss-real.json");
             fs::write(&meta, r#"{"kind":"miss","phrase":"Hei Xyrion"}"#).unwrap();
-            let (checked, verified, failed) = verify_near_miss_bank(&p, &audio, "Hei Xyrion");
+            let (checked, verified, failed) = verify_near_miss_bank(&p, "Hei Xyrion");
             let value: Value = serde_json::from_str(&fs::read_to_string(&meta).unwrap()).unwrap();
             let ok = checked == 1
                 && failed == 0
@@ -1771,5 +1927,65 @@ mod tests {
         assert_eq!(v["verified"], Value::Bool(true));
         assert_eq!(v["verified_by"], Value::from("retrain"));
         assert!(v["verify_text"].as_str().is_some_and(|t| !t.is_empty()));
+    }
+    #[test]
+    fn latest_training_session_picks_newest_complete_session() {
+        let p = temp_paths("quick-session");
+        let root = training_root(&p);
+        for name in ["20260101-000000", "20260102-000000"] {
+            fs::create_dir_all(root.join(name).join("pos")).unwrap();
+            fs::create_dir_all(root.join(name).join("neg")).unwrap();
+        }
+        // Newer directory without neg/ is incomplete and must be ignored.
+        fs::create_dir_all(root.join("20260103-000000").join("pos")).unwrap();
+        assert_eq!(
+            latest_training_session(&p),
+            Some(root.join("20260102-000000"))
+        );
+        let _ = fs::remove_dir_all(&p.data_dir);
+    }
+
+    #[test]
+    fn model_backup_restores_on_drop_and_commits_on_success() {
+        let p = temp_paths("quick-backup");
+        let dir = model_dir(&p);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("model.json"), "old-model").unwrap();
+        fs::write(dir.join("metrics.json"), "old-metrics").unwrap();
+        {
+            let _backup = ModelBackup::create(&p).unwrap().expect("backup");
+            fs::write(dir.join("model.json"), "new-model").unwrap();
+            fs::write(dir.join("metrics.json"), "new-metrics").unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("model.json")).unwrap(),
+            "old-model"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("metrics.json")).unwrap(),
+            "old-metrics"
+        );
+        {
+            let backup = ModelBackup::create(&p).unwrap().expect("backup");
+            fs::write(dir.join("model.json"), "kept-model").unwrap();
+            fs::write(dir.join("metrics.json"), "kept-metrics").unwrap();
+            backup.commit();
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("model.json")).unwrap(),
+            "kept-model"
+        );
+        assert!(!dir.join("model.json.bak").exists());
+        let _ = fs::remove_dir_all(&p.data_dir);
+    }
+
+    #[test]
+    fn quick_retrain_requires_existing_model() {
+        let p = temp_paths("quick-no-model");
+        let shared = crate::state::new_shared(crate::config::Config::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let err = start_quick_retrain(shared, p.clone(), cancel).unwrap_err();
+        assert!(err.contains("model wake pribadi"), "err={err}");
+        let _ = fs::remove_dir_all(&p.data_dir);
     }
 }

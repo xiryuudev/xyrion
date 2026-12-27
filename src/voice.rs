@@ -6777,37 +6777,6 @@ fn wake_greeting_fuzzy_match(candidate: &str, expected: &str) -> bool {
 /// word must be reasonably similar (so "hey jarvis" does not match "hey xiryuu"
 /// at loose thresholds), and the combined similarity must reach `threshold`.
 /// Speech-energy check for wake-origin turns whose transcript does not contain
-/// the wake phrase (the user said "Hei Xyrion", then paused, then gave a
-/// command — the wake phrase is normally spoken before recording starts).
-///
-/// Real fan/room noise stays below ~0.065 RMS per 100 ms frame (fan25 max
-/// 0.063, fan60 max 0.064, all 5 s fan chunks <0.062); the user's quiet
-/// "Hei Xyrion" clips peak around 0.06-0.09, and normal spoken commands are
-/// louder/longer. Measuring the *recorded utterance* therefore separates a
-/// spoken command from fan/silence hallucination without requiring the wake
-/// phrase to appear in the transcript.
-pub(crate) const WAKE_SPEECH_FRAME_RMS: f32 = 0.06;
-/// Minimum amount of speech-like audio (100 ms frames at/above
-/// `WAKE_SPEECH_FRAME_RMS`) required to accept a command that does not contain
-/// the wake phrase. Fan captures produce at most 100-200 ms above 0.06.
-pub(crate) const WAKE_MIN_SPEECH_MS: u32 = 300;
-
-/// Count milliseconds of 100 ms frames whose RMS is at least `threshold`.
-pub(crate) fn speech_ms_above(samples: &[f32], threshold: f32) -> u32 {
-    if samples.is_empty() || !threshold.is_finite() || threshold <= 0.0 {
-        return 0;
-    }
-    const FRAME: usize = 1600; // 100 ms at 16 kHz
-    let mut ms = 0u32;
-    for chunk in samples.chunks_exact(FRAME) {
-        let sum: f32 = chunk.iter().map(|s| s * s).sum();
-        let rms = (sum / FRAME as f32).sqrt();
-        if rms >= threshold {
-            ms += 100;
-        }
-    }
-    ms
-}
 
 // ---------------------------------------------------------------------------
 // Wake capture ring buffer, helper detection parsing, clip saving, wake log
@@ -7695,20 +7664,15 @@ pub fn wake_verify_model_paths(paths: &AppPaths, requested: &str) -> Vec<(String
     out
 }
 
-/// Local-only Whisper verification of pre-roll + command audio. Tries the
-/// configured `wake_verify_model` (default `base`), falling back to `tiny` when
-/// base is missing or fails to load. NEVER uses cloud/OpenAI STT.
+/// Local-only Whisper verification for near-miss feedback clips ("Tadi aku
+/// panggil"). Uses the fixed `base` model, falling back to `tiny` when base is
+/// missing or fails to load. NEVER uses cloud/OpenAI STT.
 /// Returns `(transcript, model_label)`.
-pub fn verify_wake_local(
-    paths: &AppPaths,
-    audio: &AudioConfig,
-    samples: &[f32],
-) -> Result<(String, String), String> {
-    let candidates = wake_verify_model_paths(paths, &audio.wake_verify_model);
+pub fn verify_wake_local(paths: &AppPaths, samples: &[f32]) -> Result<(String, String), String> {
+    let candidates = wake_verify_model_paths(paths, "base");
     if candidates.is_empty() {
         return Err(format!(
-            "model verifikasi Whisper '{}' tidak ditemukan di {} (butuh ggml-base-q5_1.bin atau ggml-tiny-q5_1.bin)",
-            audio.wake_verify_model.trim(),
+            "model verifikasi Whisper 'base' tidak ditemukan di {} (butuh ggml-base-q5_1.bin atau ggml-tiny-q5_1.bin)",
             paths.models_dir().display()
         ));
     }
@@ -8591,15 +8555,12 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
     let mut rearm_at = Instant::now();
     loop {
         let now = Instant::now();
-        let (enabled, idle, training, custom_suppressed, wake_paused, audio, voice) = {
+        let (enabled, idle, training, wake_paused, audio, voice) = {
             let s = shared.lock().unwrap_or_else(|p| p.into_inner());
             (
                 s.config.audio.wake_enabled,
                 s.state == AssistantState::Idle,
                 s.wake_train.active,
-                s.wake_custom_suppressed_until
-                    .map(|t| now < t)
-                    .unwrap_or(false),
                 s.wake_paused_until.map(|t| now < t).unwrap_or(false),
                 s.config.audio.clone(),
                 s.config.voice.clone(),
@@ -8657,11 +8618,7 @@ fn wake_loop(shared: Shared, paths: AppPaths, tx: BackendTx) {
                 }
             }
         }
-        // A false-trigger burst suspends the personal model temporarily; the
-        // same audio then runs through KWS/Whisper until the suppression ends
-        // (or the user retrains / saves settings / deletes the model).
-        let custom_available =
-            crate::wake_train::custom_model_available(&paths) && !custom_suppressed;
+        let custom_available = crate::wake_train::custom_model_available(&paths);
         let kws_supported = kws_keywords_for_phrase(&audio.wake_phrase).is_some();
         let mut want = choose_wake_engine(&audio.wake_engine, custom_available, kws_supported);
         if want == WakeEngineChoice::Custom && custom_start_failed {
@@ -8882,28 +8839,6 @@ mod v02_tests {
         // Garbage inputs fall back to the default minimum.
         assert!((vad_threshold_for(f32::NAN, None) - 0.02).abs() < 1e-6);
         assert!((vad_threshold_for(0.02, Some(f32::NAN)) - 0.02).abs() < 1e-6);
-    }
-
-    #[test]
-    fn speech_ms_above_separates_fan_silence_from_spoken_commands() {
-        // Digital silence / fan-level noise -> 0 ms.
-        assert_eq!(speech_ms_above(&[], 0.06), 0);
-        assert_eq!(speech_ms_above(&vec![0.0f32; 16_000], 0.06), 0);
-        let fan: Vec<f32> = (0..16_000)
-            .map(|i| 0.035 * ((i as f32) * 0.05).sin())
-            .collect();
-        assert_eq!(speech_ms_above(&fan, 0.06), 0);
-        // A 1 s tone at 0.1 RMS -> 1000 ms; a 200 ms burst is below the 300 ms gate.
-        let tone = vec![0.1f32; 16_000];
-        assert_eq!(speech_ms_above(&tone, 0.06), 1000);
-        let mut short = vec![0.0f32; 16_000];
-        short[3200..4800].fill(0.1); // 100 ms
-        assert_eq!(speech_ms_above(&short, 0.06), 100);
-        let mut command = vec![0.0f32; 32_000];
-        command[1600..8000].fill(0.09); // 400 ms of speech
-        assert!(speech_ms_above(&command, 0.06) >= 400);
-        // Custom-threshold behaviour: the same fan signal can pass a low bar.
-        assert_eq!(speech_ms_above(&fan, 0.02), 1000);
     }
 
     #[test]

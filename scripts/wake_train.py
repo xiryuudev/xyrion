@@ -531,6 +531,14 @@ def build_parser() -> argparse.ArgumentParser:
         "trained and evaluated for false positives",
     )
     parser.add_argument(
+        "--hard-neg-limit",
+        type=int,
+        default=None,
+        metavar="N",
+        help="use only the N newest hard-negative clips (natural filename order); "
+        "default: all clips",
+    )
+    parser.add_argument(
         "--near-miss-dir",
         default=None,
         metavar="DIR",
@@ -1940,6 +1948,7 @@ def load_dataset(
     noise_wav_args: Sequence[str],
     debug: bool = False,
     near_miss_dir: Optional[str] = None,
+    hard_neg_limit: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Load a v0.10 session with backward compatibility for flat sessions.
 
@@ -2026,6 +2035,8 @@ def load_dataset(
     if hard_dir.is_dir():
         for base, pcm in load_clip_list(hard_dir, debug):
             hard_clips.append((f"hard/{base}", pcm, base))
+    if hard_neg_limit is not None and hard_neg_limit > 0 and len(hard_clips) > hard_neg_limit:
+        hard_clips = hard_clips[-hard_neg_limit:]
     return {
         "pos_classes": pos_classes,
         "neg_classes": neg_classes,
@@ -2479,6 +2490,7 @@ def run(args: argparse.Namespace, progress: Progress, t_start: float) -> int:
         getattr(args, "noise_wav", []) or [],
         debug=debug,
         near_miss_dir=getattr(args, "near_miss_dir", None),
+        hard_neg_limit=getattr(args, "hard_neg_limit", None),
     )
     sp = split_dataset_v2(ds, debug=debug)
     train_pos_clips = sp["train_pos"]
@@ -2991,6 +3003,7 @@ def run_eval_only(args: argparse.Namespace, progress: Progress, t_start: float) 
         getattr(args, "noise_wav", []) or [],
         debug=debug,
         near_miss_dir=getattr(args, "near_miss_dir", None),
+        hard_neg_limit=getattr(args, "hard_neg_limit", None),
     )
     sp = split_dataset_v2(ds, debug=debug)
     pos_all = sp["pos_all"]

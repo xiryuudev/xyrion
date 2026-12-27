@@ -5283,3 +5283,73 @@ fn v018_restore_sets_active_session_and_picks_newest_active() {
     });
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn v019_new_session_drops_live_state_and_clears_interim() {
+    let (paths, root) = temp_paths("new-session-live");
+    let shared = new_shared(Config::default());
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut worker = crate::backend::Worker::new(shared.clone(), paths, rx).expect("worker");
+    worker.session_id = "old-session".into();
+    worker.live_turn_tools.push("tool lama".into());
+    with_shared(&shared, |s| {
+        s.active_session = "old-session".into();
+        s.add_chat(ChatRole::User, "percakapan lama", Vec::new());
+        s.voice_interim = "interim lama".into();
+        s.assistant_interim = "jawaban lama".into();
+    });
+
+    worker.handle_new_session();
+
+    assert!(worker.live.is_none(), "sesi Live hangat harus dibuang");
+    assert!(
+        worker.live_turn_tools.is_empty(),
+        "tool turn lama harus dibersihkan"
+    );
+    let (sid, active, conv, voice, assistant) = with_shared(&shared, |s| {
+        (
+            worker.session_id.clone(),
+            s.active_session.clone(),
+            s.conversation.len(),
+            s.voice_interim.clone(),
+            s.assistant_interim.clone(),
+        )
+    });
+    assert_ne!(sid, "old-session");
+    assert_eq!(active, sid);
+    assert_eq!(conv, 0);
+    assert!(voice.is_empty());
+    assert!(assistant.is_empty());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v019_wake_screenshot_prefetch_only_consumed_by_wake_turn() {
+    let (paths, root) = temp_paths("wake-shot-guard");
+    let shared = new_shared(Config::default());
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut worker = crate::backend::Worker::new(shared.clone(), paths, rx).expect("worker");
+    let (shot_tx, shot_rx) = std::sync::mpsc::channel();
+    shot_tx
+        .send(crate::backend::screen_context::ScreenContext::default())
+        .unwrap();
+    worker.wake_screenshot = Some(shot_rx);
+    worker.turn_kind = "user";
+    assert!(
+        worker.take_wake_screenshot().is_none(),
+        "prefetch wake tidak boleh dipakai turn user biasa"
+    );
+    assert!(worker.wake_screenshot.is_none(), "prefetch basi dibuang");
+
+    let (shot_tx, shot_rx) = std::sync::mpsc::channel();
+    shot_tx
+        .send(crate::backend::screen_context::ScreenContext::default())
+        .unwrap();
+    worker.wake_screenshot = Some(shot_rx);
+    worker.turn_kind = "wake";
+    assert!(
+        worker.take_wake_screenshot().is_some(),
+        "turn wake harus memakai prefetch"
+    );
+    let _ = fs::remove_dir_all(&root);
+}

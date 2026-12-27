@@ -706,6 +706,8 @@ pub enum BackendMsg {
         phrase: String,
         synthetic: bool,
     },
+    /// v0.19: quick retrain from the latest existing clips (no recording).
+    WakeTrainQuick,
     WakeTrainCancel,
     DeleteWakeModel,
     FetchModels {
@@ -818,10 +820,6 @@ pub struct SharedState {
     pub wake_train: WakeTrainState,
     /// Pending one-shot request for the wake listener ring buffer (CLI/UI).
     pub wake_save_request: Option<WakeSaveRequest>,
-    /// True while a wake-origin turn is being recorded/verified (W4). The orb
-    /// shows "listening" during this phase so the user knows Xyrion woke up;
-    /// the worker hides it immediately when verification rejects.
-    pub wake_verifying: bool,
     /// v0.13 live STT interim transcript while the user is speaking (shown in
     /// the composer/chat). Cleared when the final transcript arrives.
     pub voice_interim: String,
@@ -833,12 +831,8 @@ pub struct SharedState {
     pub screen_fallback_notified: bool,
     /// Overlay/orb live state (O1–O13).
     pub overlay: OverlayState,
-    /// While `Some(t)` with `t > now`, the custom personal wake model is
-    /// bypassed (auto falls back to KWS/Whisper) after repeated wake false
-    /// triggers (e.g. fan/room noise scoring above the model threshold).
-    pub wake_custom_suppressed_until: Option<Instant>,
-    /// While `Some(t)` with `t > now`, all wake listening is paused after a
-    /// burst of false triggers (non-wake transcripts from wake-origin turns).
+    /// While `Some(t)` with `t > now`, all wake listening is paused (manual
+    /// tray pause or after a manual "Salah deteksi" clip).
     pub wake_paused_until: Option<Instant>,
     pub confirm: Option<ConfirmRequest>,
     pub confirm_waiters: HashMap<u64, Sender<bool>>,
@@ -894,12 +888,10 @@ impl SharedState {
             job_save_result: None,
             wake_train: WakeTrainState::default(),
             wake_save_request: None,
-            wake_verifying: false,
             voice_interim: String::new(),
             assistant_interim: String::new(),
             screen_fallback_notified: false,
             overlay: OverlayState::default(),
-            wake_custom_suppressed_until: None,
             wake_paused_until: None,
             confirm: None,
             confirm_waiters: HashMap::new(),

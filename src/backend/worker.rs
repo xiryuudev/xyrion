@@ -24,480 +24,25 @@ use std::time::{Duration, Instant};
 /// up to 6 per call; extra calls in the same round are capped here).
 const MAX_VISION_IMAGES_PER_ROUND: usize = 8;
 
-/// Outcome of the two-stage wake verification (v0.10). Replaces the old
-/// "phrase OR speech energy >= 300 ms" rule that let YouTube speech through.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VerificationDecision {
-    /// Wake phrase verified (pre-roll + command) and a real command follows.
-    AcceptCommand,
-    /// Wake phrase verified, no command words (user only called the wake word):
-    /// treat as a valid wake waiting for a follow-up/greeting, never a false one.
-    AcceptPhraseOnly,
-    /// `lenient`/`off` mode: no phrase, but the command recording has enough
-    /// speech-like energy and a non-empty transcript (old v0.9.2 behaviour).
-    AcceptLenientCommand,
-    /// `strict` mode but local verification STT failed/was unavailable: safe
-    /// fallback to the lenient rule so a broken model never drops every call.
-    AcceptErrorFallback,
-    /// `strict` mode: speech/command present but the wake phrase was not found.
-    DropNoPhrase,
-    /// No phrase and no clear speech energy (fan/room/silence false trigger or
-    /// STT hallucination on a low-energy recording).
-    DropNoSpeech,
-}
-
-impl VerificationDecision {
-    fn accepted(self) -> bool {
-        !matches!(
-            self,
-            VerificationDecision::DropNoPhrase | VerificationDecision::DropNoSpeech
-        )
+/// v0.19: turn a wake-origin transcript into the command sent to the AI.
+/// Strips the wake phrase when present; returns the full transcript when the
+/// phrase is absent (the wake engine already fired). Returns None for an empty
+/// transcript or a wake-only activation ("Hei Xyrion"), which must not call AI.
+fn wake_command_from_transcript(transcript: &str, phrase: &str) -> Option<String> {
+    let text = transcript.trim();
+    if text.is_empty() {
+        return None;
     }
-
-    fn reject_reason(self) -> Option<&'static str> {
-        match self {
-            VerificationDecision::DropNoPhrase => Some("verify_no_phrase"),
-            VerificationDecision::DropNoSpeech => Some("no_speech"),
-            _ => None,
-        }
-    }
-
-    /// Log/audit label for `wake.jsonl` `verification` events.
-    fn label(self) -> &'static str {
-        match self {
-            VerificationDecision::AcceptCommand => "phrase+command",
-            VerificationDecision::AcceptPhraseOnly => "phrase_only",
-            VerificationDecision::AcceptLenientCommand => "lenient_command",
-            VerificationDecision::AcceptErrorFallback => "verify_error_fallback",
-            VerificationDecision::DropNoPhrase => "verify_no_phrase",
-            VerificationDecision::DropNoSpeech => "no_speech",
-        }
-    }
-}
-
-/// Count alphanumeric words in a transcript.
-fn transcript_word_count(text: &str) -> usize {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .count()
-}
-
-/// True when the command transcript contains at least one word beyond the wake
-/// phrase itself. "Hei Xyrion" alone is a phrase-only call (greeting/follow-up);
-/// "Hei Xyrion, buka jadwal" or "buka jadwal" carries a real command.
-fn command_has_content(cmd_text: &str, phrase: &str, phrase_threshold: f32) -> bool {
-    let words = transcript_word_count(cmd_text);
-    if words == 0 {
-        return false;
-    }
-    let phrase_words = transcript_word_count(phrase).max(1);
-    if crate::voice::matches_wake_phrase(cmd_text, phrase, phrase_threshold)
-        && words <= phrase_words
-    {
-        false
-    } else {
-        true
-    }
-}
-
-/// Pure verification decision (unit-tested for every mode × transcript × energy
-/// combination). Inputs:
-/// * `mode` — `strict` (default; unknown values behave as strict) | `lenient` | `off`
-/// * `phrase_match` — fuzzy wake phrase found in the verification transcript
-///   (pre-roll + command) or in the command transcript itself
-/// * `cmd_has_command` — command transcript has words beyond the wake phrase
-/// * `cmd_nonempty` — command transcript is not empty
-/// * `speech_ms` — speech-like energy (100 ms frames >= 0.06 RMS) in the command
-/// * `verify_ok` — local STT verification ran without error (pre-roll available
-///   + Whisper model loaded); when `false` strict falls back to lenient.
-fn decide_verification(
-    mode: &str,
-    phrase_match: bool,
-    cmd_has_command: bool,
-    cmd_nonempty: bool,
-    speech_ms: u32,
-    verify_ok: bool,
-) -> VerificationDecision {
-    let energy_ok = speech_ms >= crate::voice::WAKE_MIN_SPEECH_MS;
-    if phrase_match {
-        return if cmd_has_command {
-            VerificationDecision::AcceptCommand
-        } else {
-            VerificationDecision::AcceptPhraseOnly
-        };
-    }
-    match mode.trim().to_ascii_lowercase().as_str() {
-        "off" | "lenient" => {
-            // Old v0.9.2 rule: accept a command without the phrase when the
-            // recording has real speech energy and STT produced some text.
-            if energy_ok && cmd_nonempty {
-                VerificationDecision::AcceptLenientCommand
-            } else {
-                VerificationDecision::DropNoSpeech
-            }
-        }
-        _ => {
-            // strict (default)
-            if !verify_ok {
-                // Verification STT unavailable/errored: never drop everything.
-                if energy_ok && cmd_nonempty {
-                    VerificationDecision::AcceptErrorFallback
-                } else {
-                    VerificationDecision::DropNoSpeech
-                }
-            } else if energy_ok {
-                VerificationDecision::DropNoPhrase
-            } else {
-                VerificationDecision::DropNoSpeech
-            }
-        }
-    }
-}
-
-/// Full result of verifying one wake-origin turn.
-#[derive(Debug, Clone)]
-struct WakeVerifyOutcome {
-    mode: String,
-    decision: VerificationDecision,
-    phrase_match: bool,
-    /// Effective verification transcript (pre-roll, or full pre-roll+command
-    /// when the v0.12 fallback found the phrase there; `""` in `off` mode).
-    verify_text: String,
-    /// Transcript of the 3 s pre-roll pass only (kept for logs/debug).
-    pre_text: String,
-    /// Transcript of the full pre-roll+command fallback (empty if not run).
-    full_text: String,
-    /// "pre" | "full" | "off".
-    verify_scope: String,
-    /// Model actually used (`base` / `tiny` / `small`; `""` in `off` mode).
-    verify_model: String,
-    verify_ms: u64,
-    verify_error: Option<String>,
-}
-
-/// Run the verification stage for one wake-origin turn:
-/// * `off` — skip local STT entirely (old rule; phrase match on the command
-///   transcript, else energy >= 300 ms).
-/// * `strict` / `lenient` — transcribe `pre-roll + command` with LOCAL Whisper
-///   (`wake_verify_model`, base by default, tiny fallback; never cloud/OpenAI).
-fn verify_wake_turn(
-    paths: &AppPaths,
-    audio: &crate::config::AudioConfig,
-    phrase: &str,
-    cmd_text: &str,
-    samples: &[f32],
-    preroll: &[f32],
-    speech_ms: u32,
-) -> WakeVerifyOutcome {
-    let raw_mode = audio.wake_verify.trim().to_ascii_lowercase();
-    let mode = match raw_mode.as_str() {
-        "lenient" => "lenient".to_string(),
-        "off" => "off".to_string(),
-        _ => "strict".to_string(),
+    let command = match crate::voice::split_wake_command(text, phrase, 0.5) {
+        Some((_, command)) => command,
+        None => text.to_string(),
     };
-    let verify_threshold = if audio.wake_verify_threshold.is_finite() {
-        audio.wake_verify_threshold.clamp(0.05, 1.0)
+    let command = command.trim().to_string();
+    if command.is_empty() {
+        None
     } else {
-        0.5
-    };
-    let cmd_nonempty = !cmd_text.trim().is_empty();
-    let cmd_has_command = command_has_content(cmd_text, phrase, verify_threshold);
-    if mode == "off" {
-        let wake_threshold = if audio.wake_threshold.is_finite() {
-            audio.wake_threshold.clamp(0.1, 1.0)
-        } else {
-            0.5
-        };
-        let phrase_match = crate::voice::matches_wake_phrase(cmd_text, phrase, wake_threshold);
-        let decision = decide_verification(
-            "off",
-            phrase_match,
-            cmd_has_command,
-            cmd_nonempty,
-            speech_ms,
-            true,
-        );
-        return WakeVerifyOutcome {
-            mode,
-            decision,
-            phrase_match,
-            verify_text: String::new(),
-            pre_text: String::new(),
-            full_text: String::new(),
-            verify_scope: "off".into(),
-            verify_model: String::new(),
-            verify_ms: 0,
-            verify_error: None,
-        };
+        Some(command)
     }
-    let t0 = Instant::now();
-    let has_preroll = preroll.len() >= 1_600;
-    let mut combined = Vec::with_capacity(preroll.len() + samples.len());
-    if has_preroll {
-        combined.extend_from_slice(preroll);
-    }
-    if !samples.is_empty() {
-        combined.extend_from_slice(samples);
-    }
-    let mut verify_text = String::new();
-    let mut verify_model = String::new();
-    let mut verify_error: Option<String> = None;
-    let mut verify_ok = false;
-    let mut verify_scope = "pre".to_string();
-    let mut pre_text = String::new();
-    let mut full_text = String::new();
-    // Latency: verify the 3 s pre-roll only when it is available (the wake
-    // phrase must be in the audio right before the helper trigger); the
-    // command transcript comes from the main STT pass that already ran. This
-    // keeps strict verification fast even for long commands (target <=1.5 s)
-    // and still rejects media speech that merely scores above threshold.
-    let verify_audio: Vec<f32> = if has_preroll {
-        preroll.to_vec()
-    } else {
-        combined.clone()
-    };
-    if verify_audio.len() >= 1_600 {
-        match crate::voice::verify_wake_local(paths, audio, &verify_audio) {
-            Ok((text, model)) => {
-                pre_text = text.clone();
-                verify_text = text;
-                verify_model = model;
-                verify_ok = true;
-            }
-            Err(e) => verify_error = Some(e),
-        }
-    } else {
-        verify_error =
-            Some("tidak ada audio untuk diverifikasi (pre-roll & perintah kosong)".into());
-    }
-    if !has_preroll {
-        let msg = "pre-roll tidak tersedia (ring buffer belum terisi / gagal ditulis)";
-        verify_error = Some(match verify_error {
-            Some(e) => format!("{msg}: {e}"),
-            None => msg.to_string(),
-        });
-        verify_ok = false;
-    }
-    let mut phrase_match = (!verify_text.trim().is_empty()
-        && crate::voice::matches_wake_phrase(&verify_text, phrase, verify_threshold))
-        || (!cmd_text.trim().is_empty()
-            && crate::voice::matches_wake_phrase(cmd_text, phrase, verify_threshold));
-    // v0.12 fallback: when a real command was spoken but Whisper's pre-roll
-    // pass failed to find the phrase (short/noisy pre-roll, phonetic variants),
-    // retry local verification on pre-roll + command once. Strict still needs
-    // the phrase to be found in that transcript; media/silence (speech_ms <
-    // 300) never triggers this extra pass.
-    if !phrase_match
-        && has_preroll
-        && speech_ms >= crate::voice::WAKE_MIN_SPEECH_MS
-        && !samples.is_empty()
-        && combined.len() > verify_audio.len()
-    {
-        match crate::voice::verify_wake_local(paths, audio, &combined) {
-            Ok((text, model)) => {
-                full_text = text.clone();
-                if crate::voice::matches_wake_phrase(&text, phrase, verify_threshold) {
-                    phrase_match = true;
-                    verify_scope = "full".into();
-                    verify_text = text;
-                    verify_model = model;
-                    verify_ok = true;
-                    verify_error = None;
-                }
-            }
-            Err(e) => {
-                if verify_error.is_none() {
-                    verify_error = Some(format!("fallback audio lengkap: {e}"));
-                }
-            }
-        }
-    }
-    let verify_ms = t0.elapsed().as_millis() as u64;
-    let decision = decide_verification(
-        &mode,
-        phrase_match,
-        cmd_has_command,
-        cmd_nonempty,
-        speech_ms,
-        verify_ok,
-    );
-    WakeVerifyOutcome {
-        mode,
-        decision,
-        phrase_match,
-        verify_text,
-        pre_text,
-        full_text,
-        verify_scope,
-        verify_model,
-        verify_ms,
-        verify_error,
-    }
-}
-
-/// v0.13: cloud-first wake verification (setting `voice.wake_verify_cloud`,
-/// default "always"). Sends the 3 s pre-roll (or, without a pre-roll, the
-/// combined audio) to the configured cloud STT plan — Groq first by default —
-/// and applies the same strict phrase/decision rules as the local verifier.
-/// The local Whisper verifier is used only when cloud verification fails
-/// (network/provider error) or when the setting is "off". No tool caps or
-/// lenient auto-accept are added: a cloud transcript without the wake phrase
-/// still rejects in strict mode.
-fn verify_wake_turn_cloud(
-    cfg: &crate::config::Config,
-    paths: &AppPaths,
-    phrase: &str,
-    cmd_text: &str,
-    samples: &[f32],
-    preroll: &[f32],
-    speech_ms: u32,
-) -> WakeVerifyOutcome {
-    let raw_mode = cfg.audio.wake_verify.trim().to_ascii_lowercase();
-    let mode = match raw_mode.as_str() {
-        "lenient" => "lenient".to_string(),
-        "off" => "off".to_string(),
-        _ => "strict".to_string(),
-    };
-    if mode == "off" {
-        // "off" keeps the legacy command-transcript rule and never calls cloud
-        // or local verification.
-        return verify_wake_turn(
-            paths, &cfg.audio, phrase, cmd_text, samples, preroll, speech_ms,
-        );
-    }
-    let verify_threshold = if cfg.audio.wake_verify_threshold.is_finite() {
-        cfg.audio.wake_verify_threshold.clamp(0.05, 1.0)
-    } else {
-        0.5
-    };
-    let cmd_nonempty = !cmd_text.trim().is_empty();
-    let cmd_has_command = command_has_content(cmd_text, phrase, verify_threshold);
-    let t0 = Instant::now();
-    let has_preroll = preroll.len() >= 1_600;
-    let mut combined = Vec::with_capacity(preroll.len() + samples.len());
-    if has_preroll {
-        combined.extend_from_slice(preroll);
-    }
-    if !samples.is_empty() {
-        combined.extend_from_slice(samples);
-    }
-    if !has_preroll && combined.len() < 1_600 {
-        let mut out = verify_wake_turn(
-            paths, &cfg.audio, phrase, cmd_text, samples, preroll, speech_ms,
-        );
-        out.verify_error =
-            Some("pre-roll tidak tersedia untuk verifikasi cloud; memakai verifikasi lokal".into());
-        return out;
-    }
-
-    let cloud_cfg = crate::voice::cloud_stt_config_for(&cfg.voice);
-    let cloud_plan = crate::stt::cloud_plan(&cloud_cfg);
-    // Prefer the 3 s pre-roll; command text already comes from the command STT
-    // pass. When there is no usable pre-roll, verify pre-roll + command.
-    let mut verify_audio: Vec<f32> = if has_preroll {
-        preroll.to_vec()
-    } else {
-        combined.clone()
-    };
-    let mut verify_text = String::new();
-    let mut verify_model = String::new();
-    let mut verify_error: Option<String> = None;
-    let mut verify_ok = false;
-    let mut verify_scope = if has_preroll {
-        "cloud_pre"
-    } else {
-        "cloud_full"
-    }
-    .to_string();
-    let mut pre_text = String::new();
-    let mut full_text = String::new();
-    let mut cloud_failed = false;
-
-    if cloud_plan.is_empty() {
-        cloud_failed = true;
-        verify_error = Some("tidak ada provider cloud untuk verifikasi wake".into());
-    } else {
-        match crate::stt::transcribe_cloud(&cloud_cfg, &verify_audio) {
-            Ok(t) => {
-                pre_text = t.text.clone();
-                verify_text = t.text;
-                verify_model = t.provider.to_string();
-                verify_ok = true;
-            }
-            Err(e) => {
-                cloud_failed = true;
-                verify_error = Some(format!("verifikasi cloud gagal: {e}"));
-            }
-        }
-    }
-
-    if !cloud_failed {
-        let mut phrase_match = (!verify_text.trim().is_empty()
-            && crate::voice::matches_wake_phrase(&verify_text, phrase, verify_threshold))
-            || (!cmd_text.trim().is_empty()
-                && crate::voice::matches_wake_phrase(cmd_text, phrase, verify_threshold));
-        // When a real command was spoken but the pre-roll transcript missed the
-        // phrase (short/noisy pre-roll, phonetic variants), retry once on
-        // pre-roll + command (v0.12 fallback, now cloud). Strict still requires
-        // the phrase to be present; media/silence never triggers this pass.
-        if !phrase_match
-            && has_preroll
-            && speech_ms >= crate::voice::WAKE_MIN_SPEECH_MS
-            && !samples.is_empty()
-            && combined.len() > verify_audio.len()
-        {
-            verify_audio = combined.clone();
-            match crate::stt::transcribe_cloud(&cloud_cfg, &verify_audio) {
-                Ok(t) => {
-                    full_text = t.text.clone();
-                    if crate::voice::matches_wake_phrase(&t.text, phrase, verify_threshold) {
-                        phrase_match = true;
-                        verify_scope = "cloud_full".into();
-                        verify_text = t.text;
-                        verify_model = t.provider.to_string();
-                        verify_ok = true;
-                        verify_error = None;
-                    }
-                }
-                Err(e) => {
-                    if verify_error.is_none() {
-                        verify_error = Some(format!("verifikasi cloud (audio lengkap) gagal: {e}"));
-                    }
-                }
-            }
-        }
-        let verify_ms = t0.elapsed().as_millis() as u64;
-        let decision = decide_verification(
-            &mode,
-            phrase_match,
-            cmd_has_command,
-            cmd_nonempty,
-            speech_ms,
-            verify_ok,
-        );
-        return WakeVerifyOutcome {
-            mode,
-            decision,
-            phrase_match,
-            verify_text,
-            pre_text,
-            full_text,
-            verify_scope,
-            verify_model,
-            verify_ms,
-            verify_error,
-        };
-    }
-
-    // Cloud failed (network/provider). Local strict verifier is the safety net.
-    let mut out = verify_wake_turn(
-        paths, &cfg.audio, phrase, cmd_text, samples, preroll, speech_ms,
-    );
-    out.verify_scope = "local_fallback".into();
-    let prior = verify_error.unwrap_or_else(|| "verifikasi cloud gagal".into());
-    out.verify_error = Some(prior);
-    out.verify_ms = t0.elapsed().as_millis() as u64;
-    out
 }
 
 impl Worker {
@@ -561,7 +106,7 @@ impl Worker {
             finish_listening: None,
             wake_train_cancel: Arc::new(AtomicBool::new(false)),
             wake_origin_listening: false,
-            wake_false_triggers: Vec::new(),
+            wake_screenshot: None,
             pending_images: Vec::new(),
             live: None,
             live_shot_sent: Arc::new(AtomicBool::new(false)),
@@ -616,14 +161,12 @@ impl Worker {
                 BackendMsg::Stop => {
                     self.cancel.store(true, Ordering::SeqCst);
                     self.wake_origin_listening = false;
-                    crate::state::with_shared(&self.shared, |s| s.wake_verifying = false);
                     crate::voice::clear_pending_wake(&self.paths);
                     self.mark_stopped();
                 }
                 BackendMsg::Shutdown => {
                     self.cancel.store(true, Ordering::SeqCst);
                     self.wake_origin_listening = false;
-                    crate::state::with_shared(&self.shared, |s| s.wake_verifying = false);
                     crate::voice::clear_pending_wake(&self.paths);
                     self.shutdown = true;
                 }
@@ -1078,7 +621,6 @@ impl Worker {
             }
             BackendMsg::StartListening => {
                 self.wake_origin_listening = false;
-                crate::state::with_shared(&self.shared, |s| s.wake_verifying = false);
                 self.handle_start_listening();
             }
             // Normally consumed by `pump_control` while a recording thread is active.
@@ -1087,7 +629,6 @@ impl Worker {
             BackendMsg::Stop => {
                 self.cancel.store(true, Ordering::SeqCst);
                 self.wake_origin_listening = false;
-                crate::state::with_shared(&self.shared, |s| s.wake_verifying = false);
                 crate::voice::clear_pending_wake(&self.paths);
                 self.mark_stopped();
             }
@@ -1154,6 +695,7 @@ impl Worker {
             BackendMsg::WakeTrainStart { phrase, synthetic } => {
                 self.handle_wake_train_start(phrase, synthetic)
             }
+            BackendMsg::WakeTrainQuick => self.handle_wake_train_quick(),
             BackendMsg::WakeTrainCancel => self.handle_wake_train_cancel(),
             BackendMsg::DeleteWakeModel => self.handle_delete_wake_model(),
             BackendMsg::OpenMedia { title, sources } => self.handle_open_media(title, sources),
@@ -1175,9 +717,7 @@ impl Worker {
         self.live = None;
         // Drop MCP clients so they reconnect lazily with the new server config.
         self.mcp.reset();
-        self.wake_false_triggers.clear();
         crate::state::with_shared(&self.shared, |s| {
-            s.wake_custom_suppressed_until = None;
             s.wake_paused_until = None;
         });
         self.refresh_all();
@@ -1600,10 +1140,7 @@ impl Worker {
             });
             return;
         }
-        // A fresh training run clears the false-trigger circuit breaker.
-        self.wake_false_triggers.clear();
         crate::state::with_shared(&self.shared, |s| {
-            s.wake_custom_suppressed_until = None;
             s.wake_paused_until = None;
         });
         if let Err(e) = crate::wake_train::start_training(
@@ -1615,6 +1152,42 @@ impl Worker {
         ) {
             crate::state::with_shared(&self.shared, |s| {
                 s.toast(format!("Tidak bisa mulai latih wake: {e}"), true)
+            });
+        }
+    }
+
+    fn handle_wake_train_quick(&mut self) {
+        let (active, idle) = crate::state::with_shared(&self.shared, |s| {
+            (s.wake_train.active, s.state == AssistantState::Idle)
+        });
+        if active {
+            crate::state::with_shared(&self.shared, |s| {
+                s.toast(
+                    "Pelatihan wake masih berjalan — tunggu selesai atau batalkan.",
+                    true,
+                )
+            });
+            return;
+        }
+        if !idle {
+            crate::state::with_shared(&self.shared, |s| {
+                s.toast(
+                    "Tunggu Xyrion selesai bicara/mikir dulu sebelum retrain wake.",
+                    true,
+                )
+            });
+            return;
+        }
+        crate::state::with_shared(&self.shared, |s| {
+            s.wake_paused_until = None;
+        });
+        if let Err(e) = crate::wake_train::start_quick_retrain(
+            self.shared.clone(),
+            self.paths.clone(),
+            self.wake_train_cancel.clone(),
+        ) {
+            crate::state::with_shared(&self.shared, |s| {
+                s.toast(format!("Tidak bisa retrain cepat: {e}"), true)
             });
         }
     }
@@ -1638,7 +1211,6 @@ impl Worker {
             });
             return;
         }
-        self.wake_false_triggers.clear();
         match crate::wake_train::delete_model(&self.paths) {
             Ok(()) => {
                 crate::state::with_shared(&self.shared, |s| {
@@ -1648,7 +1220,6 @@ impl Worker {
                     s.wake_train.stage = "idle".into();
                     s.wake_train.message = String::new();
                     s.wake_train.progress = 0.0;
-                    s.wake_custom_suppressed_until = None;
                     s.wake_paused_until = None;
                 });
                 crate::wake_train::refresh_model_info(&self.shared, &self.paths);
@@ -1684,222 +1255,48 @@ impl Worker {
             return;
         }
         self.wake_origin_listening = true;
-        crate::state::with_shared(&self.shared, |s| s.wake_verifying = true);
+        self.start_wake_screenshot_prefetch();
         self.handle_start_listening();
     }
 
-    /// Decide the reaction to one more wake-origin false trigger.
-    /// Returns `(suppress_custom_model, pause_all_wake)`.
-    ///
-    /// * 1 false trigger     -> just ignore the transcript + cooldown (wake loop).
-    /// * 2 within 90 s       -> pause all wake listening for 60 s.
-    /// * 3 within 90 s       -> bypass the custom model for 120 s (KWS/Whisper).
-    ///
-    /// Pausing at 3 (old value) was too aggressive for strict verification: a
-    /// single YouTube clip that trips the model twice should not silence wake
-    /// for a minute, while a genuine false-trigger burst still pauses quickly.
-    fn false_trigger_actions(count: usize, custom_active: bool) -> (bool, bool) {
-        (custom_active && count >= 3, count >= 2)
-    }
-
-    /// Log one `verification` event to `logs/wake.jsonl`.
-    fn log_verification_event(
-        &self,
-        verify: &WakeVerifyOutcome,
-        cmd_text: &str,
-        speech_ms: u32,
-        detection_meta: Option<&Value>,
-    ) {
-        let mut ev = serde_json::Map::new();
-        ev.insert("event".into(), json!("verification"));
-        ev.insert("accepted".into(), json!(verify.decision.accepted()));
-        ev.insert("mode".into(), json!(verify.mode));
-        ev.insert("cmd".into(), json!(cmd_text));
-        ev.insert("pre".into(), json!(verify.pre_text));
-        ev.insert("verify_scope".into(), json!(verify.verify_scope));
-        if !verify.full_text.is_empty() {
-            ev.insert("full".into(), json!(verify.full_text));
-        }
-        ev.insert("ms".into(), json!(verify.verify_ms));
-        ev.insert("model".into(), json!(verify.verify_model));
-        ev.insert("reason".into(), json!(verify.decision.label()));
-        ev.insert("phrase_match".into(), json!(verify.phrase_match));
-        ev.insert("speech_ms".into(), json!(speech_ms));
-        if let Some(m) = detection_meta {
-            for key in ["score", "rms", "gate", "engine"] {
-                if let Some(v) = m.get(key) {
-                    ev.insert(key.into(), v.clone());
-                }
-            }
-        }
-        crate::voice::log_wake_event(&self.paths, Value::Object(ev));
-    }
-
-    /// A wake-origin turn was rejected by the two-stage verification: never
-    /// send it to the LLM/TTS. Save `pre-roll + command` to
-    /// `wake-training/hard-negatives/false-<ts>.wav` (+ `.json` metadata),
-    /// show Activity + toast "Bukan panggilan — diabaikan", feed the
-    /// false-trigger breaker (pause at >=2, suppress custom at >=3 within 90 s)
-    /// and log `saved_false_neg`. State returns to Idle.
-    fn handle_verified_wake_reject(
-        &mut self,
-        verify: &WakeVerifyOutcome,
-        cmd_text: &str,
-        phrase: &str,
-        stt_engine: &str,
-        speech_ms: u32,
-        preroll: &[f32],
-        command_samples: &[f32],
-        detection_meta: Option<&Value>,
-    ) {
-        let reason = verify.decision.reject_reason().unwrap_or("no_speech");
-        let now = Instant::now();
-        self.wake_false_triggers
-            .retain(|t| now.duration_since(*t) < Duration::from_secs(90));
-        self.wake_false_triggers.push(now);
-        let count = self.wake_false_triggers.len();
+    /// Start the turn-start screenshot as soon as the wake engine fires, so it
+    /// is ready by the time the user finishes the command. Captured without
+    /// hiding the orb (user choice: the orb stays visible; it may appear in
+    /// the screenshot).
+    fn start_wake_screenshot_prefetch(&mut self) {
+        self.wake_screenshot = None;
         let cfg = self.config();
-        let engine_name = cfg.audio.wake_engine.trim().to_ascii_lowercase();
-        let custom_active = matches!(engine_name.as_str(), "auto" | "custom")
-            && crate::wake_train::custom_model_available(&self.paths);
-        let (suppress_custom, pause_all) = Self::false_trigger_actions(count, custom_active);
+        if !cfg.screen.auto_context {
+            return;
+        }
+        let shared = self.shared.clone();
+        let (tx, rx) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("xyrion-wake-shot".into())
+            .spawn(move || {
+                let ctx =
+                    crate::backend::screen_context::capture_for_live_turn_no_hide(&shared, &cfg);
+                let _ = tx.send(ctx);
+            });
+        if spawned.is_ok() {
+            self.wake_screenshot = Some(rx);
+        }
+    }
 
-        // Auto-save the rejected clip (pre-roll + command) as a hard negative.
-        let mut combined = Vec::with_capacity(preroll.len() + command_samples.len());
-        combined.extend_from_slice(preroll);
-        combined.extend_from_slice(command_samples);
-        let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let mut meta = serde_json::Map::new();
-        meta.insert("kind".into(), json!("false_negative"));
-        meta.insert("source".into(), json!("auto"));
-        meta.insert("reason".into(), json!(reason));
-        meta.insert("cmd".into(), json!(cmd_text));
-        meta.insert("pre".into(), json!(verify.pre_text));
-        meta.insert("verify_scope".into(), json!(verify.verify_scope));
-        if !verify.full_text.is_empty() {
-            meta.insert("full".into(), json!(verify.full_text));
+    /// Take the screenshot prefetched at wake trigger, waiting briefly if the
+    /// capture thread is still encoding. Returns None when no prefetch exists
+    /// or it did not finish in time (caller falls back to a synchronous capture).
+    pub(crate) fn take_wake_screenshot(
+        &mut self,
+    ) -> Option<crate::backend::screen_context::ScreenContext> {
+        // Only a wake-origin turn may consume the wake-trigger prefetch; a
+        // stale prefetch must never leak into a later typed/PTT turn.
+        if self.turn_kind != "wake" {
+            self.wake_screenshot = None;
+            return None;
         }
-        meta.insert("phrase".into(), json!(phrase));
-        meta.insert("at".into(), json!(at));
-        meta.insert("verify_ms".into(), json!(verify.verify_ms));
-        meta.insert("model".into(), json!(verify.verify_model));
-        meta.insert("mode".into(), json!(verify.mode));
-        meta.insert("speech_ms".into(), json!(speech_ms));
-        meta.insert("stt_engine".into(), json!(stt_engine));
-        if let Some(m) = detection_meta {
-            for key in ["score", "rms", "gate", "engine"] {
-                if let Some(v) = m.get(key) {
-                    meta.insert(key.into(), v.clone());
-                }
-            }
-        }
-        let saved = if combined.len() >= 1_600 {
-            crate::voice::save_wake_clip(
-                &self.paths,
-                "wrong",
-                "false",
-                &combined,
-                &Value::Object(meta),
-            )
-        } else {
-            Err("klip terlalu pendek untuk disimpan (pre-roll + perintah kosong)".to_string())
-        };
-        let (clip_wav, clip_json, save_err) = match &saved {
-            Ok((wav, json_path)) => (
-                Some(wav.display().to_string()),
-                Some(json_path.display().to_string()),
-                None,
-            ),
-            Err(e) => (None, None, Some(e.clone())),
-        };
-        if let Some(wav) = &clip_wav {
-            crate::voice::log_wake_event(
-                &self.paths,
-                json!({
-                    "event": "saved_false_neg",
-                    "file": wav,
-                    "meta": clip_json,
-                    "reason": reason,
-                    "cmd": cmd_text,
-                    "pre": verify.verify_text,
-                    "verify_ms": verify.verify_ms,
-                    "model": verify.verify_model,
-                    "mode": verify.mode,
-                    "score": detection_meta.and_then(|m| m.get("score")).cloned(),
-                }),
-            );
-        } else if let Some(e) = &save_err {
-            crate::voice::log_wake_event(
-                &self.paths,
-                json!({"event": "save_error", "kind": "false_negative", "reason": reason, "error": e}),
-            );
-        }
-
-        let heard_src = if !cmd_text.trim().is_empty() {
-            cmd_text
-        } else {
-            verify.verify_text.as_str()
-        };
-        let heard = crate::backend::truncate_exact(heard_src.trim(), 90);
-        let mode = verify.mode.clone();
-        let pre_text = verify.verify_text.clone();
-        let verify_ms = verify.verify_ms;
-        let model = verify.verify_model.clone();
-        let verify_error = verify.verify_error.clone();
-        crate::state::with_shared(&self.shared, |s| {
-            s.voice_interim.clear();
-            s.wake_verifying = false;
-            s.set_state(AssistantState::Idle, "Siap");
-            s.status = "Bukan panggilan — diabaikan".into();
-            let mut detail = format!(
-                "alasan: {reason}\nfrasa wake: \"{phrase}\"\nterdengar: \"{heard}\"\nmode verifikasi: {mode}\nverifikasi (pre+perintah): \"{pre_text}\"\nSTT perintah: {stt_engine}\nmodel verifikasi: {}\nwaktu verifikasi: {verify_ms} ms\nenergi bicara: {speech_ms} ms (minimum {} ms)\nfalse trigger ke-{count} dalam 90 dtk",
-                if model.is_empty() { "-" } else { model.as_str() },
-                crate::voice::WAKE_MIN_SPEECH_MS
-            );
-            if let Some(err) = &verify_error {
-                detail.push_str(&format!("\nverifikasi gagal: {err}"));
-            }
-            match &clip_wav {
-                Some(wav) => detail.push_str(&format!("\nklip hard-negative: {wav}")),
-                None => detail.push_str(&format!(
-                    "\nklip hard-negative gagal disimpan: {}",
-                    save_err.as_deref().unwrap_or("-")
-                )),
-            }
-            if suppress_custom {
-                detail.push_str("\nmodel pribadi dijeda 120 dtk (fallback KWS/Whisper)");
-            }
-            if pause_all {
-                detail.push_str("\nwake dijeda 60 dtk");
-            }
-            s.add_activity(
-                ActivityKind::Wake,
-                "Bukan panggilan — diabaikan",
-                format!("Terdengar: \"{heard}\""),
-                Some(detail),
-                false,
-            );
-            let mut msg = "Bukan panggilan — diabaikan".to_string();
-            if clip_wav.is_some() {
-                msg.push_str(" (klip disimpan)");
-            }
-            if suppress_custom {
-                s.wake_custom_suppressed_until = Some(now + Duration::from_secs(120));
-                msg.push_str(
-                    " Model pribadi dijeda 2 menit — memakai KWS/Whisper. Latih ulang dengan rekaman negatif media/obrolan/ruangan.",
-                );
-            }
-            if pause_all {
-                s.wake_paused_until = Some(now + Duration::from_secs(60));
-                msg.push_str(" Wake dijeda 60 detik karena false trigger berulang.");
-            }
-            s.toast(msg.clone(), false);
-        });
-        // From the tray there is no visible app window: make the rejection
-        // visible on the overlay for 1.2 s and hide the orb immediately (the
-        // normal 6 s auto-hide would feel like the orb is stuck).
-        crate::overlay::hide_orb(&self.shared);
-        let _ = crate::overlay::toast(&self.shared, "Bukan panggilan — diabaikan", 1200);
+        let rx = self.wake_screenshot.take()?;
+        rx.recv_timeout(Duration::from_millis(2500)).ok()
     }
 
     fn handle_reload_skills(&mut self) {
@@ -1917,14 +1314,21 @@ impl Worker {
         });
     }
 
-    fn handle_new_session(&mut self) {
+    pub(crate) fn handle_new_session(&mut self) {
         match self.db.create_session("Percakapan baru") {
             Ok(id) => {
                 self.session_id = id.clone();
+                // Drop the warm Live session: it still holds the previous
+                // conversation's context, so a fresh chat would otherwise keep
+                // answering from the old transcript until the next reseed.
+                self.live = None;
+                self.live_turn_tools.clear();
                 crate::state::with_shared(&self.shared, |s| {
                     s.active_session = id;
                     s.viewing_session = None;
                     s.conversation.clear();
+                    s.voice_interim.clear();
+                    s.assistant_interim.clear();
                     s.set_state(AssistantState::Idle, "Siap");
                     s.add_activity(
                         ActivityKind::System,
@@ -2435,14 +1839,6 @@ impl Worker {
         }
         crate::state::with_shared(&self.shared, |s| s.voice_interim.clear());
         let duration = samples.len() as f32 / 16_000.0;
-        // Speech-like energy in the recorded command, measured before `samples`
-        // moves into the STT thread. Used by the lenient/off verification rules
-        // and for logging (fan/silence false triggers have ~0-200 ms).
-        let wake_speech_ms = if from_wake {
-            crate::voice::speech_ms_above(&samples, crate::voice::WAKE_SPEECH_FRAME_RMS)
-        } else {
-            0
-        };
         let short_command = samples.is_empty() || duration < 0.15;
         if short_command && !from_wake {
             // A Live voice turn was opened before recording: close it cleanly so
@@ -2471,7 +1867,6 @@ impl Worker {
                     )),
                     true,
                 );
-                s.wake_verifying = false;
                 s.set_state(AssistantState::Idle, "Siap");
                 s.status = "Tidak ada suara terdeteksi".into();
             });
@@ -2522,9 +1917,9 @@ impl Worker {
                 }
             }
         }
-        // 2) transcribe the command recording. A wake-origin turn with no
-        // command audio (user only called the wake word) skips command STT: the
-        // pre-roll verification below still runs and accepts it as phrase-only.
+        // 2) Wake turns use the Live STT final directly. Batch STT is only a
+        // fallback when Live STT failed/timed out/returned empty; no wake
+        // verification gate sits in front of the model anymore.
         let mut text = String::new();
         let mut stt_engine = "none".to_string();
         let wake_phrase_live = {
@@ -2535,30 +1930,26 @@ impl Worker {
                 p.to_string()
             }
         };
-        let wake_threshold_live = if cfg.audio.wake_verify_threshold.is_finite() {
-            cfg.audio.wake_verify_threshold.clamp(0.05, 1.0)
-        } else {
-            0.5
-        };
-        let mut live_verified = false;
-        let live_stt_used = match live_result.take() {
+        let mut live_stt_used = false;
+        match live_result.take() {
             Some(Ok(live_text)) => {
                 let live_text = live_text.trim().to_string();
-                if from_wake {
-                    match crate::voice::split_wake_command(
-                        &live_text,
-                        &wake_phrase_live,
-                        wake_threshold_live,
-                    ) {
-                        Some((_, command)) => {
-                            // Safety net: when the command recording actually
-                            // contains speech but the Live final only contains
-                            // the wake phrase, the Live session probably
-                            // finalized the pre-roll turn before the command
-                            // audio. Don't accept a phrase-only command then
-                            // send an empty text turn (v0.13 field bug); fall
-                            // back to the batch STT + strict verification path.
-                            if command.trim().is_empty() && !short_command {
+                if !live_text.is_empty() {
+                    let mut accept = true;
+                    if from_wake {
+                        match wake_command_from_transcript(&live_text, &wake_phrase_live) {
+                            Some(command) => text = command,
+                            None => {
+                                if short_command {
+                                    // True wake-only activation: no command audio.
+                                    self.log_wake_only_ignored(&live_text, live_ms, "live");
+                                    return;
+                                }
+                                // The Live final only caught the wake phrase even
+                                // though command audio exists (premature server
+                                // final). Treat as a Live failure and let batch
+                                // STT recover the command.
+                                accept = false;
                                 crate::voice::log_wake_event(
                                     &self.paths,
                                     json!({
@@ -2567,59 +1958,29 @@ impl Worker {
                                         "reason": "phrase_only_with_command_audio",
                                         "phrase": wake_phrase_live,
                                         "transcript": live_text,
-                                        "command": command,
-                                        "live_ms": live_ms,
-                                        "speech_ms": wake_speech_ms,
-                                    }),
-                                );
-                                false
-                            } else {
-                                text = if command.trim().is_empty() {
-                                    if live_text.trim().is_empty() {
-                                        wake_phrase_live.clone()
-                                    } else {
-                                        live_text.clone()
-                                    }
-                                } else {
-                                    command
-                                };
-                                stt_engine = "gemini-live".into();
-                                live_verified = true;
-                                crate::voice::log_wake_event(
-                                    &self.paths,
-                                    json!({
-                                        "event": "live_verify",
-                                        "accepted": true,
-                                        "phrase": wake_phrase_live,
-                                        "transcript": live_text,
-                                        "command": text,
                                         "live_ms": live_ms,
                                     }),
                                 );
-                                true
                             }
                         }
-                        None => {
-                            crate::voice::log_wake_event(
-                                &self.paths,
-                                json!({
-                                    "event": "live_verify",
-                                    "accepted": false,
-                                    "reason": "no_phrase",
-                                    "phrase": wake_phrase_live,
-                                    "transcript": live_text,
-                                    "live_ms": live_ms,
-                                }),
-                            );
-                            false
-                        }
+                    } else {
+                        text = live_text.clone();
                     }
-                } else if !live_text.is_empty() {
-                    text = live_text;
-                    stt_engine = "gemini-live".into();
-                    true
-                } else {
-                    false
+                    if accept {
+                        stt_engine = "gemini-live".into();
+                        live_stt_used = true;
+                        crate::voice::log_wake_event(
+                            &self.paths,
+                            json!({
+                                "event": "live_transcript",
+                                "from_wake": from_wake,
+                                "accepted": true,
+                                "transcript": live_text,
+                                "command": text,
+                                "live_ms": live_ms,
+                            }),
+                        );
+                    }
                 }
             }
             Some(Err(e)) => {
@@ -2627,19 +1988,38 @@ impl Worker {
                     &self.paths,
                     json!({"event": "live_error", "error": e, "live_ms": live_ms}),
                 );
-                false
             }
-            None => false,
-        };
-        if !short_command && !live_stt_used {
+            None => {}
+        }
+        if !live_stt_used {
+            if short_command {
+                if from_wake {
+                    self.log_wake_only_ignored("", live_ms, "no_audio");
+                } else {
+                    crate::state::with_shared(&self.shared, |s| {
+                        s.add_activity(
+                            ActivityKind::Stt,
+                            "Transkripsi",
+                            "(tidak ada suara terdeteksi)",
+                            Some(format!(
+                                "durasi: {:.2} dtk, {} sampel",
+                                duration,
+                                samples.len()
+                            )),
+                            true,
+                        );
+                        s.set_state(AssistantState::Idle, "Siap");
+                        s.status = "Tidak ada suara terdeteksi".into();
+                    });
+                }
+                return;
+            }
             self.set_state(AssistantState::Thinking, "Mentranskripsi...");
             let stt_t0 = std::time::Instant::now();
             let voice = cfg.voice.clone();
             let (tx, rx) = mpsc::channel();
             let shared = self.shared.clone();
             let paths = self.paths.clone();
-            // Keep `samples` alive for the verification stage (pre-roll +
-            // command); the STT thread only needs its own copy.
             let samples_for_stt = samples.clone();
             let spawned = thread::Builder::new()
                 .name("xyrion-stt".into())
@@ -2687,6 +2067,13 @@ impl Worker {
                     text.chars().count()
                 );
             }
+            if from_wake {
+                let Some(command) = wake_command_from_transcript(&text, &wake_phrase_live) else {
+                    self.log_wake_only_ignored(&text, live_ms, "batch");
+                    return;
+                };
+                text = command;
+            }
         }
         if self.cancelled() || self.shutdown {
             if !self.shutdown {
@@ -2695,9 +2082,7 @@ impl Worker {
             return;
         }
         let text = text.trim().to_string();
-        // Non-wake turns with no detected speech keep the old early return; a
-        // wake-origin turn must still go through verification/handling below.
-        if text.is_empty() && !from_wake {
+        if text.is_empty() {
             crate::state::with_shared(&self.shared, |s| {
                 s.add_activity(
                     ActivityKind::Stt,
@@ -2711,176 +2096,7 @@ impl Worker {
             });
             return;
         }
-        // ── Two-stage wake verification (v0.10) ─────────────────────────────
-        // The wake phrase must be present in the LOCAL Whisper transcript of
-        // pre-roll + command (never cloud); strict/lenient/off decide false
-        // accepts. Rejections never reach the LLM/TTS and are saved as hard
-        // negatives. `wake_origin_listening` was already reset above, so every
-        // return path below is leak-free.
-        let mut accepted_text = text.clone();
-        if from_wake && live_verified {
-            // v0.13 Live path: the cloud Live final already contained the wake
-            // phrase and the command (pre-roll + command streamed together).
-            crate::state::with_shared(&self.shared, |s| {
-                s.add_activity(
-                    ActivityKind::Wake,
-                    "Perintah setelah wake (Live terverifikasi)",
-                    format!("Terdengar: \"{}\"", truncate_exact(&text, 100)),
-                    Some(format!(
-                        "provider: gemini-live\nfrasa wake: \"{}\"\nperintah: \"{}\"\nverifikasi: cloud Live final ({} ms)",
-                        wake_phrase_live, text, live_ms
-                    )),
-                    true,
-                );
-            });
-            self.wake_false_triggers.clear();
-        } else if from_wake {
-            let cfg_now = self.config();
-            let phrase = {
-                let p = cfg_now.audio.wake_phrase.trim();
-                if p.is_empty() {
-                    "Hei Xyrion".to_string()
-                } else {
-                    p.to_string()
-                }
-            };
-            let preroll: Vec<f32> = pending_wake
-                .as_ref()
-                .map(|p| p.samples.clone())
-                .unwrap_or_default();
-            let detection_meta = pending_wake.as_ref().and_then(|p| p.meta.clone());
-            let cloud_verify = cfg_now.voice.wake_verify_cloud.trim().to_ascii_lowercase() != "off";
-            let verify = if cloud_verify {
-                verify_wake_turn_cloud(
-                    &cfg_now,
-                    &self.paths,
-                    &phrase,
-                    &text,
-                    &samples,
-                    &preroll,
-                    wake_speech_ms,
-                )
-            } else {
-                verify_wake_turn(
-                    &self.paths,
-                    &cfg_now.audio,
-                    &phrase,
-                    &text,
-                    &samples,
-                    &preroll,
-                    wake_speech_ms,
-                )
-            };
-            if let Some(err) = &verify.verify_error {
-                crate::voice::log_wake_event(
-                    &self.paths,
-                    json!({
-                        "event": "verify_error",
-                        "mode": verify.mode,
-                        "error": err,
-                        "verify_ms": verify.verify_ms,
-                        "model": verify.verify_model,
-                        "phrase": phrase,
-                    }),
-                );
-            }
-            self.log_verification_event(&verify, &text, wake_speech_ms, detection_meta.as_ref());
-            match verify.decision {
-                VerificationDecision::AcceptCommand => {
-                    crate::state::with_shared(&self.shared, |s| {
-                        s.add_activity(
-                            ActivityKind::Wake,
-                            "Perintah setelah wake (terverifikasi)",
-                            format!("Terdengar: \"{}\"", truncate_exact(&text, 100)),
-                            Some(format!(
-                                "mode: {}\nfrasa wake: \"{}\"\nverifikasi pre+perintah: \"{}\"\nmodel: {}\nwaktu verifikasi: {} ms",
-                                verify.mode,
-                                phrase,
-                                verify.verify_text,
-                                verify.verify_model,
-                                verify.verify_ms
-                            )),
-                            true,
-                        );
-                    });
-                }
-                VerificationDecision::AcceptPhraseOnly => {
-                    // User only called the wake word: treat it as a valid wake
-                    // waiting for a command (greeting/follow-up), never a false
-                    // accept. Fall back to the verified transcript if the command
-                    // recording was empty.
-                    if accepted_text.trim().is_empty() {
-                        accepted_text = if !verify.verify_text.trim().is_empty() {
-                            verify.verify_text.trim().to_string()
-                        } else {
-                            phrase.clone()
-                        };
-                    }
-                    crate::state::with_shared(&self.shared, |s| {
-                        s.add_activity(
-                            ActivityKind::Wake,
-                            "Wake terverifikasi (hanya frasa)",
-                            format!("Terdengar: \"{}\"", truncate_exact(&accepted_text, 100)),
-                            Some(format!(
-                                "mode: {}\nfrasa wake: \"{}\"\nverifikasi pre+perintah: \"{}\"\nmodel: {}\nwaktu verifikasi: {} ms\nmenunggu perintah/sapaan",
-                                verify.mode,
-                                phrase,
-                                verify.verify_text,
-                                verify.verify_model,
-                                verify.verify_ms
-                            )),
-                            true,
-                        );
-                    });
-                }
-                VerificationDecision::AcceptLenientCommand
-                | VerificationDecision::AcceptErrorFallback => {
-                    let fallback = verify.decision == VerificationDecision::AcceptErrorFallback;
-                    if accepted_text.trim().is_empty() {
-                        accepted_text = text.clone();
-                    }
-                    let mut detail = format!(
-                        "mode: {}\nfrasa wake tidak ada di verifikasi; energi bicara {wake_speech_ms} ms ≥ {} ms → diterima\nverifikasi pre+perintah: \"{}\"\nmodel: {}\nwaktu verifikasi: {} ms",
-                        verify.mode,
-                        crate::voice::WAKE_MIN_SPEECH_MS,
-                        verify.verify_text,
-                        verify.verify_model,
-                        verify.verify_ms
-                    );
-                    if let Some(err) = &verify.verify_error {
-                        detail.push_str(&format!("\nverifikasi gagal: {err}"));
-                    }
-                    crate::state::with_shared(&self.shared, |s| {
-                        s.add_activity(
-                            ActivityKind::Wake,
-                            if fallback {
-                                "Perintah setelah wake (verifikasi gagal — fallback)"
-                            } else {
-                                "Perintah setelah wake (mode longgar)"
-                            },
-                            format!("Terdengar: \"{}\"", truncate_exact(&text, 100)),
-                            Some(detail),
-                            true,
-                        );
-                    });
-                }
-                VerificationDecision::DropNoPhrase | VerificationDecision::DropNoSpeech => {
-                    self.handle_verified_wake_reject(
-                        &verify,
-                        &text,
-                        &phrase,
-                        &stt_engine,
-                        wake_speech_ms,
-                        &preroll,
-                        &samples,
-                        detection_meta.as_ref(),
-                    );
-                    return;
-                }
-            }
-            self.wake_false_triggers.clear();
-        }
-        let text = accepted_text;
+        let wake_to_ai_ms = voice_t0.elapsed().as_millis() as u64;
         crate::voice::log_wake_event(
             &self.paths,
             json!({
@@ -2888,7 +2104,9 @@ impl Worker {
                 "from_wake": from_wake,
                 "record_ms": record_ms,
                 "live_ms": live_ms,
+                "wake_to_ai_ms": wake_to_ai_ms,
                 "stt_engine": stt_engine,
+                "live_stt_used": live_stt_used,
                 "text_chars": text.chars().count(),
             }),
         );
@@ -2902,7 +2120,9 @@ impl Worker {
                 "Transkripsi",
                 truncate_exact(&text, 140),
                 Some(format!(
-                    "durasi: {:.1} dtk\nengine: {}\nteks: {}",
+                    "durasi: {:.1} dtk
+engine: {}
+teks: {}",
                     duration, stt_engine, text
                 )),
                 true,
@@ -2911,6 +2131,31 @@ impl Worker {
         // 3) treat as a normal user text turn (+ speak).
         self.turn_kind = if from_wake { "wake" } else { "voice" };
         self.handle_user_text(&text, true);
+    }
+
+    fn log_wake_only_ignored(&mut self, transcript: &str, live_ms: u64, source: &str) {
+        self.wake_screenshot = None;
+        crate::voice::log_wake_event(
+            &self.paths,
+            json!({
+                "event": "wake_only_ignored",
+                "transcript": transcript,
+                "live_ms": live_ms,
+                "source": source,
+            }),
+        );
+        crate::state::with_shared(&self.shared, |s| {
+            s.voice_interim.clear();
+            s.set_state(AssistantState::Idle, "Siap");
+            s.status = "Hanya wake word — diabaikan".into();
+            s.add_activity(
+                ActivityKind::Wake,
+                "Hanya wake word — diabaikan",
+                format!("Terdengar: \"{}\"", truncate_exact(transcript, 100)),
+                Some("Tidak ada perintah setelah wake phrase; AI tidak dipanggil.".into()),
+                true,
+            );
+        });
     }
 
     pub(crate) fn speak_reply(&mut self, speech: &str, lang: &str) {
@@ -2990,8 +2235,6 @@ impl Worker {
     // ── text turn ───────────────────────────────────────────────────────────
 
     fn handle_user_text(&mut self, raw: &str, speak: bool) {
-        // Any accepted/typed turn ends wake verification: the orb may appear.
-        crate::state::with_shared(&self.shared, |s| s.wake_verifying = false);
         let training = crate::state::with_shared(&self.shared, |s| s.wake_train.active);
         if training {
             crate::state::with_shared(&self.shared, |s| {
@@ -3267,10 +2510,9 @@ impl Worker {
         // v0.11: capture screen context for foreground turns only, before the
         // first LLM request. Temporary image is deleted by the helper.
         let screen = if !background && cfg.screen.auto_context {
-            Some(crate::backend::screen_context::capture_for_turn(
-                &self.shared,
-                &cfg,
-            ))
+            Some(self.take_wake_screenshot().unwrap_or_else(|| {
+                crate::backend::screen_context::capture_for_turn(&self.shared, &cfg)
+            }))
         } else {
             None
         };
@@ -4190,273 +3432,29 @@ fn download_voice_task(
 }
 
 #[cfg(test)]
-mod wake_verify_tests {
-    use super::{
-        command_has_content, decide_verification, verify_wake_turn, VerificationDecision as D,
-        Worker,
-    };
-    use crate::config::{AppPaths, AudioConfig};
+mod wake_transcript_tests {
+    use super::wake_command_from_transcript;
 
     #[test]
-    fn false_trigger_actions_pause_at_two_and_suppress_custom_at_three() {
-        // One false trigger: only the transcript is ignored (+ wake cooldown).
-        assert_eq!(Worker::false_trigger_actions(1, true), (false, false));
-        assert_eq!(Worker::false_trigger_actions(1, false), (false, false));
-        // Two within 90 s: pause all wake listening for 60 s (both engines).
-        assert_eq!(Worker::false_trigger_actions(2, true), (false, true));
-        assert_eq!(Worker::false_trigger_actions(2, false), (false, true));
-        // Three or more: also bypass the custom model for 120 s (KWS/Whisper).
-        assert_eq!(Worker::false_trigger_actions(3, true), (true, true));
-        assert_eq!(Worker::false_trigger_actions(3, false), (false, true));
-        assert_eq!(Worker::false_trigger_actions(5, true), (true, true));
-    }
-
-    #[test]
-    fn strict_requires_verified_phrase_and_never_accepts_plain_speech() {
-        // (a) phrase + command in pre-roll+command -> accept the command.
-        assert_eq!(
-            decide_verification("strict", true, true, true, 700, true),
-            D::AcceptCommand
-        );
-        // (b) phrase only (user just called) -> valid wake waiting for follow-up.
-        assert_eq!(
-            decide_verification("strict", true, false, true, 0, true),
-            D::AcceptPhraseOnly
-        );
-        assert_eq!(
-            decide_verification("strict", true, false, false, 0, true),
-            D::AcceptPhraseOnly
-        );
-        // (c) YouTube speech: clear command transcript, speech energy, no phrase
-        // -> DROP (the v0.9.2 false-accept bug).
-        assert_eq!(
-            decide_verification("strict", false, true, true, 1200, true),
-            D::DropNoPhrase
-        );
-        assert_eq!(
-            decide_verification("strict", false, true, true, 300, true),
-            D::DropNoPhrase
-        );
-        // (d) fan/silence false trigger where STT hallucinates text: no phrase,
-        // no real speech energy -> DROP as no_speech.
-        assert_eq!(
-            decide_verification("strict", false, true, true, 0, true),
-            D::DropNoSpeech
-        );
-        assert_eq!(
-            decide_verification("strict", false, true, true, 200, true),
-            D::DropNoSpeech
-        );
-        assert_eq!(
-            decide_verification("strict", false, false, false, 0, true),
-            D::DropNoSpeech
-        );
-        // Empty transcript with loud audio (STT failed) and no phrase -> drop.
-        assert_eq!(
-            decide_verification("strict", false, false, false, 500, true),
-            D::DropNoPhrase
-        );
-    }
-
-    #[test]
-    fn strict_falls_back_to_lenient_when_verification_stt_unavailable() {
-        // Verification failed (model missing / whisper error) but a real spoken
-        // command exists: do not drop everything.
-        assert_eq!(
-            decide_verification("strict", false, true, true, 400, false),
-            D::AcceptErrorFallback
-        );
-        assert_eq!(
-            decide_verification("strict", false, true, true, 300, false),
-            D::AcceptErrorFallback
-        );
-        // Still drop low-energy hallucinations even when verification failed.
-        assert_eq!(
-            decide_verification("strict", false, true, true, 200, false),
-            D::DropNoSpeech
-        );
-        assert_eq!(
-            decide_verification("strict", false, false, false, 0, false),
-            D::DropNoSpeech
-        );
-        // A phrase found in the command transcript itself is accepted even when
-        // the pre-roll verification was unavailable.
-        assert_eq!(
-            decide_verification("strict", true, true, true, 400, false),
-            D::AcceptCommand
-        );
-    }
-
-    #[test]
-    fn lenient_and_off_keep_old_energy_rule_but_still_require_transcript() {
-        for mode in ["lenient", "off"] {
-            // Phrase present -> accepted as before.
-            assert_eq!(
-                decide_verification(mode, true, true, true, 0, true),
-                D::AcceptCommand
-            );
-            assert_eq!(
-                decide_verification(mode, true, false, true, 0, true),
-                D::AcceptPhraseOnly
-            );
-            // No phrase, speech >= 300 ms + non-empty transcript -> old accept.
-            assert_eq!(
-                decide_verification(mode, false, true, true, 300, true),
-                D::AcceptLenientCommand
-            );
-            assert_eq!(
-                decide_verification(mode, false, true, true, 900, true),
-                D::AcceptLenientCommand
-            );
-            // No phrase, low energy -> drop.
-            assert_eq!(
-                decide_verification(mode, false, true, true, 200, true),
-                D::DropNoSpeech
-            );
-            assert_eq!(
-                decide_verification(mode, false, true, true, 0, true),
-                D::DropNoSpeech
-            );
-            // Energy alone without any transcript text is never accepted.
-            assert_eq!(
-                decide_verification(mode, false, false, false, 900, true),
-                D::DropNoSpeech
-            );
-        }
-        // Unknown mode values fail safe to strict.
-        assert_eq!(
-            decide_verification("bogus", false, true, true, 900, true),
-            D::DropNoPhrase
-        );
-        assert_eq!(
-            decide_verification("", false, true, true, 900, true),
-            D::DropNoPhrase
-        );
-    }
-
-    #[test]
-    fn command_has_content_distinguishes_phrase_only_from_real_commands() {
-        assert!(!command_has_content("", "Hei Xyrion", 0.5));
-        assert!(!command_has_content("   ", "Hei Xyrion", 0.5));
-        assert!(!command_has_content("Hei Xyrion", "Hei Xyrion", 0.5));
-        assert!(!command_has_content("Hei Xyrion!", "Hei Xyrion", 0.5));
-        assert!(command_has_content(
-            "Hei Xyrion, buka jadwal",
-            "Hei Xyrion",
-            0.5
-        ));
-        assert!(command_has_content("buka jadwal besok", "Hei Xyrion", 0.5));
-        assert!(command_has_content("tampilkan jadwal", "Hei Xyrion", 0.5));
-    }
-
-    fn temp_paths(tag: &str) -> AppPaths {
-        let base = std::env::temp_dir().join(format!(
-            "xyrion-wakeverify-{tag}-{}-{}",
-            std::process::id(),
-            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
-        ));
-        AppPaths {
-            config_dir: base.join("config"),
-            data_dir: base.join("data"),
-            socket_path: base.join("xyrion.sock"),
-        }
-    }
-
-    #[test]
-    fn off_mode_accepts_old_rule_without_local_stt() {
-        let paths = temp_paths("off");
-        let mut audio = AudioConfig::default();
-        audio.wake_verify = "off".into();
-        audio.wake_threshold = 0.5;
+    fn wake_transcript_strips_phrase_and_ignores_wake_only() {
         let phrase = "Hei Xyrion";
-        // Phrase in command transcript (old matcher threshold from wake_threshold).
-        let out = verify_wake_turn(
-            &paths,
-            &audio,
-            phrase,
-            "Hei Xyrion buka jadwal",
-            &[],
-            &[],
-            0,
+        assert_eq!(
+            wake_command_from_transcript("Hei Xyrion buka Chrome", phrase).as_deref(),
+            Some("buka Chrome")
         );
-        assert_eq!(out.mode, "off");
-        assert_eq!(out.decision, D::AcceptCommand);
-        assert!(out.verify_model.is_empty());
-        assert_eq!(out.verify_ms, 0);
-        // Speech energy + transcript, no phrase -> old lenient accept.
-        let out = verify_wake_turn(&paths, &audio, phrase, "buka jadwal", &[], &[], 400);
-        assert_eq!(out.decision, D::AcceptLenientCommand);
-        // Low energy, no phrase -> drop.
-        let out = verify_wake_turn(&paths, &audio, phrase, "buka jadwal", &[], &[], 100);
-        assert_eq!(out.decision, D::DropNoSpeech);
-    }
-
-    #[test]
-    fn strict_without_preroll_falls_back_and_never_drops_real_commands() {
-        let paths = temp_paths("nopreroll");
-        let mut audio = AudioConfig::default();
-        audio.wake_verify = "strict".into();
-        audio.wake_verify_model = "base".into();
-        audio.wake_verify_threshold = 0.5;
-        let phrase = "Hei Xyrion";
-        // No pre-roll, no audio at all, phrase not in command -> verification
-        // unavailable, no energy -> drop as no_speech (fan/silence style).
-        let out = verify_wake_turn(&paths, &audio, phrase, "", &[], &[], 0);
-        assert_eq!(out.decision, D::DropNoSpeech);
-        assert!(out.verify_error.is_some());
-        // No pre-roll + command transcript contains the phrase -> accepted.
-        let out = verify_wake_turn(
-            &paths,
-            &audio,
-            phrase,
-            "Hei Xyrion buka jadwal",
-            &[],
-            &[],
-            500,
+        assert_eq!(
+            wake_command_from_transcript("Halo, Hei Xyrion, buka jadwal", phrase).as_deref(),
+            Some("buka jadwal")
         );
-        assert_eq!(out.decision, D::AcceptCommand);
-        // No pre-roll + real speech command but no phrase: model missing in the
-        // temp data dir -> verification error -> safe lenient fallback.
-        let out = verify_wake_turn(&paths, &audio, phrase, "buka jadwal", &[], &[], 500);
-        assert_eq!(out.decision, D::AcceptErrorFallback);
-        assert!(out.verify_error.is_some());
-    }
-
-    #[test]
-    fn strict_with_preroll_but_missing_model_falls_back_safely() {
-        let paths = temp_paths("nomodel");
-        let mut audio = AudioConfig::default();
-        audio.wake_verify = "strict".into();
-        audio.wake_verify_model = "base".into();
-        audio.wake_verify_threshold = 0.5;
-        let phrase = "Hei Xyrion";
-        // 3 s of pre-roll audio + 1 s command audio, but no Whisper model exists
-        // under the temp data dir -> local verification errors.
-        let preroll = vec![0.01f32; 48_000];
-        let command = vec![0.02f32; 16_000];
-        let out = verify_wake_turn(
-            &paths,
-            &audio,
-            phrase,
-            "buka jadwal",
-            &command,
-            &preroll,
-            500,
+        // No wake phrase in the transcript: the wake engine already fired, so
+        // the whole transcript is the command.
+        assert_eq!(
+            wake_command_from_transcript("buka Chrome", phrase).as_deref(),
+            Some("buka Chrome")
         );
-        assert_eq!(out.mode, "strict");
-        assert!(out.verify_error.is_some(), "missing model must be reported");
-        assert_eq!(out.decision, D::AcceptErrorFallback);
-        // Same audio, but the command audio is pure silence (0 speech ms) and
-        // no phrase: still dropped (no hallucination acceptance).
-        let out = verify_wake_turn(
-            &paths,
-            &audio,
-            phrase,
-            "buka jadwal",
-            &command,
-            &preroll,
-            100,
-        );
-        assert_eq!(out.decision, D::DropNoSpeech);
+        // Wake-only / empty: never call the AI.
+        assert_eq!(wake_command_from_transcript("Hei Xyrion", phrase), None);
+        assert_eq!(wake_command_from_transcript("Hei Xyrion!", phrase), None);
+        assert_eq!(wake_command_from_transcript("   ", phrase), None);
     }
 }

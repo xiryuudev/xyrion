@@ -958,7 +958,6 @@ impl eframe::App for App {
                 tray::TrayAction::ResumeWake => {
                     crate::state::with_shared(&self.shared, |s| {
                         s.wake_paused_until = None;
-                        s.wake_custom_suppressed_until = None;
                         s.toast("Wake dilanjutkan".to_string(), false);
                     });
                     ctx.request_repaint();

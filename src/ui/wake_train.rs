@@ -1142,8 +1142,11 @@ fn progress_panel(ui: &mut Ui, ctx: &Ctx, state: &SettingsUi, wt: &WakeTrainStat
                     });
                 });
 
-                // 6 phase chips with done / active / pending state.
-                phase_chips(ui, ctx, phase_index, phase_total, all_phases_done);
+                // 6 phase chips with done / active / pending state (hidden for
+                // quick retrain, which has no recording phases).
+                if wt.phase_total > 0 {
+                    phase_chips(ui, ctx, phase_index, phase_total, all_phases_done);
+                }
 
                 // Big heading:
                 //   positive: REKAM POSITIF 7/40 (live clip = pos_done + 1)
@@ -1257,7 +1260,7 @@ fn progress_panel(ui: &mut Ui, ctx: &Ctx, state: &SettingsUi, wt: &WakeTrainStat
 
                 // Counters: positive clips + negative timer (when known).
                 let show_pos = is_pos || pos_done > 0 || wt.pos_target > 0;
-                let show_neg = is_neg || neg_done_ms > 0 || wt.neg_target_ms > 0 || all_phases_done;
+                let show_neg = is_neg || neg_done_ms > 0 || wt.neg_target_ms > 0;
                 if show_pos || show_neg {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
@@ -1704,7 +1707,28 @@ fn form_panel(ui: &mut Ui, ctx: &Ctx, state: &mut SettingsUi, has_model: bool) {
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
             }
         }
+        if has_model {
+            let quick = widgets::ghost_button(ui, theme, ctx.t("wake_train_quick_retrain"), true);
+            if quick
+                .on_hover_text(ctx.t("wake_train_quick_hint"))
+                .clicked()
+            {
+                let _ = ctx.tx.send(BackendMsg::WakeTrainQuick);
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
+        }
     });
+    if has_model {
+        ui.add(
+            Label::new(
+                RichText::new(ctx.t("wake_train_quick_hint"))
+                    .size(10.5)
+                    .color(theme.faint),
+            )
+            .wrap_mode(TextWrapMode::Wrap)
+            .selectable(false),
+        );
+    }
     ui.add_space(4.0);
 
     // Short numbered guide (inside a lightly inset block).
@@ -1928,6 +1952,8 @@ mod tests {
         "wake_train_pos_instruction",
         "wake_train_pos_instruction_far",
         "wake_train_progress_title",
+        "wake_train_quick_hint",
+        "wake_train_quick_retrain",
         "wake_train_retrain",
         "wake_train_seconds",
         "wake_train_stage_cancelled",

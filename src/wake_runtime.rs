@@ -114,22 +114,16 @@ fn opt_num(v: Option<f64>) -> String {
 /// `xyrion wake status` — model/metrics/gate/bank/state/log summary.
 fn status_text(shared: &Shared, paths: &AppPaths) -> Result<String, String> {
     let mut out: Vec<String> = Vec::new();
-    let (enabled, engine, verify, verify_model, state_name, paused_left, suppressed_left) = {
+    let (enabled, engine, state_name, paused_left) = {
         let s = shared.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
         let paused = s
             .wake_paused_until
             .and_then(|t| t.checked_duration_since(now))
             .map(|d| d.as_secs().max(1));
-        let suppressed = s
-            .wake_custom_suppressed_until
-            .and_then(|t| t.checked_duration_since(now))
-            .map(|d| d.as_secs().max(1));
         (
             s.config.audio.wake_enabled,
             s.config.audio.wake_engine.clone(),
-            s.config.audio.wake_verify.clone(),
-            s.config.audio.wake_verify_model.clone(),
             match s.state {
                 crate::state::AssistantState::Idle => "idle",
                 crate::state::AssistantState::Listening => "listening",
@@ -143,34 +137,20 @@ fn status_text(shared: &Shared, paths: &AppPaths) -> Result<String, String> {
                 crate::state::AssistantState::Offline => "offline",
             },
             paused,
-            suppressed,
         )
     };
     out.push(format!(
-        "Wake: {} (engine={}, verifikasi={}, model verifikasi={})",
+        "Wake: {} (engine={})",
         if enabled { "aktif" } else { "nonaktif" },
         if engine.trim().is_empty() {
             "auto"
         } else {
             engine.trim()
         },
-        if verify.trim().is_empty() {
-            "strict"
-        } else {
-            verify.trim()
-        },
-        if verify_model.trim().is_empty() {
-            "base"
-        } else {
-            verify_model.trim()
-        },
     ));
     out.push(format!(
-        "Status: {state_name} · wake dijeda: {} · model pribadi dijeda: {}",
+        "Status: {state_name} · wake dijeda: {}",
         paused_left
-            .map(|s| format!("ya ({s} dtk lagi)"))
-            .unwrap_or_else(|| "tidak".into()),
-        suppressed_left
             .map(|s| format!("ya ({s} dtk lagi)"))
             .unwrap_or_else(|| "tidak".into()),
     ));
@@ -584,8 +564,6 @@ mod tests {
 
     fn shared_with_model(threshold: f32, phrase: &str) -> Shared {
         let mut cfg = Config::default();
-        cfg.audio.wake_verify = "strict".into();
-        cfg.audio.wake_verify_model = "base".into();
         cfg.audio.wake_threshold = threshold;
         cfg.audio.wake_phrase = phrase.to_string();
         new_shared(cfg)
@@ -665,8 +643,6 @@ mod tests {
 
         let text = ipc_command_with_paths("wake", &shared, &tx, &paths).expect("status");
         assert!(text.contains("Wake: aktif"), "{text}");
-        assert!(text.contains("verifikasi=strict"), "{text}");
-        assert!(text.contains("model verifikasi=base"), "{text}");
         assert!(text.contains("Model: ada"), "{text}");
         assert!(
             text.contains("Frasa") || text.contains("frasa \"Hei Xyrion\""),

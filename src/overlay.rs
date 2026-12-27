@@ -795,10 +795,6 @@ pub fn clear_scene(shared: &Shared) -> Result<(), String> {
 /// **only while the microphone is actually recording**. As soon as the
 /// recording ends and the worker enters `Thinking` for STT/verification the
 /// orb follows the real state ("Mikir…"), matching the dashboard.
-fn wake_listening_active(wake_verifying: bool, state: AssistantState) -> bool {
-    wake_verifying && matches!(state, AssistantState::Listening)
-}
-
 fn map_state(state: AssistantState) -> &'static str {
     match state {
         AssistantState::Listening => "listening",
@@ -1090,7 +1086,7 @@ fn set_pin(shared: &Shared, pin: bool) -> Result<(), String> {
 /// v0.18: the orb overlay is always active alongside the dashboard (compact
 /// mode removed); returns `true` when the overlay is unavailable.
 pub fn sync_orb(shared: &Shared) -> bool {
-    let (overlay_enabled, orb_enabled, auto_hide, pinned, orb_visible, state, wake_verifying) = {
+    let (overlay_enabled, orb_enabled, auto_hide, pinned, orb_visible, state) = {
         let s = shared.lock().unwrap_or_else(|p| p.into_inner());
         (
             s.config.overlay.enabled,
@@ -1099,7 +1095,6 @@ pub fn sync_orb(shared: &Shared) -> bool {
             s.config.ui.orb_pin,
             s.overlay.orb_visible,
             s.state,
-            s.wake_verifying,
         )
     };
     if !overlay_enabled || !orb_enabled {
@@ -1142,23 +1137,12 @@ pub fn sync_orb(shared: &Shared) -> bool {
             return true;
         }
     }
-    // Wake feedback (v0.11): as soon as a wake-origin turn starts, show the
-    // orb in "listening" even while the phrase is still being verified. This
-    // is what tells the user (from the tray) that Xyrion woke up; false
-    // triggers are hidden by the worker right after verification rejects.
-    let wake_listening = wake_listening_active(wake_verifying, state);
-    let real_active = is_active_state(state) && !wake_listening;
+    let real_active = is_active_state(state);
     // Keep the "acting" choreography (glide/tether/arrival) alive for its hold
     // window instead of snapping the orb back to idle on the next frame.
-    let acting = !real_active && !wake_listening && is_acting();
-    let mapped = if wake_listening {
-        "listening"
-    } else if acting {
-        "acting"
-    } else {
-        map_state(state)
-    };
-    let active = real_active || wake_listening || acting;
+    let acting = !real_active && is_acting();
+    let mapped = if acting { "acting" } else { map_state(state) };
+    let active = real_active || acting;
     if active {
         touch_active();
         if !orb_visible {
@@ -1587,27 +1571,5 @@ mod tests {
     #[test]
     fn resolve_local_path_rejects_missing() {
         assert!(resolve_local_path("/tmp/xyrion-tidak-ada-xyz.png", "").is_err());
-    }
-}
-
-#[cfg(test)]
-mod wake_orb_tests {
-    use super::*;
-
-    #[test]
-    fn wake_listening_only_while_recording() {
-        // While the mic is recording, the orb shows "Mendengarkan…".
-        assert!(wake_listening_active(true, AssistantState::Listening));
-        // Recording ended -> STT/verification -> the orb must follow the real
-        // state ("Mikir…"), not stay on "Mendengarkan…".
-        assert!(!wake_listening_active(true, AssistantState::Thinking));
-        assert!(!wake_listening_active(true, AssistantState::Executing));
-        // Not a wake-origin turn: normal states map normally.
-        assert!(!wake_listening_active(false, AssistantState::Listening));
-        assert!(!wake_listening_active(false, AssistantState::Thinking));
-        // Idle/Speaking/Error are never shown as wake-listening.
-        assert!(!wake_listening_active(true, AssistantState::Idle));
-        assert!(!wake_listening_active(true, AssistantState::Speaking));
-        assert!(!wake_listening_active(true, AssistantState::Error));
     }
 }

@@ -203,7 +203,9 @@ impl Worker {
         let typed_image: Option<(String, Vec<u8>, String)> = match typed {
             Some(_) if self.config().screen.auto_context => {
                 let cfg = self.config();
-                let ctx = crate::backend::screen_context::capture_for_live_turn(&self.shared, &cfg);
+                let ctx = self.take_wake_screenshot().unwrap_or_else(|| {
+                    crate::backend::screen_context::capture_for_live_turn(&self.shared, &cfg)
+                });
                 match ctx.image_bytes() {
                     Some((mime, bytes)) => {
                         self.live_shot_sent.store(true, Ordering::SeqCst);

@@ -96,7 +96,12 @@ impl ScreenContext {
 /// never leaves the temporary PNG behind. The caller decides whether to use
 /// the result; capture failures are reported in [`ScreenContext::error`].
 pub fn capture_for_turn(shared: &Shared, cfg: &Config) -> ScreenContext {
-    capture_for_turn_inner(shared, cfg, None)
+    capture_for_turn_inner(shared, cfg, None, true)
+}
+
+/// Like [`capture_for_turn`] but leaves the orb overlay visible in the shot.
+pub fn capture_for_turn_no_hide(shared: &Shared, cfg: &Config) -> ScreenContext {
+    capture_for_turn_inner(shared, cfg, None, false)
 }
 
 /// Like [`capture_for_turn`] but always encodes an image, regardless of the
@@ -104,13 +109,20 @@ pub fn capture_for_turn(shared: &Shared, cfg: &Config) -> ScreenContext {
 /// multimodal natively; the HTTP profile's vision flag must not silently
 /// downgrade Live turns to OCR text.
 pub fn capture_for_live_turn(shared: &Shared, cfg: &Config) -> ScreenContext {
-    capture_for_turn_inner(shared, cfg, Some(true))
+    capture_for_turn_inner(shared, cfg, Some(true), true)
+}
+
+/// Like [`capture_for_live_turn`] but leaves the orb overlay visible in the
+/// shot. Used by the wake-trigger prefetch so the orb does not flicker.
+pub fn capture_for_live_turn_no_hide(shared: &Shared, cfg: &Config) -> ScreenContext {
+    capture_for_turn_inner(shared, cfg, Some(true), false)
 }
 
 fn capture_for_turn_inner(
     shared: &Shared,
     cfg: &Config,
     force_vision: Option<bool>,
+    hide_overlay: bool,
 ) -> ScreenContext {
     let t0 = Instant::now();
     let mut ctx = ScreenContext::default();
@@ -161,7 +173,11 @@ fn capture_for_turn_inner(
     let captured = layar::capture_with(
         &path,
         false,
-        Some(cfg.screen.hide_overlay_ms.clamp(150, 1500)),
+        if hide_overlay {
+            Some(cfg.screen.hide_overlay_ms.clamp(150, 1500))
+        } else {
+            None
+        },
         cfg.screen.include_pointer,
     );
     if let Err(e) = captured {

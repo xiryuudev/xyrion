@@ -123,6 +123,14 @@ impl Config {
                 eprintln!("xyrion: gagal menyimpan migrasi v0.18 (tema/start_hidden): {e}");
             }
         }
+        // v0.19: wake verification was removed. Old configs still carry
+        // `wake_verify*` keys; saving once drops them (serde ignores unknown
+        // keys on load, so this is backward-compatible and non-destructive).
+        if raw.contains("wake_verify") {
+            if let Err(e) = self.save(paths) {
+                eprintln!("xyrion: gagal menyimpan migrasi v0.19 (hapus wake_verify): {e}");
+            }
+        }
     }
 
     pub fn save(&self, paths: &AppPaths) -> Result<(), String> {
@@ -534,13 +542,6 @@ pub struct AudioConfig {
     /// `<data>/models/kws`.
     pub wake_kws_model_dir: String,
     pub barge_in: bool,
-    /// Post-wake STT verification of the pre-roll + command: "strict"
-    /// (default), "lenient", or "off".
-    pub wake_verify: String,
-    /// Whisper model for verification: "base" (default), "tiny", or "small".
-    pub wake_verify_model: String,
-    /// Minimum wake-phrase fuzzy score to accept a verified command (0–1).
-    pub wake_verify_threshold: f32,
     /// High-confidence bypass margin: score >= threshold + margin skips the
     /// energy gate when gate_policy.mode == "high_conf_bypass".
     pub wake_bypass_margin: f32,
@@ -572,9 +573,6 @@ impl Default for AudioConfig {
             wake_kws_threshold: 0.20,
             wake_kws_model_dir: String::new(),
             barge_in: true,
-            wake_verify: "strict".into(),
-            wake_verify_model: "base".into(),
-            wake_verify_threshold: 0.5,
             wake_bypass_margin: 0.10,
             wake_min_window_rms: 0.012,
             wake_ring_seconds: 15.0,
@@ -605,11 +603,6 @@ pub struct VoiceConfig {
     /// v0.13 Gemini Live streaming STT (`gemini-transcribe-live-1`):
     /// "auto" (default; on when a Gemini key is present), "on", or "off".
     pub stt_live: String,
-    /// v0.13 wake pre-roll verification via cloud: "always" (default; Live
-    /// final or batch Groq/Gemini), "auto" (local first, cloud if slow), or
-    /// "off" (local only). Sending pre-roll audio shares the wake phrase with
-    /// the configured cloud provider.
-    pub wake_verify_cloud: String,
     /// Custom vocabulary for cloud STT (Gemini custom_vocabulary up to 1000
     /// terms; appended to the Groq prompt), e.g. course codes and names.
     pub stt_vocabulary: Vec<String>,
@@ -656,7 +649,6 @@ impl Default for VoiceConfig {
             stt_groq_api_key: String::new(),
             stt_groq_model: "whisper-large-v3".into(),
             stt_live: "auto".into(),
-            wake_verify_cloud: "always".into(),
             stt_vocabulary: Vec::new(),
             stt_model: String::new(),
             stt_language: "auto".into(),
@@ -1382,6 +1374,29 @@ mod tests {
     }
 
     #[test]
+    fn v019_migration_removes_removed_wake_verify_keys() {
+        let root =
+            std::env::temp_dir().join(format!("xyrion-cfg-v019-{}", uuid::Uuid::new_v4().simple()));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            socket_path: root.join("x.sock"),
+        };
+        paths.ensure_dirs().unwrap();
+        let legacy = "[audio]\nwake_phrase = \"Hei Xyrion\"\nwake_verify = \"strict\"\nwake_verify_model = \"base\"\nwake_verify_threshold = 0.5\n[voice]\nwake_verify_cloud = \"always\"\n";
+        fs::write(paths.config_file(), legacy).unwrap();
+        let cfg = Config::ensure(&paths).expect("ensure");
+        assert_eq!(cfg.audio.wake_phrase, "Hei Xyrion");
+        let on_disk = fs::read_to_string(paths.config_file()).unwrap();
+        assert!(
+            !on_disk.contains("wake_verify"),
+            "kunci wake_verify lama harus hilang: {on_disk}"
+        );
+        assert!(on_disk.contains("wake_phrase"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn llm_limit_clamps_allow_high_values_and_keep_defaults() {
         let d = LlmConfig::default();
         assert_eq!(d.max_tool_iterations, DEFAULT_TOOL_ITERATIONS);
@@ -1391,7 +1406,6 @@ mod tests {
         let v = VoiceConfig::default();
         assert_eq!(v.stt_provider, "groq");
         assert_eq!(v.stt_live, "auto");
-        assert_eq!(v.wake_verify_cloud, "always");
         assert_eq!(v.stt_language, "auto");
         assert_eq!(v.stt_gemini_model, "gemini-transcribe-1");
         assert_eq!(v.stt_groq_model, "whisper-large-v3");
