@@ -1138,3 +1138,10 @@ Details:
 - **Screenshot prefetch.** `handle_wake_detected` starts `xyrion-wake-shot` (`capture_for_live_turn_no_hide`) immediately; `take_wake_screenshot` consumes it in `run_live_turn` (typed) or `run_turn_inner` (HTTP fallback). The orb is not hidden for the wake capture; a stale prefetch is discarded for non-wake turns.
 - **Quick retrain.** `BackendMsg::WakeTrainQuick` → `wake_train::start_quick_retrain`: latest complete `wake-training/<ts>` session + the 80 newest hard-negative clips (`--hard-neg-limit 80`) + all near-miss bank clips, synthetic negatives off, saved model phrase. `ModelBackup` copies `model.json`/`metrics.json` before training and restores them on any failure/cancel; success commits. UI adds a secondary "Retrain cepat dari klip terbaru" button and hides phase chips when `phase_total == 0`.
 - **New chat.** `handle_new_session` sets `self.live = None`, clears `live_turn_tools`, `voice_interim`, and `assistant_interim`, so the next turn seeds Live from the empty new session instead of the previous conversation.
+
+## 21. v0.20 — Live reliability fixes
+
+- `LiveEvent::ToolCancelled` no longer sets the worker cancel flag. Previously a server `toolCallCancellation` aborted the Live turn (`dibatalkan`), fell back to the HTTP profile, and could leave the UI on "Thinking" after the tool had already run. The turn now continues; the toast is informational only.
+- `PcmStreamPlayer::finish` now waits until the queued audio has had its real-time duration (`first_push_at` + `audio_secs` + drain grace), not merely until the audio callback consumed the samples into the device buffer. Fixes intermittent Live speech truncation (<0.5 s) when the device buffer is large.
+- Live prompt: after `bash`/`baca_file` creates or finds a file the user asked to display, the model must call `tampilkan`/`overlay` next; it must not end with raw bash output or claim "sudah ditampilkan" without a successful display tool call.
+- Tests: `live_tool_cancellation_does_not_abort_the_turn` (mock WebSocket), `drain_waits_for_real_time_playback_not_just_callback_consumption`, prompt rule assertion.

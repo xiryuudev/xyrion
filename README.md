@@ -12,6 +12,8 @@ Xyrion is a native Rust desktop app: a floating hologram orb that listens with s
 > **v0.10 (wave 1) adds:** Wake Word 2.0 (3-distance training, real & synthetic negatives, hard-negative bank, strict STT verification, auto-saved false triggers, gate policy, health card), **Overlay 2.0 + floating orb overlay** (default `window_mode = "orb"`, interactive image/gallery/pointer/highlight/draw/text/HUD, AI-cursor orb with bubble/menu/drag/tether/card-pull animations, `layar`/`overlay` tools, `tampilkan` routing), and quick wins: `xyrion doctor`, secret redaction, backup/restore, disk guard, hotkeys/tray/panic, native Inbox tool + CLI.
 >
 > **v0.19 adds:** wake turns skip post-wake verification and send the Live STT final straight to the AI (wake phrase stripped, wake-only ignored, batch STT only as failure fallback); screenshot prefetch starts at the wake trigger without hiding the orb; **Retrain cepat dari klip terbaru** retrains from the latest session + the 80 newest hard-negative clips + all near-miss clips without the 4-stage recording (old model restored on failure); new chat drops the warm Live session so old conversation context cannot leak.
+>
+> **v0.20 fixes Live reliability:** a server `toolCallCancellation` no longer aborts the whole Live turn and drops into a stuck HTTP fallback; Live audio playback waits for the queued audio's real-time duration before finishing (no more intermittent <0.5 s truncation); the Live prompt now requires `tampilkan`/`overlay` after bash creates/finds a file the user asked to show, and forbids claiming "sudah ditampilkan" without a successful display tool call.
 
 ---
 

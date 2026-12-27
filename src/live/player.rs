@@ -44,6 +44,10 @@ pub struct PcmStreamPlayer {
     volume: f32,
     /// Frames appended so far, used to estimate how long `finish` should wait.
     appended_frames: Arc<AtomicUsize>,
+    /// When the first samples were queued; `finish` must not return before the
+    /// queued audio has had time to play, even if the callback already consumed
+    /// it into a large device buffer.
+    first_push_at: Option<Instant>,
     stopped: bool,
 }
 
@@ -107,6 +111,7 @@ impl PcmStreamPlayer {
             source_rate,
             volume,
             appended_frames,
+            first_push_at: None,
             stopped: false,
         })
     }
@@ -135,6 +140,9 @@ impl PcmStreamPlayer {
         guard.samples.extend_from_slice(&resampled);
         self.appended_frames
             .fetch_add(resampled.len(), Ordering::Relaxed);
+        if self.first_push_at.is_none() {
+            self.first_push_at = Some(Instant::now());
+        }
         Ok(())
     }
 
@@ -175,13 +183,19 @@ impl PcmStreamPlayer {
             .saturating_add(Duration::from_secs(2))
             .clamp(MIN_FINISH_WAIT, MAX_FINISH_WAIT);
         let started = Instant::now();
+        let play_started = self.first_push_at.unwrap_or(started);
+        let required_play = Duration::from_secs_f64(audio_secs).saturating_add(DRAIN_GRACE);
         let mut drained_at: Option<Instant> = None;
         while started.elapsed() < wait {
             let (pos, total) = {
                 let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 (guard.pos, guard.samples.len())
             };
-            if pos >= total {
+            // `pos >= total` only means the callback consumed the samples into
+            // the device buffer; it may still be playing. Wait for the queued
+            // audio's real-time duration plus a short drain grace so the tail
+            // is not cut off (intermittent <0.5 s truncation bug).
+            if drain_ready(pos, total, play_started.elapsed(), required_play) {
                 if drained_at.is_none() {
                     drained_at = Some(Instant::now());
                 }
@@ -284,6 +298,12 @@ fn resample_audio(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
         out.push(a + (b - a) * frac);
     }
     out
+}
+
+/// True when the callback has consumed every queued sample AND the queued
+/// audio has had its real-time duration to play out (plus drain grace).
+fn drain_ready(pos: usize, total: usize, play_elapsed: Duration, required: Duration) -> bool {
+    pos >= total && play_elapsed >= required
 }
 
 fn build_stream(
@@ -412,6 +432,17 @@ mod tests {
         assert_eq!(normalize_volume(2.0), 1.0);
         assert_eq!(normalize_volume(-1.0), 0.0);
         assert_eq!(normalize_volume(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn drain_waits_for_real_time_playback_not_just_callback_consumption() {
+        let required = Duration::from_millis(1550);
+        // Callback already consumed all samples into a large device buffer:
+        // must still wait until the audio has had time to play.
+        assert!(!drain_ready(100, 100, Duration::from_millis(200), required));
+        assert!(drain_ready(100, 100, required, required));
+        // Callback has not consumed everything yet: never ready.
+        assert!(!drain_ready(50, 100, Duration::from_secs(5), required));
     }
 
     #[test]

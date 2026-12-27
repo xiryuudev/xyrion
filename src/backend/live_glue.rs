@@ -354,7 +354,11 @@ impl Worker {
                     }
                 }
                 LiveEvent::ToolCancelled(ids) => {
-                    self.cancel.store(true, Ordering::SeqCst);
+                    // The server cancelled a tool call (e.g. the model withdrew
+                    // it or the user interrupted). Do NOT set the turn cancel
+                    // flag: that aborted the whole Live turn, dropped into the
+                    // HTTP fallback, and left the UI stuck on "Thinking" after
+                    // the tool had already run. Let the Live turn continue.
                     // Hoisted out of the closure: never translate while holding
                     // the shared-state lock (see overlay::t_global).
                     let label = crate::overlay::t_global("toast_live_tool_cancelled");

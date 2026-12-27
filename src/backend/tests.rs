@@ -5147,6 +5147,60 @@ fn live_voice_turn_streams_audio_and_returns_the_transcript() {
     let _ = fs::remove_dir_all(root);
 }
 
+#[test]
+fn live_tool_cancellation_does_not_abort_the_turn() {
+    use std::net::TcpListener;
+
+    let _guard = crate::live::engine::LIVE_WS_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let port = listener.local_addr().expect("addr").port();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        let mut ws = tungstenite::accept(stream).expect("handshake");
+        let setup = voice_mock_read(&mut ws);
+        assert!(setup.get("setup").is_some());
+        ws.send(tungstenite::Message::Text(r#"{"setupComplete":{}}"#.into()))
+            .expect("setupComplete");
+        let frame = voice_mock_read(&mut ws);
+        assert!(
+            frame.get("clientContent").is_some(),
+            "typed turn frame: {frame}"
+        );
+        // Server cancels a pending tool call, then still answers the turn.
+        ws.send(tungstenite::Message::Text(
+            r#"{"toolCallCancellation":{"ids":["c1"]}}"#.into(),
+        ))
+        .expect("toolCallCancellation");
+        ws.send(tungstenite::Message::Text(
+            r#"{"serverContent":{"outputTranscription":{"text":"Baik, lanjut."}}}"#.into(),
+        ))
+        .expect("transcript");
+        ws.send(tungstenite::Message::Text(
+            r#"{"serverContent":{"turnComplete":true}}"#.into(),
+        ))
+        .expect("turnComplete");
+        for _ in 0..100 {
+            if ws.read().is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut cfg = live_voice_cfg();
+    cfg.screen.auto_context = false;
+    let (mut worker, _shared, root) = live_worker(cfg, "live-tool-cancel");
+    std::env::set_var("XYRION_LIVE_WS_URL", format!("ws://127.0.0.1:{port}"));
+    let result = worker.run_live_turn(&[], Some("buka chrome"));
+    std::env::remove_var("XYRION_LIVE_WS_URL");
+    let result = result.expect("toolCallCancellation tidak boleh membatalkan turn");
+    assert_eq!(result.text, "Baik, lanjut.");
+    drop(worker);
+    let _ = server.join();
+    let _ = fs::remove_dir_all(root);
+}
+
 // ── v0.18: session history handlers ─────────────────────────────────────────
 //
 // Offline: the session handlers only touch SQLite + shared state (no HTTP,
