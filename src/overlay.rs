@@ -162,19 +162,21 @@ fn data_dir() -> PathBuf {
     AppPaths::discover().data_dir
 }
 
-fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn copy_dir_all_changed(src: &Path, dst: &Path) -> std::io::Result<bool> {
     std::fs::create_dir_all(dst)?;
+    let mut changed = false;
     for ent in std::fs::read_dir(src)? {
         let ent = ent?;
         let p = ent.path();
         let out = dst.join(ent.file_name());
         if p.is_dir() {
-            copy_dir_all(&p, &out)?;
+            changed |= copy_dir_all_changed(&p, &out)?;
         } else {
-            std::fs::copy(&p, &out)?;
+            let bytes = std::fs::read(&p)?;
+            changed |= write_if_changed(&out, &bytes)?;
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// QML assets embedded in the binary. The release tarball only ships the
@@ -252,80 +254,91 @@ const EMBEDDED_QML_BYTES: &[(&str, &[u8])] = &[(
     include_bytes!("../overlay/components/orb.frag.qsb"),
 )];
 
-fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     if std::fs::read(path).map(|cur| cur == bytes).unwrap_or(false) {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, bytes)
+    std::fs::write(path, bytes)?;
+    Ok(true)
 }
 
 /// Write the compiled-in overlay QML (and shader) to `<data>/tools/overlay`,
 /// updating files whose content changed. Used by installed binaries whose
 /// `CARGO_MANIFEST_DIR` checkout no longer exists.
-fn materialize_embedded_qml() -> Option<PathBuf> {
+fn materialize_embedded_qml() -> (Option<PathBuf>, bool) {
     let data = data_dir().join("tools/overlay");
+    let mut changed = false;
     for (rel, content) in EMBEDDED_QML {
-        if let Err(e) = write_if_changed(&data.join(rel), content.as_bytes()) {
-            log_line(&format!("materialize embedded overlay {rel} gagal: {e}"));
+        match write_if_changed(&data.join(rel), content.as_bytes()) {
+            Ok(c) => changed |= c,
+            Err(e) => log_line(&format!("materialize embedded overlay {rel} gagal: {e}")),
         }
     }
     for (rel, bytes) in EMBEDDED_QML_BYTES {
-        if let Err(e) = write_if_changed(&data.join(rel), bytes) {
-            log_line(&format!("materialize embedded overlay {rel} gagal: {e}"));
+        match write_if_changed(&data.join(rel), bytes) {
+            Ok(c) => changed |= c,
+            Err(e) => log_line(&format!("materialize embedded overlay {rel} gagal: {e}")),
         }
     }
-    if data.join("shell.qml").exists() {
+    let dir = if data.join("shell.qml").exists() {
         Some(data)
     } else {
         None
-    }
+    };
+    (dir, changed)
 }
 
 /// Prefer the checkout's `overlay/` tree during development; otherwise write
 /// the embedded overlay assets into `<data>/tools/overlay` so installed builds
-/// ship the same QML as the source (QML + compiled `orb.frag.qsb`).
-fn materialize_repo_qml() -> Option<PathBuf> {
+/// ship the same QML as the source (QML + compiled `orb.frag.qsb`). Returns
+/// `(dir, changed)` where `changed` means existing overlay files were updated.
+fn materialize_repo_qml() -> (Option<PathBuf>, bool) {
     let data = data_dir().join("tools/overlay");
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("overlay");
     if src.join("shell.qml").exists() {
-        if let Err(e) = copy_dir_all(&src, &data) {
-            log_line(&format!("materialize overlay gagal: {e}"));
-        } else {
-            return Some(data);
+        match copy_dir_all_changed(&src, &data) {
+            Ok(changed) => return (Some(data), changed),
+            Err(e) => log_line(&format!("materialize overlay gagal: {e}")),
         }
     }
-    if let Some(data) = materialize_embedded_qml() {
-        return Some(data);
+    let (embedded, changed) = materialize_embedded_qml();
+    if embedded.is_some() {
+        return (embedded, changed);
     }
-    if data.join("shell.qml").exists() {
+    let dir = if data.join("shell.qml").exists() {
         Some(data)
     } else {
         None
-    }
+    };
+    (dir, false)
 }
 
 /// Locate the overlay QML directory: `[overlay] qml_dir`, `XYRION_OVERLAY_DIR`,
 /// the repo checkout (materialized into `<data>/tools/overlay`), or the
 /// materialized copy.
 pub fn qml_dir(cfg: &crate::config::OverlayConfig) -> Option<PathBuf> {
+    resolve_qml_dir(cfg).0
+}
+
+/// Resolve the QML dir and report whether materialized files changed. Custom
+/// `[overlay] qml_dir` / `XYRION_OVERLAY_DIR` overrides are user-managed and
+/// never rewritten.
+fn resolve_qml_dir(cfg: &crate::config::OverlayConfig) -> (Option<PathBuf>, bool) {
     if !cfg.qml_dir.trim().is_empty() {
         let p = PathBuf::from(cfg.qml_dir.trim());
         if p.join("shell.qml").exists() {
-            return Some(p);
+            return (Some(p), false);
         }
     }
     if let Ok(env) = std::env::var("XYRION_OVERLAY_DIR") {
         let p = PathBuf::from(env);
         if p.join("shell.qml").exists() {
-            return Some(p);
+            return (Some(p), false);
         }
     }
-    // Development checkout: materialize CARGO_MANIFEST_DIR/overlay into
-    // <data>/tools/overlay (self-contained for installed binaries); fall back
-    // to the materialized copy when the repo checkout is not available.
     materialize_repo_qml()
 }
 
@@ -547,10 +560,47 @@ fn try_existing_connection() -> bool {
     false
 }
 
+/// Ask an overlay process (our child or a leftover process from a previous
+/// app run) to exit and release the socket when materialized QML changed, so
+/// the replacement process loads the new files.
+fn shutdown_overlay_for_qml_update() {
+    if try_existing_connection() {
+        let _ = write_json(&json!({"v": 1, "op": "shutdown"}));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && client().connected.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+    let _ = kill_child();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if UnixStream::connect(socket_path()).is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_file(socket_path());
+}
+
 /// Ensure the overlay process is running and connected. `shared` is used for
 /// config + live state; safe to call from any thread.
 pub fn ensure_started(shared: &Shared) -> Result<(), String> {
     store_shared(shared);
+    let (overlay_cfg, ui_cfg) = {
+        let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+        (s.config.overlay.clone(), s.config.ui.clone())
+    };
+    // Materialize/refresh QML before connecting to a possibly leftover overlay
+    // from a previous app process. If files changed, restart that overlay so
+    // the new QML is actually loaded.
+    let (resolved_dir, qml_changed) = if overlay_cfg.enabled {
+        resolve_qml_dir(&overlay_cfg)
+    } else {
+        (None, false)
+    };
+    if qml_changed {
+        shutdown_overlay_for_qml_update();
+    }
     if try_existing_connection() {
         mark_shared(shared, true, true, None);
         return Ok(());
@@ -560,14 +610,10 @@ pub fn ensure_started(shared: &Shared) -> Result<(), String> {
         mark_shared(shared, true, true, None);
         return Ok(());
     }
-    let (overlay_cfg, ui_cfg) = {
-        let s = shared.lock().unwrap_or_else(|p| p.into_inner());
-        (s.config.overlay.clone(), s.config.ui.clone())
-    };
     if !overlay_cfg.enabled {
         return Err("overlay dinonaktifkan ([overlay] enabled=false)".into());
     }
-    let dir = qml_dir(&overlay_cfg)
+    let dir = resolved_dir
         .ok_or_else(|| format!("direktori QML overlay tidak ditemukan (cari shell.qml di {} atau atur [overlay] qml_dir)", env!("CARGO_MANIFEST_DIR")))?;
     let mut sources = Vec::new();
     qml_sources(&dir, &mut sources);
@@ -1638,6 +1684,20 @@ mod tests {
             got.contains("Live") || got.contains("fallback") || !got.is_empty(),
             "unexpected translation: {got}"
         );
+    }
+
+    #[test]
+    fn write_if_changed_reports_content_changes_only() {
+        let root = std::env::temp_dir().join(format!(
+            "xyrion-overlay-write-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let p = root.join("nested/file.qml");
+        assert!(write_if_changed(&p, b"one").expect("write"));
+        assert!(!write_if_changed(&p, b"one").expect("same"));
+        assert!(write_if_changed(&p, b"two").expect("update"));
+        assert_eq!(std::fs::read(&p).unwrap(), b"two");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
