@@ -6,6 +6,7 @@ pub mod cursor;
 pub mod db;
 pub mod doctor;
 pub mod files;
+pub mod hold_key;
 pub mod i18n;
 pub mod ipc;
 pub mod live;

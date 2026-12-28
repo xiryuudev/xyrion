@@ -542,6 +542,9 @@ pub struct AudioConfig {
     /// `<data>/models/kws`.
     pub wake_kws_model_dir: String,
     pub barge_in: bool,
+    /// Global hold-to-talk key combo (join key names with '+'; empty = off).
+    /// Default `lctrl+lalt`; read at startup by the built-in global listener.
+    pub hold_keys: String,
     /// High-confidence bypass margin: score >= threshold + margin skips the
     /// energy gate when gate_policy.mode == "high_conf_bypass".
     pub wake_bypass_margin: f32,
@@ -573,6 +576,7 @@ impl Default for AudioConfig {
             wake_kws_threshold: 0.20,
             wake_kws_model_dir: String::new(),
             barge_in: true,
+            hold_keys: "lctrl+lalt".into(),
             wake_bypass_margin: 0.10,
             wake_min_window_rms: 0.012,
             wake_ring_seconds: 15.0,

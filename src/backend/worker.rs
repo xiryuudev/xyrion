@@ -106,6 +106,9 @@ impl Worker {
             finish_listening: None,
             wake_train_cancel: Arc::new(AtomicBool::new(false)),
             wake_origin_listening: false,
+            hold_origin_listening: false,
+            hold_release_pending: false,
+            hold_session_active: false,
             wake_screenshot: None,
             pending_images: Vec::new(),
             live: None,
@@ -161,12 +164,17 @@ impl Worker {
                 BackendMsg::Stop => {
                     self.cancel.store(true, Ordering::SeqCst);
                     self.wake_origin_listening = false;
+                    self.hold_origin_listening = false;
+                    self.hold_release_pending = false;
+                    self.pending.retain(|m| !matches!(m, BackendMsg::HoldStart));
                     crate::voice::clear_pending_wake(&self.paths);
                     self.mark_stopped();
                 }
                 BackendMsg::Shutdown => {
                     self.cancel.store(true, Ordering::SeqCst);
                     self.wake_origin_listening = false;
+                    self.hold_origin_listening = false;
+                    self.hold_release_pending = false;
                     crate::voice::clear_pending_wake(&self.paths);
                     self.shutdown = true;
                 }
@@ -186,8 +194,30 @@ impl Worker {
                         flag.store(true, Ordering::SeqCst);
                     }
                 }
+                BackendMsg::HoldStart if self.finish_listening.is_some() => {
+                    // Already recording (normal/wake/hold): ignore a new hold press.
+                }
+                BackendMsg::HoldEnd => {
+                    if self.hold_session_active {
+                        if let Some(flag) = &self.finish_listening {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                    } else if self
+                        .pending
+                        .iter()
+                        .any(|m| matches!(m, BackendMsg::HoldStart))
+                    {
+                        // Held + released while a barge-in HoldStart is queued:
+                        // let the queued start finish immediately.
+                        self.hold_release_pending = true;
+                    }
+                }
                 BackendMsg::WakeTrainCancel => self.handle_wake_train_cancel(),
-                BackendMsg::StartListening | BackendMsg::UserText { .. } if barge_in => {
+                BackendMsg::StartListening
+                | BackendMsg::HoldStart
+                | BackendMsg::UserText { .. }
+                    if barge_in =>
+                {
                     // Barge-in: cut the current TTS and handle the new input next.
                     self.cancel.store(true, Ordering::SeqCst);
                     self.pending.push_back(msg);
@@ -621,14 +651,23 @@ impl Worker {
             }
             BackendMsg::StartListening => {
                 self.wake_origin_listening = false;
+                self.hold_origin_listening = false;
+                self.handle_start_listening();
+            }
+            BackendMsg::HoldStart => {
+                self.wake_origin_listening = false;
+                self.hold_origin_listening = true;
                 self.handle_start_listening();
             }
             // Normally consumed by `pump_control` while a recording thread is active.
             // If it arrives while idle it is simply a no-op.
-            BackendMsg::FinishListening => {}
+            BackendMsg::FinishListening | BackendMsg::HoldEnd => {}
             BackendMsg::Stop => {
                 self.cancel.store(true, Ordering::SeqCst);
                 self.wake_origin_listening = false;
+                self.hold_origin_listening = false;
+                self.hold_release_pending = false;
+                self.pending.retain(|m| !matches!(m, BackendMsg::HoldStart));
                 crate::voice::clear_pending_wake(&self.paths);
                 self.mark_stopped();
             }
@@ -1289,9 +1328,9 @@ impl Worker {
     pub(crate) fn take_wake_screenshot(
         &mut self,
     ) -> Option<crate::backend::screen_context::ScreenContext> {
-        // Only a wake-origin turn may consume the wake-trigger prefetch; a
+        // Only a wake- or hold-origin turn may consume the trigger prefetch; a
         // stale prefetch must never leak into a later typed/PTT turn.
-        if self.turn_kind != "wake" {
+        if !matches!(self.turn_kind, "wake" | "hold") {
             self.wake_screenshot = None;
             return None;
         }
@@ -1678,9 +1717,12 @@ impl Worker {
 
     fn handle_start_listening(&mut self) {
         let from_wake = self.wake_origin_listening;
+        let hold = self.hold_origin_listening;
         // Reset immediately: every exit path (accept/reject/cancel/stop/error)
         // must leave the next turn as a normal non-wake turn.
         self.wake_origin_listening = false;
+        self.hold_origin_listening = false;
+        let hold_release_pending = std::mem::take(&mut self.hold_release_pending);
         // Consume the pre-roll the wake listener wrote BEFORE sending
         // WakeDetected (removes pre.wav + pre.json so nothing leaks).
         let pending_wake = if from_wake {
@@ -1690,6 +1732,7 @@ impl Worker {
         };
         let training = crate::state::with_shared(&self.shared, |s| s.wake_train.active);
         if training {
+            self.hold_release_pending = false;
             crate::state::with_shared(&self.shared, |s| {
                 s.toast(
                     "Pelatihan wake sedang berjalan — tunggu selesai atau batalkan dulu.",
@@ -1705,6 +1748,11 @@ impl Worker {
         // "open dashboard" paths (tray, orb bubble/menu, IPC `dashboard`,
         // scheduled chat delivery) bump `window_show_request`.
         let cfg = self.config();
+        if hold {
+            // Start the turn-start screenshot as soon as the hold combo fires,
+            // so it is ready by the time the user releases the keys.
+            self.start_wake_screenshot_prefetch();
+        }
         crate::state::with_shared(&self.shared, |s| {
             s.voice_interim.clear();
             s.set_state(AssistantState::Listening, "Mendengarkan...");
@@ -1730,8 +1778,9 @@ impl Worker {
             .map(|v| !v.is_empty() && v != "0")
             .unwrap_or(false);
         let voice_t0 = std::time::Instant::now();
-        let finish = Arc::new(AtomicBool::new(false));
+        let finish = Arc::new(AtomicBool::new(hold && hold_release_pending));
         self.finish_listening = Some(finish.clone());
+        self.hold_session_active = hold;
         let (tx, rx) = mpsc::channel();
         let shared = self.shared.clone();
         let paths = self.paths.clone();
@@ -1741,12 +1790,12 @@ impl Worker {
         // 16 kHz mono chunks into the engine; the captured samples are still
         // returned so the batch-STT fallback can run if Live fails.
         //
-        // Wake-origin turns are the exception: the v0.13 wake verification
-        // (phrase must be present in the pre-roll + command transcript) stays
-        // in front of the model so a false KWS trigger never reaches the Live
-        // brain. Once verified, `handle_user_text` sends the command as a Live
-        // text turn, whose answer is still native audio.
-        let live_voice = self.live_brain_enabled() && !from_wake;
+        // Wake and hold-to-talk turns use the dedicated Live STT stream
+        // instead: the wake turn has no pre-roll/command split, and a hold
+        // turn must not be ended early by the conversational Live server's own
+        // 800 ms VAD during a mid-speech pause. Their final transcript goes to
+        // the AI as a text turn (which still answers with native audio).
+        let live_voice = self.live_brain_enabled() && !from_wake && !hold;
         let live_cmd = if live_voice {
             match self.begin_live_voice_turn() {
                 Ok(()) => self.live.as_ref().map(|h| h.command_sender()),
@@ -1778,12 +1827,14 @@ impl Worker {
                         &audio,
                         finish,
                         &preroll_for_live,
+                        hold,
                     )
                 };
                 let _ = tx.send(r);
             });
         if spawned.is_err() {
             self.finish_listening = None;
+            self.hold_session_active = false;
             self.voice_failure("Rekam gagal", "gagal membuat thread perekaman");
             return;
         }
@@ -1793,6 +1844,7 @@ impl Worker {
         }
         let record_ms = voice_t0.elapsed().as_millis() as u64;
         self.finish_listening = None;
+        self.hold_session_active = false;
         if voice_debug {
             eprintln!(
                 "xyrion voice: recording took {}ms (ok={})",
@@ -1841,6 +1893,7 @@ impl Worker {
         let duration = samples.len() as f32 / 16_000.0;
         let short_command = samples.is_empty() || duration < 0.15;
         if short_command && !from_wake {
+            self.wake_screenshot = None;
             // A Live voice turn was opened before recording: close it cleanly so
             // any noise the server's own VAD saw cannot turn into a spoken reply.
             if live_voice && self.live.is_some() {
@@ -2129,7 +2182,13 @@ teks: {}",
             );
         });
         // 3) treat as a normal user text turn (+ speak).
-        self.turn_kind = if from_wake { "wake" } else { "voice" };
+        self.turn_kind = if from_wake {
+            "wake"
+        } else if hold {
+            "hold"
+        } else {
+            "voice"
+        };
         self.handle_user_text(&text, true);
     }
 
@@ -2414,7 +2473,7 @@ teks: {}",
         let turn_id = crate::turn_log::next_turn_id();
         let started = std::time::Instant::now();
         let wake_origin = self.wake_origin_listening;
-        let turn_kind = std::mem::replace(&mut self.turn_kind, "user");
+        let turn_kind = self.turn_kind;
         if !background {
             crate::state::with_shared(&self.shared, |s| {
                 s.thinking.text.clear();
@@ -2423,6 +2482,10 @@ teks: {}",
             });
         }
         let result = self.run_turn_inner(user_text, mode);
+        // Keep the trigger kind (`wake` / `hold`) visible inside run_turn_inner
+        // so the prefetched screenshot is used by the HTTP fallback too; reset
+        // afterwards like the previous mem::replace did.
+        self.turn_kind = "user";
         if !background {
             crate::state::with_shared(&self.shared, |s| s.thinking.active = false);
         }

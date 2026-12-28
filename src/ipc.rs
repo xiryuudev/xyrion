@@ -140,6 +140,14 @@ fn dispatch(line: &str, shared: &Shared, tx: &BackendTx) -> Result<String, Strin
         let _ = tx.send(BackendMsg::StartListening);
         return Ok("listening".into());
     }
+    if line == "hold-start" {
+        let _ = tx.send(BackendMsg::HoldStart);
+        return Ok("listening".into());
+    }
+    if line == "hold-end" {
+        let _ = tx.send(BackendMsg::HoldEnd);
+        return Ok("finishing".into());
+    }
     if line == "toggle" {
         use crate::state::AssistantState;
         let state = {

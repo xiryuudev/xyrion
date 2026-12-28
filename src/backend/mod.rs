@@ -197,6 +197,13 @@ pub(crate) struct Worker {
     /// event (not Mic/`xyrion trigger`). Wake turns strip the wake phrase from
     /// the transcript and ignore wake-only activations.
     pub(crate) wake_origin_listening: bool,
+    /// True while the listening session was started by the global hold-to-talk
+    /// combo: ignore silence timeout, cap at 60 s, end on HoldEnd.
+    pub(crate) hold_origin_listening: bool,
+    /// HoldEnd arrived while a barge-in HoldStart was still queued.
+    pub(crate) hold_release_pending: bool,
+    /// True while the active recording belongs to a hold-to-talk session.
+    pub(crate) hold_session_active: bool,
     /// Screenshot prefetch started at the wake trigger (captured without
     /// hiding the orb) and consumed by the next Live/HTTP turn.
     pub(crate) wake_screenshot:

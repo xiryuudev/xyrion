@@ -44,6 +44,8 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 const TARGET_SAMPLE_RATE: u32 = 16_000;
 /// Give up listening when nobody starts speaking within this window.
 const NO_SPEECH_TIMEOUT_MS: u64 = 10_000;
+/// Hard safety cap for global hold-to-talk (ignores silence; release ends it).
+const HOLD_MAX_RECORD_MS: u64 = 60_000;
 /// Recording poll interval. Short enough for a responsive orb, long enough to keep
 /// CPU and lock traffic negligible.
 const RECORD_POLL_MS: u64 = 30;
@@ -243,7 +245,7 @@ pub fn record_utterance_for_live(
     finish: Arc<AtomicBool>,
     live_tx: mpsc::Sender<Vec<f32>>,
 ) -> Result<Vec<f32>, String> {
-    let result = record_utterance_inner(shared, audio, Some(&finish), Some(live_tx));
+    let result = record_utterance_inner(shared, audio, Some(&finish), Some(live_tx), false);
     set_level(shared, 0.0);
     result
 }
@@ -256,7 +258,7 @@ pub fn record_utterance_until(
 ) -> Result<Vec<f32>, String> {
     // Kept for API symmetry with the other voice entry points; recording needs no paths.
     let _ = paths;
-    let result = record_utterance_inner(shared, audio, Some(&finish), None);
+    let result = record_utterance_inner(shared, audio, Some(&finish), None, false);
     // Always leave the orb at rest, including on errors and cancellation.
     set_level(shared, 0.0);
     result
@@ -348,11 +350,12 @@ pub fn record_utterance_live_until(
     audio: &AudioConfig,
     finish: Arc<AtomicBool>,
     preroll: &[f32],
+    hold: bool,
 ) -> Result<LiveCapture, String> {
     let _ = paths;
     let live_cfg = live_stt_config_for(voice);
     let Some(cfg) = live_cfg else {
-        let samples = record_utterance_inner(shared, audio, Some(&finish), None)?;
+        let samples = record_utterance_inner(shared, audio, Some(&finish), None, hold)?;
         set_level(shared, 0.0);
         return Ok(LiveCapture {
             samples,
@@ -392,7 +395,7 @@ pub fn record_utterance_live_until(
         });
     if spawned.is_err() {
         // Live thread could not start: record without it, batch STT still works.
-        let samples = record_utterance_inner(shared, audio, Some(&finish), None)?;
+        let samples = record_utterance_inner(shared, audio, Some(&finish), None, hold)?;
         set_level(shared, 0.0);
         return Ok(LiveCapture {
             samples,
@@ -401,9 +404,19 @@ pub fn record_utterance_live_until(
         });
     }
 
-    let recorded = record_utterance_inner(shared, audio, Some(&finish), Some(pcm_tx));
+    let recorded = record_utterance_inner(shared, audio, Some(&finish), Some(pcm_tx), hold);
     set_level(shared, 0.0);
     let samples = recorded?;
+    if samples.is_empty() {
+        // No speech (or cancelled): don't wait for a Live final that has no
+        // command to carry; the thread exits when the PCM channel closes.
+        cancel.store(true, Ordering::SeqCst);
+        return Ok(LiveCapture {
+            samples,
+            live: None,
+            live_ms: live_started.elapsed().as_millis() as u64,
+        });
+    }
     // Close the PCM channel so the live thread can finish and finalize.
     // (pcm_tx is moved into the recorder; when it returns, the sender is dropped.)
     let live = match res_rx.recv_timeout(Duration::from_millis(3500)) {
@@ -1032,11 +1045,31 @@ fn tail_chars(text: &str, max: usize) -> String {
 // Recording
 // ===========================================================================
 
+/// Auto-stop decision for one recording poll. Hold-to-talk ignores silence and
+/// the normal max_record_ms / no-speech timeouts; only its 60 s safety cap can
+/// end it before key release.
+fn record_should_stop(
+    hold: bool,
+    has_speech: bool,
+    since_speech_ms: u64,
+    elapsed_ms: u64,
+    silence_ms: u64,
+    max_record_ms: u64,
+) -> bool {
+    if hold {
+        return elapsed_ms >= HOLD_MAX_RECORD_MS;
+    }
+    (has_speech && since_speech_ms >= silence_ms)
+        || elapsed_ms >= max_record_ms
+        || (!has_speech && elapsed_ms >= NO_SPEECH_TIMEOUT_MS)
+}
+
 fn record_utterance_inner(
     shared: &Shared,
     audio: &AudioConfig,
     finish: Option<&AtomicBool>,
     live_tx: Option<mpsc::Sender<Vec<f32>>>,
+    hold: bool,
 ) -> Result<Vec<f32>, String> {
     let host = cpal::default_host();
     let device = select_input_device(&host, &audio.input_device)?;
@@ -1199,13 +1232,14 @@ fn record_utterance_inner(
             break false;
         }
 
-        if has_speech && now.duration_since(last_speech).as_millis() as u64 >= silence_ms {
-            break false;
-        }
-        if elapsed.as_millis() as u64 >= max_record_ms {
-            break false;
-        }
-        if !has_speech && elapsed.as_millis() as u64 >= NO_SPEECH_TIMEOUT_MS {
+        if record_should_stop(
+            hold,
+            has_speech,
+            now.duration_since(last_speech).as_millis() as u64,
+            elapsed.as_millis() as u64,
+            silence_ms,
+            max_record_ms,
+        ) {
             break false;
         }
     };
@@ -5303,6 +5337,20 @@ mod tests {
         assert_eq!(mono, vec![0.5, 0.5, 0.5]);
         assert_eq!(downmix_interleaved(&[0.2, 0.4, 0.6], 2), vec![0.3]); // partial frame dropped
         assert!(downmix_interleaved(&[0.2], 0).is_empty());
+    }
+
+    #[test]
+    fn hold_recording_ignores_silence_and_stops_only_at_safety_cap() {
+        // Normal recording stops after silence_ms once speech happened.
+        assert!(record_should_stop(false, true, 800, 2_000, 800, 15_000));
+        assert!(!record_should_stop(false, true, 100, 2_000, 800, 15_000));
+        // Hold-to-talk ignores mid-speech silence and the 15 s max_record_ms.
+        assert!(!record_should_stop(true, true, 5_000, 2_000, 450, 15_000));
+        assert!(!record_should_stop(true, false, 0, 20_000, 450, 15_000));
+        assert!(!record_should_stop(true, true, 0, 59_000, 450, 15_000));
+        // 60 s safety cap still ends a stuck key.
+        assert!(record_should_stop(true, true, 0, 60_000, 450, 15_000));
+        assert!(record_should_stop(true, false, 0, 60_000, 450, 15_000));
     }
 
     #[test]

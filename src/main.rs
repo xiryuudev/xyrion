@@ -11,6 +11,8 @@ USAGE:
   xyrion                 Launch the desktop app (or open the dashboard if already running)
   xyrion --autostart     Start hidden to tray+orb; no-op if an instance is already running
   xyrion trigger         Tell the running app to start listening (bind this to a hotkey)
+  xyrion hold-start      Hold-to-talk: start listening until hold-end/stop
+  xyrion hold-end        Hold-to-talk: finish recording and send
   xyrion toggle          Start listening when idle, stop when active
   xyrion ask <text>      Send a text request to the running app
   xyrion stop            Stop speaking / cancel the current request + hide orb/overlay
@@ -47,6 +49,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("trigger") => cli_ipc(&paths, "trigger"),
+        Some("hold-start") => cli_ipc(&paths, "hold-start"),
+        Some("hold-end") => cli_ipc(&paths, "hold-end"),
         Some("toggle") => cli_ipc(&paths, "toggle"),
         Some("stop") => cli_ipc(&paths, "stop"),
         Some("orb") => {
@@ -329,6 +333,8 @@ fn run_gui(paths: &AppPaths, autostart: bool) -> ExitCode {
     // Wake-word listener (VAD-gated Whisper tiny). It watches shared.config so
     // toggling wake_enabled in Settings applies immediately.
     xyrion::voice::spawn_wake_listener(shared.clone(), paths.clone(), tx.clone());
+    // Global hold-to-talk hotkey (config `[audio] hold_keys`, default lctrl+lalt).
+    xyrion::hold_key::spawn_listener(shared.clone(), tx.clone());
     // Orb overlay: prewarm the Quickshell process in `window_mode="orb"` so the
     // first summon is fast (no-op in compact/full or when disabled).
     xyrion::overlay::prewarm(&shared);

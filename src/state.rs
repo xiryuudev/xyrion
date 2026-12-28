@@ -639,6 +639,10 @@ pub enum BackendMsg {
         speak: bool,
     },
     StartListening,
+    /// Global hold-to-talk: combo pressed (start listening without silence stop).
+    HoldStart,
+    /// Global hold-to-talk: combo released (finish recording and send).
+    HoldEnd,
     /// End the current recording now (keeping the captured audio) and transcribe/send
     /// it; sent by Enter/Send while the chat is listening.
     FinishListening,

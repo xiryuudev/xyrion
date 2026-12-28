@@ -731,6 +731,20 @@ impl App {
                     });
                     ctx.request_repaint();
                 }
+                "orb_caption_close" => {
+                    // X on the live-transcript bubble cancels listening only;
+                    // other states keep their normal behavior.
+                    let listening = crate::state::with_shared(&self.shared, |s| {
+                        s.state == crate::state::AssistantState::Listening
+                    });
+                    if listening {
+                        crate::state::with_shared(&self.shared, |s| {
+                            s.cancel.store(true, Ordering::SeqCst);
+                        });
+                        let _ = self.tx.send(BackendMsg::Stop);
+                    }
+                    ctx.request_repaint();
+                }
                 "orb_bubble_close" => {
                     crate::state::with_shared(&self.shared, |s| {
                         s.overlay.orb_bubble_open = false;
