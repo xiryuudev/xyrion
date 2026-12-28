@@ -14,6 +14,7 @@
 use crate::config::AppPaths;
 use crate::state::{with_shared, AssistantState, BackendTx, Shared};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -323,23 +324,49 @@ pub fn qml_dir(cfg: &crate::config::OverlayConfig) -> Option<PathBuf> {
     resolve_qml_dir(cfg).0
 }
 
-/// Resolve the QML dir and report whether materialized files changed. Custom
+/// Resolve the QML dir and report `(dir, changed, managed)`. Custom
 /// `[overlay] qml_dir` / `XYRION_OVERLAY_DIR` overrides are user-managed and
-/// never rewritten.
-fn resolve_qml_dir(cfg: &crate::config::OverlayConfig) -> (Option<PathBuf>, bool) {
+/// never rewritten or auto-restarted.
+fn resolve_qml_dir(cfg: &crate::config::OverlayConfig) -> (Option<PathBuf>, bool, bool) {
     if !cfg.qml_dir.trim().is_empty() {
         let p = PathBuf::from(cfg.qml_dir.trim());
         if p.join("shell.qml").exists() {
-            return (Some(p), false);
+            return (Some(p), false, false);
         }
     }
     if let Ok(env) = std::env::var("XYRION_OVERLAY_DIR") {
         let p = PathBuf::from(env);
         if p.join("shell.qml").exists() {
-            return (Some(p), false);
+            return (Some(p), false, false);
         }
     }
-    materialize_repo_qml()
+    let (dir, changed) = materialize_repo_qml();
+    (dir, changed, true)
+}
+
+/// Fingerprint of the compiled-in overlay QML+shader; persisted next to the
+/// materialized files so a new app version restarts a leftover overlay process
+/// even when the files on disk already match (e.g. doctor/materialize ran before).
+fn overlay_fingerprint() -> String {
+    let mut h = Sha256::new();
+    for (rel, content) in EMBEDDED_QML {
+        h.update(rel.as_bytes());
+        h.update([0u8]);
+        h.update(content.as_bytes());
+        h.update([0u8]);
+    }
+    for (rel, bytes) in EMBEDDED_QML_BYTES {
+        h.update(rel.as_bytes());
+        h.update([0u8]);
+        h.update(bytes);
+        h.update([0u8]);
+    }
+    let digest = h.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 fn qml_sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -560,26 +587,46 @@ fn try_existing_connection() -> bool {
     false
 }
 
-/// Ask an overlay process (our child or a leftover process from a previous
-/// app run) to exit and release the socket when materialized QML changed, so
-/// the replacement process loads the new files.
+/// Send one shutdown request to whichever overlay listener accepts a fresh
+/// socket connection. Multiple stale `qs --allow-duplicate` processes can
+/// share the same socket path, so the caller loops until none accepts.
+fn send_overlay_shutdown_once() -> bool {
+    let Ok(mut stream) = UnixStream::connect(socket_path()) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let msg = b"{\"v\":1,\"op\":\"shutdown\"}\n";
+    stream.write_all(msg).is_ok() && stream.flush().is_ok()
+}
+
+/// Ask every overlay process (our child or leftovers from previous app runs)
+/// to exit and release the socket when materialized QML changed, so the
+/// replacement process loads the new files.
 fn shutdown_overlay_for_qml_update() {
-    if try_existing_connection() {
-        let _ = write_json(&json!({"v": 1, "op": "shutdown"}));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && client().connected.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(30));
-        }
-    }
+    // Do not attach the persistent reader here: multiple stale listeners can
+    // share the socket path; raw one-shot connections let us shut each one
+    // down until no listener accepts anymore.
+    client().connected.store(false, Ordering::SeqCst);
+    *client().writer.lock().unwrap_or_else(|p| p.into_inner()) = None;
     let _ = kill_child();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if !send_overlay_shutdown_once() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(180));
+    }
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         if UnixStream::connect(socket_path()).is_err() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let _ = send_overlay_shutdown_once();
+        std::thread::sleep(Duration::from_millis(80));
     }
     let _ = std::fs::remove_file(socket_path());
+    // Let old reader threads observe EOF before a new connection attaches.
+    std::thread::sleep(Duration::from_millis(80));
 }
 
 /// Ensure the overlay process is running and connected. `shared` is used for
@@ -591,14 +638,22 @@ pub fn ensure_started(shared: &Shared) -> Result<(), String> {
         (s.config.overlay.clone(), s.config.ui.clone())
     };
     // Materialize/refresh QML before connecting to a possibly leftover overlay
-    // from a previous app process. If files changed, restart that overlay so
-    // the new QML is actually loaded.
-    let (resolved_dir, qml_changed) = if overlay_cfg.enabled {
+    // from a previous app process. If files changed OR the persisted QML
+    // fingerprint differs from this binary (stale leftover qs even when files
+    // were already materialized), shut down all old listeners so the new QML
+    // is actually loaded.
+    let (resolved_dir, qml_changed, managed_qml) = if overlay_cfg.enabled {
         resolve_qml_dir(&overlay_cfg)
     } else {
-        (None, false)
+        (None, false, false)
     };
-    if qml_changed {
+    let marker_path = data_dir().join("tools/overlay/.fingerprint");
+    let fingerprint = overlay_fingerprint();
+    let marker_matches = !managed_qml
+        || std::fs::read_to_string(&marker_path)
+            .map(|s| s.trim() == fingerprint)
+            .unwrap_or(false);
+    if managed_qml && (qml_changed || !marker_matches) {
         shutdown_overlay_for_qml_update();
     }
     if try_existing_connection() {
@@ -714,6 +769,9 @@ pub fn ensure_started(shared: &Shared) -> Result<(), String> {
     });
     let _ = write_json(&cfg_op);
     mark_shared(shared, true, true, None);
+    if managed_qml {
+        let _ = std::fs::write(&marker_path, format!("{fingerprint}\n"));
+    }
     log_line("overlay siap");
     Ok(())
 }
@@ -1698,6 +1756,15 @@ mod tests {
         assert!(write_if_changed(&p, b"two").expect("update"));
         assert_eq!(std::fs::read(&p).unwrap(), b"two");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overlay_fingerprint_is_stable_and_hex() {
+        let a = overlay_fingerprint();
+        let b = overlay_fingerprint();
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]
