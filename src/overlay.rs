@@ -177,9 +177,116 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Copy the checkout `overlay/` tree into `<data>/tools/overlay` so the
-/// installed binary is self-contained (QML + compiled `orb.frag.qsb`); falls
-/// back to an existing materialized copy when the repo checkout is absent.
+/// QML assets embedded in the binary. The release tarball only ships the
+/// executable, so relying on the checkout's `overlay/` path left installed
+/// builds on a stale materialized copy after every overlay update.
+const EMBEDDED_QML: &[(&str, &str)] = &[
+    ("shell.qml", include_str!("../overlay/shell.qml")),
+    (
+        "theme/Theme.qml",
+        include_str!("../overlay/theme/Theme.qml"),
+    ),
+    (
+        "components/BackdropLayer.qml",
+        include_str!("../overlay/components/BackdropLayer.qml"),
+    ),
+    (
+        "components/ControlsBar.qml",
+        include_str!("../overlay/components/ControlsBar.qml"),
+    ),
+    (
+        "components/DrawLayer.qml",
+        include_str!("../overlay/components/DrawLayer.qml"),
+    ),
+    (
+        "components/GalleryViewer.qml",
+        include_str!("../overlay/components/GalleryViewer.qml"),
+    ),
+    (
+        "components/HighlightLayer.qml",
+        include_str!("../overlay/components/HighlightLayer.qml"),
+    ),
+    (
+        "components/HudLayer.qml",
+        include_str!("../overlay/components/HudLayer.qml"),
+    ),
+    (
+        "components/ImageViewer.qml",
+        include_str!("../overlay/components/ImageViewer.qml"),
+    ),
+    (
+        "components/OrbBubble.qml",
+        include_str!("../overlay/components/OrbBubble.qml"),
+    ),
+    (
+        "components/OrbCaption.qml",
+        include_str!("../overlay/components/OrbCaption.qml"),
+    ),
+    (
+        "components/OrbLayer.qml",
+        include_str!("../overlay/components/OrbLayer.qml"),
+    ),
+    (
+        "components/OrbMenu.qml",
+        include_str!("../overlay/components/OrbMenu.qml"),
+    ),
+    (
+        "components/OrbTether.qml",
+        include_str!("../overlay/components/OrbTether.qml"),
+    ),
+    (
+        "components/OrbVisual.qml",
+        include_str!("../overlay/components/OrbVisual.qml"),
+    ),
+    (
+        "components/PointerLayer.qml",
+        include_str!("../overlay/components/PointerLayer.qml"),
+    ),
+    (
+        "components/TextLayer.qml",
+        include_str!("../overlay/components/TextLayer.qml"),
+    ),
+];
+const EMBEDDED_QML_BYTES: &[(&str, &[u8])] = &[(
+    "components/orb.frag.qsb",
+    include_bytes!("../overlay/components/orb.frag.qsb"),
+)];
+
+fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if std::fs::read(path).map(|cur| cur == bytes).unwrap_or(false) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, bytes)
+}
+
+/// Write the compiled-in overlay QML (and shader) to `<data>/tools/overlay`,
+/// updating files whose content changed. Used by installed binaries whose
+/// `CARGO_MANIFEST_DIR` checkout no longer exists.
+fn materialize_embedded_qml() -> Option<PathBuf> {
+    let data = data_dir().join("tools/overlay");
+    for (rel, content) in EMBEDDED_QML {
+        if let Err(e) = write_if_changed(&data.join(rel), content.as_bytes()) {
+            log_line(&format!("materialize embedded overlay {rel} gagal: {e}"));
+        }
+    }
+    for (rel, bytes) in EMBEDDED_QML_BYTES {
+        if let Err(e) = write_if_changed(&data.join(rel), bytes) {
+            log_line(&format!("materialize embedded overlay {rel} gagal: {e}"));
+        }
+    }
+    if data.join("shell.qml").exists() {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+/// Prefer the checkout's `overlay/` tree during development; otherwise write
+/// the embedded overlay assets into `<data>/tools/overlay` so installed builds
+/// ship the same QML as the source (QML + compiled `orb.frag.qsb`).
 fn materialize_repo_qml() -> Option<PathBuf> {
     let data = data_dir().join("tools/overlay");
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("overlay");
@@ -189,6 +296,9 @@ fn materialize_repo_qml() -> Option<PathBuf> {
         } else {
             return Some(data);
         }
+    }
+    if let Some(data) = materialize_embedded_qml() {
+        return Some(data);
     }
     if data.join("shell.qml").exists() {
         Some(data)
@@ -1528,6 +1638,33 @@ mod tests {
             got.contains("Live") || got.contains("fallback") || !got.is_empty(),
             "unexpected translation: {got}"
         );
+    }
+
+    #[test]
+    fn embedded_overlay_ships_document_zoom_qml_and_shader() {
+        assert_eq!(
+            EMBEDDED_QML
+                .iter()
+                .filter(|(p, _)| p.ends_with(".qml"))
+                .count(),
+            17,
+            "all 17 overlay QML files must be embedded"
+        );
+        let shell = EMBEDDED_QML
+            .iter()
+            .find(|(p, _)| *p == "shell.qml")
+            .map(|(_, c)| *c)
+            .expect("shell.qml embedded");
+        assert!(shell.contains("hasDoc"));
+        let gallery = EMBEDDED_QML
+            .iter()
+            .find(|(p, _)| *p == "components/GalleryViewer.qml")
+            .map(|(_, c)| *c)
+            .expect("GalleryViewer.qml embedded");
+        assert!(gallery.contains("applyZoom") && gallery.contains("docViewport"));
+        assert!(EMBEDDED_QML_BYTES
+            .iter()
+            .any(|(p, b)| *p == "components/orb.frag.qsb" && b.len() > 1000));
     }
 
     #[test]
