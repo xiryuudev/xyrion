@@ -16,7 +16,7 @@ use crate::state::{with_shared, AssistantState, BackendTx, Shared};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -596,7 +596,15 @@ fn send_overlay_shutdown_once() -> bool {
     };
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     let msg = b"{\"v\":1,\"op\":\"shutdown\"}\n";
-    stream.write_all(msg).is_ok() && stream.flush().is_ok()
+    if stream.write_all(msg).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    // Keep the socket open until the reply arrives: dropping immediately can
+    // make the QML socket server discard the request before handling it.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let mut buf = [0u8; 256];
+    let _ = stream.read(&mut buf);
+    true
 }
 
 /// Ask every overlay process (our child or leftovers from previous app runs)
