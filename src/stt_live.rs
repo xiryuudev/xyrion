@@ -3,9 +3,12 @@
 //! v0.13: one WebSocket session per utterance. The recorder opens the session
 //! when listening starts and streams 100 ms PCM chunks while the user speaks;
 //! the server sends `interimInputTranscription` updates during speech and a
-//! finalized `inputTranscription` shortly after `audioStreamEnd`. The final
-//! transcript becomes the authoritative command text; the batch STT path
-//! (Groq/Gemini/local) is the fallback when this module fails or times out.
+//! finalized `inputTranscription` when the speaker pauses or ends the stream.
+//! Finals are committed per speech segment and accumulated (append segments,
+//! do not overwrite earlier pauses); the interim caption keeps earlier
+//! committed segments visible. The accumulated transcript becomes the
+//! authoritative command text; the batch STT path (Groq/Gemini/local) is the
+//! fallback when this module fails or times out.
 //!
 //! Protocol (verified against Google's Live transcription guide and a live
 //! key on this machine):
@@ -348,6 +351,79 @@ fn send_audio(
     send_json(ws, &audio)
 }
 
+/// Join two transcript pieces with a single space unless punctuation/whitespace
+/// already separates them.
+fn join_transcript(a: &str, b: &str) -> String {
+    if a.is_empty() {
+        return b.to_string();
+    }
+    if b.is_empty() {
+        return a.to_string();
+    }
+    if a.chars().last().is_some_and(char::is_whitespace) {
+        return format!("{a}{b}");
+    }
+    if b.chars()
+        .next()
+        .is_some_and(|c| matches!(c, ',' | '.' | '?' | '!' | ';' | ':'))
+    {
+        return format!("{a}{b}");
+    }
+    format!("{a} {b}")
+}
+
+/// Merge one finalized `inputTranscription` segment into the transcript of the
+/// current audio stream. Consecutive finals are normally independent segments
+/// (the speaker paused); also tolerate cumulative finals that repeat the
+/// previous text and exact duplicates.
+fn merge_final_segment(committed: &str, segment: &str) -> String {
+    let a = committed.trim();
+    let b = segment.trim();
+    if b.is_empty() {
+        return a.to_string();
+    }
+    if a.is_empty() {
+        return b.to_string();
+    }
+    let la = a.to_lowercase();
+    let lb = b.to_lowercase();
+    if lb == la {
+        return a.to_string();
+    }
+    // Cumulative final: the new text already contains everything committed.
+    if lb.starts_with(&la) {
+        return b.to_string();
+    }
+    // A trailing repeat of an already committed segment.
+    if la.ends_with(&lb) {
+        return a.to_string();
+    }
+    join_transcript(a, b)
+}
+
+/// Show finalized segments from earlier pauses followed by the current
+/// speculative interim text. If the server sends a cumulative interim that
+/// already contains the committed text, use it as-is instead of duplicating.
+fn compose_interim(committed: &str, interim: &str) -> String {
+    let c = committed.trim();
+    let t = interim.trim();
+    if t.is_empty() {
+        return c.to_string();
+    }
+    if c.is_empty() {
+        return t.to_string();
+    }
+    let lc = c.to_lowercase();
+    let lt = t.to_lowercase();
+    if lt == lc {
+        return c.to_string();
+    }
+    if lt.starts_with(&lc) {
+        return t.to_string();
+    }
+    join_transcript(c, t)
+}
+
 /// Parse one server message. Returns Ok(Some(final)) when a final transcript is
 /// seen, Ok(None) otherwise, Err on a server error.
 fn handle_server_message(
@@ -380,7 +456,16 @@ fn handle_server_message(
         if let Some(t) = interim.get("text").and_then(|t| t.as_str()) {
             let t = t.trim();
             if !t.is_empty() {
-                on_interim(t);
+                // Interim is only the current utterance's speculative text;
+                // prepend finalized segments from earlier pauses so the live
+                // caption does not lose text spoken before a pause.
+                let visible = match final_text.as_deref() {
+                    Some(committed) if !committed.trim().is_empty() => {
+                        compose_interim(committed, t)
+                    }
+                    _ => t.to_string(),
+                };
+                on_interim(&visible);
             }
         }
     }
@@ -391,8 +476,17 @@ fn handle_server_message(
         if let Some(t) = final_part.get("text").and_then(|t| t.as_str()) {
             let t = t.trim();
             if !t.is_empty() {
-                *final_text = Some(t.to_string());
-                return Ok(Some(t.to_string()));
+                // The server finalizes each speech segment when the speaker
+                // pauses/ends a turn (`inputTranscription` is "final" for that
+                // segment, not for the whole audio stream). Accumulate them
+                // instead of overwriting the earlier segment.
+                let merged = match final_text.as_deref() {
+                    Some(prev) => merge_final_segment(prev, t),
+                    None => t.to_string(),
+                };
+                *final_text = Some(merged.clone());
+                on_interim(&merged);
+                return Ok(Some(merged));
             }
         }
     }
@@ -533,8 +627,139 @@ mod tests {
         let final_text =
             transcribe_live(&cfg, &[0.0f32; 1600], rx, &mut cb, &AtomicBool::new(false))
                 .expect("live final");
-        assert_eq!(final_text, "Buka chat.");
-        assert_eq!(interims, vec!["buka".to_string()]);
+        assert_eq!(final_text, "Hei Xyrion Buka chat.");
+        assert_eq!(
+            interims,
+            vec![
+                "buka".to_string(),
+                "Hei Xyrion".to_string(),
+                "Hei Xyrion Buka chat.".to_string(),
+            ]
+        );
+        server.join().unwrap();
+    }
+    #[test]
+    fn transcript_merge_keeps_all_segments_and_handles_cumulative_finals() {
+        assert_eq!(
+            merge_final_segment(
+                "Tampilkan Kalender akademi saya.",
+                "Kalau tidak tahu kalendernya ada di mana, coba cek di Raising."
+            ),
+            "Tampilkan Kalender akademi saya. Kalau tidak tahu kalendernya ada di mana, coba cek di Raising."
+        );
+        // Cumulative final replaces instead of duplicating.
+        assert_eq!(
+            merge_final_segment("Halo dunia", "Halo dunia, apa kabar?"),
+            "Halo dunia, apa kabar?"
+        );
+        // Exact/trailing duplicate is ignored.
+        assert_eq!(
+            merge_final_segment("Halo dunia", "Halo dunia"),
+            "Halo dunia"
+        );
+        assert_eq!(merge_final_segment("Halo dunia", "dunia"), "Halo dunia");
+        // Interim shows committed final(s) plus the current segment.
+        assert_eq!(
+            compose_interim("Tampilkan Kalender akademi saya.", "Kalau tidak tahu"),
+            "Tampilkan Kalender akademi saya. Kalau tidak tahu"
+        );
+        // Cumulative interim containing committed text is not duplicated.
+        assert_eq!(
+            compose_interim(
+                "Tampilkan Kalender akademi saya.",
+                "Tampilkan Kalender akademi saya. Kalau"
+            ),
+            "Tampilkan Kalender akademi saya. Kalau"
+        );
+        // Exact duplicate interim does not duplicate committed text; a new
+        // utterance that happens to start with an earlier word is appended.
+        assert_eq!(compose_interim("Halo dunia", "Halo dunia"), "Halo dunia");
+        assert_eq!(compose_interim("Halo dunia", "Halo"), "Halo dunia Halo");
+    }
+
+    #[test]
+    fn live_accumulates_finals_across_pause_without_dropping_earlier_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let setup = wait_messages(&mut ws, 1).remove(0);
+            assert_eq!(setup["setup"]["model"], "models/gemini-transcribe-live-1");
+            ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()))
+                .unwrap();
+            let _audio = wait_messages(&mut ws, 1).remove(0);
+            // First sentence + pause: interim then final for that segment.
+            ws.send(Message::Text(
+                r#"{"serverContent":{"interimInputTranscription":{"text":"Tampilkan Kalender"}}}"#
+                    .into(),
+            ))
+            .unwrap();
+            ws.send(Message::Text(
+                r#"{"serverContent":{"inputTranscription":{"text":"Tampilkan Kalender akademi saya."}}}"#
+                    .into(),
+            ))
+            .unwrap();
+            // Speaker resumes after the pause; interim is the new segment only.
+            ws.send(Message::Text(
+                r#"{"serverContent":{"interimInputTranscription":{"text":"Kalau tidak tahu"}}}"#
+                    .into(),
+            ))
+            .unwrap();
+            let mut saw_end = false;
+            while !saw_end {
+                match ws.read() {
+                    Ok(Message::Text(t)) => {
+                        let v: Value = serde_json::from_str(&t).unwrap();
+                        if v["realtimeInput"]["audioStreamEnd"].is_boolean() {
+                            saw_end = true;
+                        }
+                    }
+                    Ok(Message::Binary(_)) => {}
+                    Ok(_) => {}
+                    Err(e) => panic!("read before streamEnd: {e}"),
+                }
+            }
+            ws.send(Message::Text(
+                r#"{"serverContent":{"inputTranscription":{"text":"Kalau tidak tahu kalendernya ada di mana, coba cek di Raising."}}}"#
+                    .into(),
+            ))
+            .unwrap();
+            loop {
+                match ws.read() {
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        let cfg = LiveConfig {
+            ws_url: Some(format!("ws://127.0.0.1:{port}")),
+            final_timeout: Duration::from_millis(800),
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        tx.send(vec![0.05f32; 3200]).unwrap();
+        drop(tx);
+        let mut interims: Vec<String> = Vec::new();
+        let mut cb = |t: &str| interims.push(t.to_string());
+        let final_text =
+            transcribe_live(&cfg, &[], rx, &mut cb, &AtomicBool::new(false)).expect("live final");
+        assert_eq!(
+            final_text,
+            "Tampilkan Kalender akademi saya. Kalau tidak tahu kalendernya ada di mana, coba cek di Raising."
+        );
+        assert!(
+            interims
+                .iter()
+                .any(|t| t == "Tampilkan Kalender akademi saya. Kalau tidak tahu"),
+            "interim must keep earlier committed text: {interims:?}"
+        );
+        assert!(
+            interims
+                .last()
+                .is_some_and(|t| t.starts_with("Tampilkan Kalender akademi saya.")),
+            "final interim must include all segments: {interims:?}"
+        );
         server.join().unwrap();
     }
 }

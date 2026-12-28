@@ -15,6 +15,8 @@ Xyrion is a native Rust desktop app: a floating hologram orb that listens with s
 >
 > **v0.20 fixes Live reliability:** a server `toolCallCancellation` no longer aborts the whole Live turn and drops into a stuck HTTP fallback; Live audio playback waits for the queued audio's real-time duration before finishing (no more intermittent <0.5 s truncation); the Live prompt now requires `tampilkan`/`overlay` after bash creates/finds a file the user asked to show, and forbids claiming "sudah ditampilkan" without a successful display tool call.
 >
+> **v0.22 fixes Live transcription losing text across pauses:** `inputTranscription` is finalized per speech segment (the server emits it whenever the speaker pauses, not only at stream end); `stt_live` now accumulates those finals instead of overwriting the earlier segment, and the interim caption keeps already-finalized segments visible. Speaking with a pause now sends the full command to the AI instead of only the part after the pause.
+>
 > **v0.21 adds global hold-to-talk:** hold `lctrl+lalt` (configurable `[audio] hold_keys`) anywhere to show the orb in Listening and record until the keys are released, ignoring pauses; Live STT streams the audio and its final transcript goes to the AI. Release ends the recording (60 s safety cap), Esc while held cancels (release sends nothing), and the X on the orb transcript bubble cancels listening. The listener reads `/dev/input/event*` read-only (requires the `input` group; no niri/kanata changes needed because niri keybinds have no key-release event).
 
 ---

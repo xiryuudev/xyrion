@@ -1156,3 +1156,10 @@ Details:
 - Cancel: `ui::handle_overlay_events` handles `orb_caption_close` (the X on the orb transcript bubble): when state is Listening it sets shared cancel and sends `Stop`. Esc while a hold is active uses the same cancel path via the listener.
 - IPC/CLI: `hold-start`, `hold-end` commands (diagnostics/e2e); `xyrion hold-start` / `xyrion hold-end`.
 - Tests: `hold_key::tests::*` (parser, tracker start/end/cancel, default config), `voice::tests::hold_recording_ignores_silence_and_stops_only_at_safety_cap`, plus existing full suite.
+
+## 23. v0.22 — Live STT accumulates finals across pauses
+
+- Real bug (2026-12-28 20:51 hold turn): the user spoke two sentences separated by a thinking pause; `wake.jsonl` recorded only `"Kalau tidak tahu kalendernya ada di mana, coba cek di Raising."` (the first sentence `"Tampilkan Kalender akademi saya."` was lost). Gemini Live docs: `interimInputTranscription` is a speculative interim of the current utterance; `inputTranscription` is a finalized segment emitted when the speaker pauses/turn ends/speech ends (append finals to the committed transcript).
+- `src/stt_live.rs`: `final_text` is now the accumulated committed transcript. `merge_final_segment(existing, new)` appends independent segments with `join_transcript`, replaces on cumulative finals (`new` starts with existing, case-insensitive), and ignores exact/trailing duplicates. `compose_interim(committed, interim)` shows finalized segments followed by the speculative interim, without duplicating cumulative interims or exact duplicates.
+- `handle_server_message` updates `on_interim` with the composed visible text on both interim and final events, so the orb caption/composer no longer drops earlier text at a pause; the returned/saved transcript contains all segments.
+- Tests: existing mock updated (`Hei Xyrion` + `Buka chat.` → `Hei Xyrion Buka chat.`); new `transcript_merge_keeps_all_segments_and_handles_cumulative_finals` and `live_accumulates_finals_across_pause_without_dropping_earlier_text` (mock WebSocket: first sentence final, pause, second sentence final → both returned and interim displays both).
