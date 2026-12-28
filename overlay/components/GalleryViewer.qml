@@ -65,6 +65,16 @@ Item {
     property bool loaded: false
     property string errorSrc: ""
     property real slideProgress: 0
+    // v0.23: document page zoom/pan (wheel zoom anchored at cursor; docs only;
+    // plain image galleries keep the swipe navigation).
+    property real zoom: 1.0
+    property real panX: 0.0
+    property real panY: 0.0
+    property bool dragging: false
+    property real pressX: 0
+    property real pressY: 0
+    property real startPanX: 0
+    property real startPanY: 0
 
     readonly property var curItem: (cur >= 0 && cur < items.length) ? items[cur] : ({})
     readonly property string curSrc: curItem ? (curItem.src || curItem.path || "") : ""
@@ -79,10 +89,15 @@ Item {
         if (!loaded || iw <= 0 || ih <= 0) return areaH * 0.8
         return ih * Math.min(areaW / iw, areaH / ih)
     }
-    readonly property real dispW: baseW
-    readonly property real dispH: baseH
-    readonly property real dispX: centerX - baseW / 2
-    readonly property real dispY: centerY - baseH / 2
+    readonly property real zoomScale: isDoc ? zoom : 1.0
+    readonly property real dispW: baseW * zoomScale
+    readonly property real dispH: baseH * zoomScale
+    readonly property real dispX: centerX - dispW / 2 + (isDoc ? panX : 0)
+    readonly property real dispY: centerY - dispH / 2 + (isDoc ? panY : 0)
+    readonly property real limX: Math.max(0, (baseW * zoomScale - areaW) / 2)
+    readonly property real limY: Math.max(0, (baseH * zoomScale - areaH) / 2)
+    readonly property bool canPan: isDoc && (limX > 0.5 || limY > 0.5)
+    readonly property real zoomPct: Math.round(zoom * 100)
 
     onLayerDataChanged: {
         // v0.12: page updates carry layerData.index (the current page) so a
@@ -97,6 +112,7 @@ Item {
         loaded = false
         errorSrc = ""
         slideProgress = 0
+        resetZoomView()
         requestDocPage()
     }
     Component.onCompleted: {
@@ -112,6 +128,7 @@ Item {
         stepTarget = start
         loaded = false
         errorSrc = ""
+        resetZoomView()
         if (autoPlay) { slideProgress = 0; progAnim.restart() }
         requestDocPage()
     }
@@ -138,7 +155,7 @@ Item {
             }
             return
         }
-        app.setCardRect(dispX, dispY, baseW, baseH)
+        app.setCardRect(centerX - baseW / 2, centerY - baseH / 2, baseW, baseH)
     }
     onBaseWChanged: reportCardRect()
     onBaseHChanged: reportCardRect()
@@ -165,10 +182,43 @@ Item {
         if (cur >= count - 1 && !loop) return
         navigate(1)
     }
+    function resetZoomView() {
+        zoom = 1.0
+        panX = 0.0
+        panY = 0.0
+        dragging = false
+    }
+    function applyZoom(nz, ax, ay) {
+        if (!isDoc) return
+        var target = Math.max(1.0, Math.min(5.0, nz))
+        var anchorX = (ax === undefined) ? centerX : ax
+        var anchorY = (ay === undefined) ? centerY : ay
+        // point under the anchor in page-local coordinates (before scaling)
+        var px = (anchorX - centerX - panX) / zoom + baseW / 2
+        var py = (anchorY - centerY - panY) / zoom + baseH / 2
+        var limX2 = Math.max(0, (baseW * target - areaW) / 2)
+        var limY2 = Math.max(0, (baseH * target - areaH) / 2)
+        var nx = anchorX - centerX - (px - baseW / 2) * target
+        var ny = anchorY - centerY - (py - baseH / 2) * target
+        zoom = target
+        panX = Math.max(-limX2, Math.min(limX2, nx))
+        panY = Math.max(-limY2, Math.min(limY2, ny))
+        if (target <= 1.001) { panX = 0; panY = 0 }
+    }
+    function insidePage(px, py) {
+        return px >= dispX - 4 && px <= dispX + dispW + 4
+            && py >= dispY - 4 && py <= dispY + dispH + 4
+    }
 
     Connections {
         target: root.app
         function onGalleryNavigate(dir) { root.navigate(dir) }
+        function onZoomRequest(action) {
+            if (!root.isDoc) return
+            if (action === "in") root.applyZoom(root.zoom * 1.2)
+            else if (action === "out") root.applyZoom(root.zoom / 1.2)
+            else if (action === "fit") root.resetZoomView()
+        }
         function onSceneLayersChanged() { root.reportCardRect() }
     }
 
@@ -203,6 +253,7 @@ Item {
         loops: 1
     }
     onCurChanged: {
+        resetZoomView()
         if (autoPlay) {
             slideProgress = 0
             progAnim.restart()
@@ -231,14 +282,23 @@ Item {
     }
 
     // ── slide image ────────────────────────────────────────────────────────
+    // Documents are clipped to the content area so a zoomed page never covers
+    // the top bar, caption, navigation, or zoom controls.
     Item {
-        id: slideWrap
-        x: root.dispX
-        y: root.dispY
-        width: root.baseW
-        height: root.baseH
-        visible: root.errorSrc.length === 0
-        transform: Translate { id: slideTr; x: 0 }
+        id: docViewport
+        x: root.centerX - root.areaW / 2
+        y: root.topPad
+        width: root.areaW
+        height: root.areaH
+        clip: root.isDoc
+        Item {
+            id: slideWrap
+            x: root.dispX - docViewport.x
+            y: root.dispY - docViewport.y
+            width: root.dispW
+            height: root.dispH
+            visible: root.errorSrc.length === 0
+            transform: Translate { id: slideTr; x: 0 }
 
         Rectangle {
             anchors.fill: parent
@@ -276,12 +336,13 @@ Item {
                 }
             }
         }
-        Rectangle {
-            anchors.fill: parent
-            radius: 18
-            color: "transparent"
-            border.color: root.th.withAlpha("#ffffff", 0.10)
-            border.width: 1
+            Rectangle {
+                anchors.fill: parent
+                radius: 18
+                color: "transparent"
+                border.color: root.th.withAlpha("#ffffff", 0.10)
+                border.width: 1
+            }
         }
     }
 
@@ -344,7 +405,7 @@ Item {
         id: prevBtn
         visible: root.count > 1 && root.errorSrc.length === 0 && root.app.sceneInteractive
         readonly property bool enabled: root.loop || root.cur > 0
-        x: Math.max(16, root.dispX - 54)
+        x: Math.max(16, root.centerX - root.baseW / 2 - 54)
         y: root.centerY - 20
         width: 40; height: 40; radius: 20
         color: prevMouse.containsMouse && enabled ? root.th.withAlpha(root.th.accent, 0.24) : root.th.surfaceGlass
@@ -365,7 +426,7 @@ Item {
         id: nextBtn
         visible: root.count > 1 && root.errorSrc.length === 0 && root.app.sceneInteractive
         readonly property bool enabled: root.loop || root.cur < root.count - 1
-        x: Math.min(root.sw - 16 - 40, root.dispX + root.dispW + 14)
+        x: Math.min(root.sw - 16 - 40, root.centerX + root.baseW / 2 + 14)
         y: root.centerY - 20
         width: 40; height: 40; radius: 20
         color: nextMouse.containsMouse && enabled ? root.th.withAlpha(root.th.accent, 0.24) : root.th.surfaceGlass
@@ -527,23 +588,108 @@ Item {
         }
     }
 
-    // ── outside click / wheel swipe ────────────────────────────────────────
+    // ── zoom controls pill (document pages) ────────────────────────────────
+    Rectangle {
+        visible: root.isDoc && root.errorSrc.length === 0
+                 && (!root.layerData || root.layerData.controls !== false)
+                 && root.app.sceneInteractive
+        x: root.sw - 24 - width
+        y: root.hintY
+        width: zoomRow.implicitWidth + 12
+        height: 32
+        radius: 16
+        color: root.th.withAlpha(root.th.surface, 0.92)
+        border.color: root.th.border
+        border.width: 1
+        Row {
+            id: zoomRow
+            x: 6
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 0
+
+            // minus
+            Rectangle {
+                width: 30; height: 28; radius: 8
+                color: zmMouse.containsMouse ? root.th.withAlpha(root.th.accent, 0.2) : "transparent"
+                Text { anchors.centerIn: parent; text: "\u2212"; color: root.th.text; font.family: root.th.sans; font.pixelSize: 15 }
+                MouseArea { id: zmMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.applyZoom(root.zoom / 1.2) }
+            }
+            Text {
+                width: 44
+                height: 28
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                text: root.zoomPct + "%"
+                color: root.zoom > 1.001 ? root.th.accentBright : root.th.muted
+                font.family: root.th.mono
+                font.pixelSize: 11
+            }
+            // plus
+            Rectangle {
+                width: 30; height: 28; radius: 8
+                color: zpMouse.containsMouse ? root.th.withAlpha(root.th.accent, 0.2) : "transparent"
+                Text { anchors.centerIn: parent; text: "+"; color: root.th.text; font.family: root.th.sans; font.pixelSize: 16 }
+                MouseArea { id: zpMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.applyZoom(root.zoom * 1.2) }
+            }
+            // fit
+            Rectangle {
+                width: 40; height: 28; radius: 8
+                color: zfMouse.containsMouse ? root.th.withAlpha(root.th.accent, 0.2) : "transparent"
+                Text { anchors.centerIn: parent; text: "Fit"; color: root.th.text; font.family: root.th.sans; font.pixelSize: 12 }
+                MouseArea { id: zfMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.resetZoomView() }
+            }
+        }
+    }
+
+    // ── outside click / wheel swipe / doc zoom + drag pan ──────────────────
     MouseArea {
         anchors.fill: parent
         z: -1
         enabled: root.app ? root.app.sceneInteractive : true
         acceptedButtons: Qt.LeftButton
+        hoverEnabled: true
+        cursorShape: root.canPan ? (root.dragging ? Qt.ClosedHandCursor : Qt.OpenHandCursor) : Qt.ArrowCursor
         onWheel: (wheel) => {
-            if (Math.abs(wheel.angleDelta.x) > Math.abs(wheel.angleDelta.y) && Math.abs(wheel.angleDelta.x) > 20) {
+            var dx = wheel.angleDelta.x
+            var dy = wheel.angleDelta.y
+            if (root.isDoc && Math.abs(dy) >= Math.abs(dx)) {
                 wheel.accepted = true
-                root.navigate(wheel.angleDelta.x > 0 ? -1 : 1)
+                if (root.errorSrc.length > 0 || !root.loaded || dy === 0) return
+                var py = wheel.pixelDelta ? wheel.pixelDelta.y : 0
+                var factor = py !== 0 ? Math.pow(1.0022, py) : (dy > 0 ? 1.16 : 1 / 1.16)
+                root.applyZoom(root.zoom * factor, wheel.x, wheel.y)
+            } else if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 20) {
+                wheel.accepted = true
+                root.navigate(dx > 0 ? -1 : 1)
             }
+        }
+        onPressed: (mouse) => {
+            if (mouse.button !== Qt.LeftButton) return
+            if (!root.isDoc || !root.loaded || root.errorSrc.length > 0) return
+            root.pressX = mouse.x
+            root.pressY = mouse.y
+            root.startPanX = root.panX
+            root.startPanY = root.panY
+            root.dragging = true
+        }
+        onPositionChanged: (mouse) => {
+            if (!root.dragging || !pressed) return
+            if (!root.canPan) return
+            root.panX = Math.max(-root.limX, Math.min(root.limX, root.startPanX + (mouse.x - root.pressX)))
+            root.panY = Math.max(-root.limY, Math.min(root.limY, root.startPanY + (mouse.y - root.pressY)))
+        }
+        onReleased: {
+            root.dragging = false
+        }
+        onCanceled: root.dragging = false
+        onDoubleClicked: {
+            if (!root.isDoc || root.errorSrc.length > 0) return
+            root.resetZoomView()
         }
         onClicked: (mouse) => {
             if (mouse.button !== Qt.LeftButton) return
             if (root.errorSrc.length > 0) return
-            if (mouse.x >= root.dispX && mouse.x <= root.dispX + root.dispW
-                && mouse.y >= root.dispY && mouse.y <= root.dispY + root.dispH) return
+            if (root.insidePage(mouse.x, mouse.y)) return
             if (root.app.meta.close_on_click_outside === false) return
             root.app.requestClose("click_outside")
         }

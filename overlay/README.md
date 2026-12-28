@@ -45,7 +45,7 @@ Env: `WAYLAND_DISPLAY` (default `wayland-1`), `NIRI_SOCKET` (auto-detected),
 | `theme/Theme.qml` | design tokens (§5.2): bg/surface/border/text/muted/accent/attention/success/error, radius, fonts, durations |
 | `components/BackdropLayer.qml` | dim + vignette + spotlight-hole + click-outside catcher |
 | `components/ImageViewer.qml` | interactive image viewer: wheel zoom 1–5× (cursor-anchored), drag pan, double-click / `0` / Fit reset, `+`/`−`/Fit/zoom% pill, caption, error card, card rect reporting |
-| `components/GalleryViewer.qml` | gallery/slides: arrows, dots+counter, thumbnails, auto-advance (`interval_ms`), loop, progress bar, crossfade+slide+scale, `←/→`, horizontal scroll, actions via scene |
+| `components/GalleryViewer.qml` | gallery/slides: arrows, dots+counter, thumbnails, auto-advance (`interval_ms`), loop, progress bar, crossfade+slide+scale, `←/→`, horizontal scroll, actions via scene; **document pages (`doc_id`) add wheel zoom 1–5× cursor-anchored, drag pan, double-click/`0`/Fit reset, `+`/`−`/Fit/% pill, clipped viewport** |
 | `components/PointerLayer.qml` | ring/pulse/arrow/spotlight (+ label pill, `steps` tour, `duration_ms`, clamp) |
 | `components/HighlightLayer.qml` | box/ellipse stroke draw-on + 10% fill + glow + label, auto-fade |
 | `components/DrawLayer.qml` | freehand strokes (smoothed, glow, draw-on, arrow, close), shapes (line/arrow/rect/ellipse/underline), `write` callouts |

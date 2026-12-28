@@ -200,8 +200,16 @@ ShellRoot {
         }
         return false
     }
+    readonly property bool hasDoc: {
+        for (var i = 0; i < sceneLayers.length; i++) {
+            var l = sceneLayers[i]
+            if ((l.type === "gallery" || l.type === "slides") && l.doc_id) return true
+        }
+        return false
+    }
     readonly property string hintText: hasGallery
-        ? "Esc tutup \u00B7 \u2190/\u2192 ganti slide \u00B7 klik panah"
+        ? (hasDoc ? "Esc tutup \u00B7 scroll zoom \u00B7 drag geser \u00B7 \u2190/\u2192 ganti halaman \u00B7 0 fit"
+                  : "Esc tutup \u00B7 \u2190/\u2192 ganti slide \u00B7 klik panah")
         : "Esc tutup \u00B7 scroll zoom \u00B7 drag geser \u00B7 0 fit"
 
     // spotlight pointer -> dim with a transparent hole, rendered by BackdropLayer
