@@ -108,6 +108,16 @@ impl Worker {
     /// streamed audio. Capture failure just means no image this turn.
     pub(crate) fn begin_live_voice_turn(&mut self) -> Result<(), LiveFailure> {
         self.ensure_live_session()?;
+        // Voice turns start before the new user message exists in the DB; the
+        // newest user row is therefore the previous prompt.
+        let prev_prompt_at = self
+            .db
+            .last_user_message_time(&self.session_id)
+            .ok()
+            .flatten();
+        let prompt_gap =
+            crate::backend::prompt::PromptGap::from_db_timestamp(prev_prompt_at.as_deref());
+        self.send_live_context_update(prompt_gap.as_ref());
         self.live_turn_tools.clear();
         self.live_verify_left = 2;
         self.live_shot_sent.store(false, Ordering::SeqCst);

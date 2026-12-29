@@ -474,6 +474,23 @@ impl Database {
         }
     }
 
+    /// Timestamp (`YYYY-MM-DD HH:MM:SS`, local) of the newest user prompt in a
+    /// session, or None for an empty/new session. Used to tell the model how
+    /// long ago the previous prompt was.
+    pub fn last_user_message_time(&self, session_id: &str) -> Result<Option<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT created_at FROM messages WHERE session_id = ?1 AND role = 'user' ORDER BY id DESC LIMIT 1")
+            .map_err(|e| format!("prepare last user msg time: {e}"))?;
+        let mut rows = stmt
+            .query_map(params![session_id], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("query last user msg time: {e}"))?;
+        match rows.next() {
+            Some(r) => Ok(Some(r.map_err(|e| format!("row: {e}"))?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn session_title(&self, id: &str) -> Result<Option<String>, String> {
         let mut stmt = self
             .conn
@@ -1039,6 +1056,10 @@ mod tests {
         // Last user message + role lookup + truncate.
         let (uid, text) = db.last_user_message(&s2).unwrap().unwrap();
         assert_eq!(text, "Resep nasi goreng");
+        assert!(
+            db.last_user_message_time(&s2).unwrap().is_some(),
+            "timestamp prompt user terakhir harus tersedia"
+        );
         assert_eq!(db.message_role(&s2, uid).unwrap().as_deref(), Some("user"));
         db.truncate_messages_from(&s2, uid).unwrap();
         assert!(db.last_user_message(&s2).unwrap().is_none());

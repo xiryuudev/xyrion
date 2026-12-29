@@ -189,13 +189,23 @@ Jawaban panjang, tabel, gambar, dokumen, atau laporan → panggil `tampilkan` (a
 }
 
 /// Short instruction refresh sent mid-session via `contextUpdate`
-/// (time + memory + inbox only, no persona/tool rules).
-pub fn build_context_update(cfg: &Config, facts: &[MemoryFact], inbox: &[InboxItem]) -> String {
+/// (time + elapsed since last prompt + memory + inbox only, no persona/tool
+/// rules). Sent before every Live turn so a warm session never keeps a stale
+/// clock.
+pub fn build_context_update(
+    cfg: &Config,
+    facts: &[MemoryFact],
+    inbox: &[InboxItem],
+    prompt_gap: Option<&crate::backend::prompt::PromptGap>,
+) -> String {
     let now = chrono::Local::now();
     let iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let jam = format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second());
+    let tz = now.format("%Z").to_string();
     let mut p = format!(
-        "## Konteks terbaru\nWaktu lokal: `{iso}` ({}).\n\n",
-        tanggal_indonesia(&now)
+        "## Konteks terbaru\nWaktu lokal: `{iso}` ({}, {jam} {tz}).\n{}\nJika waktu berlalu sejak prompt terakhir sudah lama, jangan menganggap konteks/perintah lama masih aktif tanpa konfirmasi.\n\n",
+        tanggal_indonesia(&now),
+        crate::backend::prompt::prompt_gap_line(prompt_gap)
     );
     p.push_str(&memory_block(cfg, facts));
     p.push_str(&inbox_block(inbox));
@@ -379,7 +389,7 @@ mod tests {
     fn context_update_is_short_and_time_only() {
         let cfg = cfg_with_lang("id");
         let full = build_live_prompt(&cfg, &[], &[], &[]);
-        let upd = build_context_update(&cfg, &[], &[]);
+        let upd = build_context_update(&cfg, &[], &[], None);
         assert!(
             upd.len() * 2 < full.len(),
             "context update should be much shorter (upd={}, full={})",
@@ -397,8 +407,23 @@ mod tests {
     #[test]
     fn context_update_includes_memory_and_inbox() {
         let cfg = cfg_with_lang("id");
-        let upd = build_context_update(&cfg, &[fact("Suka kopi")], &[inbox_item()]);
+        let upd = build_context_update(&cfg, &[fact("Suka kopi")], &[inbox_item()], None);
         assert!(upd.contains("Suka kopi"));
         assert!(upd.contains("Minum air"));
+    }
+
+    #[test]
+    fn context_update_carries_elapsed_since_last_prompt() {
+        let cfg = cfg_with_lang("id");
+        let gap = crate::backend::prompt::PromptGap {
+            last_prompt_at: "2026-12-29 15:00:00".into(),
+            elapsed_secs: 8_100,
+        };
+        let upd = build_context_update(&cfg, &[], &[], Some(&gap));
+        assert!(upd.contains("Waktu berlalu sejak prompt terakhir: 2 jam 15 menit lalu"));
+        assert!(upd.contains("2026-12-29 15:00:00"));
+        assert!(upd.contains("jangan menganggap konteks/perintah lama masih aktif"));
+        let fresh = build_context_update(&cfg, &[], &[], None);
+        assert!(fresh.contains("belum ada prompt sebelumnya di sesi ini"));
     }
 }

@@ -2310,6 +2310,15 @@ teks: {}",
         }
         self.background = false;
         self.cancel.store(false, Ordering::SeqCst);
+        // Capture the previous user prompt BEFORE inserting this one, so the
+        // model knows how long ago the last prompt was (ambiguous follow-ups).
+        let prev_prompt_at = self
+            .db
+            .last_user_message_time(&self.session_id)
+            .ok()
+            .flatten();
+        let prompt_gap =
+            crate::backend::prompt::PromptGap::from_db_timestamp(prev_prompt_at.as_deref());
         self.set_state(AssistantState::Thinking, "Berpikir...");
         crate::state::with_shared(&self.shared, |s| {
             s.add_chat(ChatRole::User, text.clone(), Vec::new());
@@ -2324,7 +2333,7 @@ teks: {}",
         // v0.15: conversational turns go to Gemini Live when configured.
         // Background jobs and memory extraction stay on the HTTP profile.
         if self.live_brain_enabled() {
-            match self.run_live_turn(&[], Some(&text)) {
+            match self.run_live_turn(&[], Some(&text), prompt_gap.as_ref()) {
                 Ok(result) => {
                     self.finish_live_turn(
                         &text,
@@ -2346,7 +2355,7 @@ teks: {}",
                 }
             }
         }
-        match self.run_turn(&text, TurnMode::User) {
+        match self.run_turn(&text, TurnMode::User, prompt_gap.as_ref()) {
             Ok(outcome) => {
                 let reply = outcome.text;
                 let steps = outcome.steps;
@@ -2468,6 +2477,7 @@ teks: {}",
         &mut self,
         user_text: &str,
         mode: TurnMode,
+        prompt_gap: Option<&crate::backend::prompt::PromptGap>,
     ) -> Result<TurnOutcome, TurnError> {
         let background = mode == TurnMode::Background;
         let turn_id = crate::turn_log::next_turn_id();
@@ -2481,7 +2491,7 @@ teks: {}",
                 s.thinking.active = true;
             });
         }
-        let result = self.run_turn_inner(user_text, mode);
+        let result = self.run_turn_inner(user_text, mode, prompt_gap);
         // Keep the trigger kind (`wake` / `hold`) visible inside run_turn_inner
         // so the prefetched screenshot is used by the HTTP fallback too; reset
         // afterwards like the previous mem::replace did.
@@ -2554,6 +2564,7 @@ teks: {}",
         &mut self,
         user_text: &str,
         mode: TurnMode,
+        prompt_gap: Option<&crate::backend::prompt::PromptGap>,
     ) -> Result<TurnOutcome, TurnError> {
         let background = mode == TurnMode::Background;
         self.background = background;
@@ -2677,6 +2688,7 @@ teks: {}",
                 &facts_snapshot,
                 &inbox_snapshot,
                 background,
+                prompt_gap,
             );
             let context_window = profile.context_window as usize;
             let output_tokens = profile.max_tokens as usize;

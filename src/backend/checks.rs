@@ -166,7 +166,7 @@ pub fn run(paths: &AppPaths) -> Result<(), String> {
     last_used.insert("time".into(), "11:00:00".into());
     let infos = skills::skill_infos(&reg, &last_used);
     let default_cfg = Config::default();
-    let sys_prompt = prompt::build_system_prompt(&default_cfg, &infos, &[], &[], false);
+    let sys_prompt = prompt::build_system_prompt(&default_cfg, &infos, &[], &[], false, None);
     // Built-in skills can be auto-upgraded in the user's config dir (version > 1),
     // so assert against the versions actually present in the registry rather than
     // hardcoding v1.
@@ -199,7 +199,7 @@ pub fn run(paths: &AppPaths) -> Result<(), String> {
             )));
         }
     }
-    let bg_prompt = prompt::build_system_prompt(&default_cfg, &infos, &[], &[], true);
+    let bg_prompt = prompt::build_system_prompt(&default_cfg, &infos, &[], &[], true, None);
     if !bg_prompt.contains("Mode job latar") {
         return Err(fail(
             "system prompt mode job latar tidak memuat catatan job latar",

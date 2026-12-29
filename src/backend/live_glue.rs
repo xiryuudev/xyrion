@@ -182,6 +182,24 @@ impl Worker {
         })
     }
 
+    /// Push the current clock + elapsed-since-last-prompt (plus memory/inbox)
+    /// into the warm Live session before a turn. `contextUpdate` is
+    /// best-effort: a failure must not break the turn.
+    pub(crate) fn send_live_context_update(
+        &mut self,
+        prompt_gap: Option<&crate::backend::prompt::PromptGap>,
+    ) {
+        let cfg = self.config();
+        let (facts, inbox) =
+            crate::state::with_shared(&self.shared, |s| (s.facts.clone(), s.inbox.clone()));
+        let update = live_prompt::build_context_update(&cfg, &facts, &inbox, prompt_gap);
+        if let Some(handle) = self.live.as_mut() {
+            if let Err(e) = handle.context_update(&update) {
+                eprintln!("xyrion live: context update gagal: {e}");
+            }
+        }
+    }
+
     /// Run one conversational turn through Live.
     ///
     /// `samples` are the 16 kHz mono microphone samples (empty for a typed
@@ -190,8 +208,10 @@ impl Worker {
         &mut self,
         samples: &[f32],
         typed: Option<&str>,
+        prompt_gap: Option<&crate::backend::prompt::PromptGap>,
     ) -> Result<LiveTurnResult, LiveFailure> {
         self.ensure_live_session()?;
+        self.send_live_context_update(prompt_gap);
         self.live_turn_tools.clear();
         self.live_verify_left = 2;
         self.live_shot_sent.store(false, Ordering::SeqCst);

@@ -4448,7 +4448,7 @@ fn screen_context_user_message_attaches_image_on_first_request_only() {
 #[test]
 fn prompt_contains_thinking_budget_directive() {
     let cfg = Config::default();
-    let p = crate::backend::prompt::build_system_prompt(&cfg, &[], &[], &[], false);
+    let p = crate::backend::prompt::build_system_prompt(&cfg, &[], &[], &[], false, None);
     assert!(
         p.contains("Minimize thinking tokens."),
         "arahan efisiensi berpikir hilang dari system prompt"
@@ -4466,7 +4466,7 @@ fn prompt_contains_thinking_budget_directive() {
 #[test]
 fn prompt_contains_v011_action_discipline_and_screen_rule() {
     let cfg = Config::default();
-    let p = crate::backend::prompt::build_system_prompt(&cfg, &[], &[], &[], false);
+    let p = crate::backend::prompt::build_system_prompt(&cfg, &[], &[], &[], false, None);
     assert!(p.contains("DISIPLIN AKSI"), "section disiplin hilang");
     assert!(
         p.contains("Jangan menambah aksi"),
@@ -4735,7 +4735,7 @@ fn live_prompt_has_no_json_contract_and_fits_voice() {
     assert!(prompt.contains("tampilkan"), "aturan konten kaya hilang");
 
     // contextUpdate dikirim berkali-kali: harus jauh lebih ringkas.
-    let update = build_context_update(&cfg, &[], &[]);
+    let update = build_context_update(&cfg, &[], &[], None);
     assert!(
         update.len() * 3 < prompt.len(),
         "context update tidak ringkas (upd={}, full={})",
@@ -5163,7 +5163,37 @@ fn live_tool_cancellation_does_not_abort_the_turn() {
         assert!(setup.get("setup").is_some());
         ws.send(tungstenite::Message::Text(r#"{"setupComplete":{}}"#.into()))
             .expect("setupComplete");
-        let frame = voice_mock_read(&mut ws);
+        // v0.24: the worker sends a contextUpdate (fresh clock + elapsed)
+        // before the typed turn; skip it and wait for clientContent.
+        let mut saw_context = false;
+        let frame = loop {
+            let frame = voice_mock_read(&mut ws);
+            if frame.get("clientContent").is_some() {
+                break frame;
+            }
+            let upd = frame.get("contextUpdate").cloned();
+            assert!(
+                upd.is_some(),
+                "unexpected frame before clientContent: {frame}"
+            );
+            let text = upd
+                .and_then(|u| {
+                    u.get("systemInstruction")
+                        .and_then(|si| si.get("parts"))
+                        .and_then(|p| p.get(0))
+                        .and_then(|p| p.get("text"))
+                        .and_then(|t| t.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            assert!(text.contains("Waktu lokal"), "context update time: {text}");
+            assert!(
+                text.contains("Waktu berlalu sejak prompt terakhir"),
+                "context update elapsed: {text}"
+            );
+            saw_context = true;
+        };
+        assert!(saw_context, "Live turn harus mengirim contextUpdate waktu");
         assert!(
             frame.get("clientContent").is_some(),
             "typed turn frame: {frame}"
@@ -5192,7 +5222,7 @@ fn live_tool_cancellation_does_not_abort_the_turn() {
     cfg.screen.auto_context = false;
     let (mut worker, _shared, root) = live_worker(cfg, "live-tool-cancel");
     std::env::set_var("XYRION_LIVE_WS_URL", format!("ws://127.0.0.1:{port}"));
-    let result = worker.run_live_turn(&[], Some("buka chrome"));
+    let result = worker.run_live_turn(&[], Some("buka chrome"), None);
     std::env::remove_var("XYRION_LIVE_WS_URL");
     let result = result.expect("toolCallCancellation tidak boleh membatalkan turn");
     assert_eq!(result.text, "Baik, lanjut.");

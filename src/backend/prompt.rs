@@ -29,6 +29,87 @@ fn tanggal_indonesia(now: &chrono::DateTime<chrono::Local>) -> String {
     format!("{}, {} {} {}", d, now.day(), b, now.year())
 }
 
+/// Time elapsed since the previous user prompt in the same session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptGap {
+    /// DB timestamp of the previous user prompt (`YYYY-MM-DD HH:MM:SS`, local).
+    pub last_prompt_at: String,
+    pub elapsed_secs: u64,
+}
+
+impl PromptGap {
+    /// Build from the previous user prompt timestamp. Returns None for a new
+    /// session (no previous prompt) or an unparseable timestamp.
+    pub fn from_db_timestamp(ts: Option<&str>) -> Option<Self> {
+        let ts = ts?.trim();
+        let naive = chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S").ok()?;
+        let last = naive.and_local_timezone(chrono::Local).single()?;
+        let elapsed = chrono::Local::now()
+            .signed_duration_since(last)
+            .num_seconds()
+            .max(0) as u64;
+        Some(Self {
+            last_prompt_at: ts.to_string(),
+            elapsed_secs: elapsed,
+        })
+    }
+
+    pub fn elapsed_text(&self) -> String {
+        format_elapsed_secs(self.elapsed_secs)
+    }
+}
+
+/// Human-readable elapsed time (`baru saja`, `12 detik lalu`,
+/// `3 menit 5 detik lalu`, `2 jam 15 menit lalu`, `1 hari 3 jam lalu`).
+pub fn format_elapsed_secs(secs: u64) -> String {
+    if secs < 5 {
+        return "baru saja".into();
+    }
+    if secs < 60 {
+        return format!("{secs} detik lalu");
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        let rem = secs % 60;
+        return if rem == 0 {
+            format!("{mins} menit lalu")
+        } else {
+            format!("{mins} menit {rem} detik lalu")
+        };
+    }
+    let hours = mins / 60;
+    if hours < 24 {
+        let rem = mins % 60;
+        return if rem == 0 {
+            format!("{hours} jam lalu")
+        } else {
+            format!("{hours} jam {rem} menit lalu")
+        };
+    }
+    let days = hours / 24;
+    let rem_h = hours % 24;
+    if rem_h == 0 {
+        format!("{days} hari lalu")
+    } else {
+        format!("{days} hari {rem_h} jam lalu")
+    }
+}
+
+/// One-line elapsed context shared by the HTTP system prompt and Live
+/// `contextUpdate`.
+pub fn prompt_gap_line(gap: Option<&PromptGap>) -> String {
+    match gap {
+        Some(g) => format!(
+            "Waktu berlalu sejak prompt terakhir: {} (prompt terakhir: `{}`).",
+            g.elapsed_text(),
+            g.last_prompt_at
+        ),
+        None => {
+            "Waktu berlalu sejak prompt terakhir: belum ada prompt sebelumnya di sesi ini.".into()
+        }
+    }
+}
+
 /// Compact JSON string for a skill's params schema, capped for prompt economy.
 fn compact_params(params_json: &str) -> String {
     let compact = match serde_json::from_str::<serde_json::Value>(params_json) {
@@ -162,6 +243,7 @@ pub fn build_system_prompt(
     facts: &[MemoryFact],
     inbox: &[InboxItem],
     background: bool,
+    prompt_gap: Option<&PromptGap>,
 ) -> String {
     let now = chrono::Local::now();
     let tgl = tanggal_indonesia(&now);
@@ -186,7 +268,8 @@ Jujur, langsung, proaktif, santai, dan tidak mengarang hasil tool.\n\n",
     );
 
     p.push_str(&format!(
-        "## Waktu\nWaktu lokal sekarang: `{iso}` ({tgl}, {jam} {tz}).\nGunakan waktu ini untuk \"sekarang\", timer, dan menghitung `at` job (format RFC3339, mis. `{iso}`).\n\n"
+        "## Waktu\nWaktu lokal sekarang: `{iso}` ({tgl}, {jam} {tz}).\n{}\nGunakan waktu ini untuk \"sekarang\", timer, dan menghitung `at` job (format RFC3339, mis. `{iso}`). Jika waktu berlalu sejak prompt terakhir sudah lama, jangan menganggap konteks/perintah lama masih aktif tanpa konfirmasi.\n\n",
+        prompt_gap_line(prompt_gap)
     ));
 
     p.push_str(&format!(
@@ -334,4 +417,58 @@ pub fn skill_catalog_for_registry(reg: &SkillRegistry) -> String {
         })
         .collect();
     skill_catalog(&infos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elapsed_format_covers_seconds_minutes_hours_days() {
+        assert_eq!(format_elapsed_secs(0), "baru saja");
+        assert_eq!(format_elapsed_secs(4), "baru saja");
+        assert_eq!(format_elapsed_secs(12), "12 detik lalu");
+        assert_eq!(format_elapsed_secs(60), "1 menit lalu");
+        assert_eq!(format_elapsed_secs(125), "2 menit 5 detik lalu");
+        assert_eq!(format_elapsed_secs(3600), "1 jam lalu");
+        assert_eq!(format_elapsed_secs(8100), "2 jam 15 menit lalu");
+        assert_eq!(format_elapsed_secs(86_400), "1 hari lalu");
+        assert_eq!(format_elapsed_secs(97_200), "1 hari 3 jam lalu");
+    }
+
+    #[test]
+    fn prompt_gap_parses_db_timestamp_and_renders_line() {
+        let now = chrono::Local::now();
+        let stamp = (now - chrono::Duration::minutes(135))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let gap = PromptGap::from_db_timestamp(Some(&stamp)).expect("gap");
+        assert_eq!(gap.last_prompt_at, stamp);
+        assert!(
+            (8_000..=8_200).contains(&gap.elapsed_secs),
+            "elapsed={}",
+            gap.elapsed_secs
+        );
+        let line = prompt_gap_line(Some(&gap));
+        assert!(line.contains("Waktu berlalu sejak prompt terakhir: 2 jam 15 menit lalu"));
+        assert!(line.contains(&stamp));
+        assert!(PromptGap::from_db_timestamp(None).is_none());
+        assert!(PromptGap::from_db_timestamp(Some("not a timestamp")).is_none());
+    }
+
+    #[test]
+    fn system_prompt_includes_elapsed_since_last_prompt() {
+        let cfg = Config::default();
+        let gap = PromptGap {
+            last_prompt_at: "2026-12-29 15:00:00".into(),
+            elapsed_secs: 8_100,
+        };
+        let p = build_system_prompt(&cfg, &[], &[], &[], false, Some(&gap));
+        assert!(p.contains("Waktu lokal sekarang: `"));
+        assert!(p.contains("Waktu berlalu sejak prompt terakhir: 2 jam 15 menit lalu"));
+        assert!(p.contains("2026-12-29 15:00:00"));
+        assert!(p.contains("jangan menganggap konteks/perintah lama masih aktif"));
+        let fresh = build_system_prompt(&cfg, &[], &[], &[], false, None);
+        assert!(fresh.contains("belum ada prompt sebelumnya di sesi ini"));
+    }
 }

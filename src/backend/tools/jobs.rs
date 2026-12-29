@@ -1568,7 +1568,7 @@ impl Worker {
         } else {
             chat_prompt(job)
         };
-        let res = self.run_turn(&wrapper, TurnMode::User);
+        let res = self.run_turn(&wrapper, TurnMode::User, None);
         let timed = self.timed_out_question.take();
         self.scheduled_ask = false;
         self.scheduled_ask_speak = false;
@@ -1578,7 +1578,7 @@ impl Worker {
 
     fn run_scheduled_background(&mut self, job: &JobInfo) -> Result<TurnOutcome, TurnError> {
         self.background = true;
-        let res = self.run_turn(&routine_prompt(job), TurnMode::Background);
+        let res = self.run_turn(&routine_prompt(job), TurnMode::Background, None);
         self.background = false;
         res
     }
