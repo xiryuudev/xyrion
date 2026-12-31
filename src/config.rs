@@ -24,6 +24,8 @@ pub struct Config {
     /// v0.12 native document overlay (PDF/Office/Markdown/text pages).
     pub documents: DocumentsConfig,
     pub backup: BackupConfig,
+    /// v0.25 global hold-to-type dictation (speech-to-text into the focused app).
+    pub dictation: DictationConfig,
 }
 
 impl Default for Config {
@@ -44,6 +46,7 @@ impl Default for Config {
             overlay: OverlayConfig::default(),
             documents: DocumentsConfig::default(),
             backup: BackupConfig::default(),
+            dictation: DictationConfig::default(),
         }
     }
 }
@@ -1168,6 +1171,107 @@ impl Default for ScreenConfig {
 }
 
 /// Daily backup settings (Q4).
+/// v0.25 dictation: global hotkey opens a Gemini Live streaming transcription
+/// session and types the result into the focused window via ydotool.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DictationConfig {
+    pub enabled: bool,
+    /// Global toggle key combo (join names with '+'; empty = off). Default
+    /// `lalt+lsuper` (niri: Alt+Mod).
+    pub keys: String,
+    /// Safety cap on one dictation session (seconds).
+    pub max_seconds: u64,
+    /// Recognize standard spoken edit commands (`hapus kata`, `baris baru`, ...).
+    pub voice_commands: bool,
+    /// Trigger word for custom commands (default `ketik`).
+    pub trigger: String,
+    /// Custom commands: say `<trigger> <name>` to type `text` instead.
+    pub commands: Vec<DictationCommand>,
+}
+
+impl Default for DictationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            keys: "lalt+lsuper".into(),
+            max_seconds: 300,
+            voice_commands: true,
+            trigger: "ketik".into(),
+            commands: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct DictationCommand {
+    /// Spoken name after the trigger, e.g. "email kantor".
+    pub name: String,
+    /// Fixed text typed when the command is recognized (may contain newlines).
+    pub text: String,
+}
+
+impl DictationConfig {
+    /// Trim, lowercase, dedupe and bound the dictation config. Returns warnings.
+    pub fn normalized(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        self.keys = self.keys.trim().to_ascii_lowercase();
+        self.max_seconds = self.max_seconds.clamp(10, 3600);
+        self.trigger = self
+            .trigger
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if self.trigger.is_empty() {
+            self.trigger = "ketik".into();
+        }
+        let mut seen: Vec<String> = Vec::new();
+        let mut commands: Vec<DictationCommand> = Vec::new();
+        for c in &self.commands {
+            let name = c
+                .name
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            if name.is_empty() || c.text.is_empty() {
+                continue;
+            }
+            if seen.iter().any(|s| s == &name) {
+                warnings.push(format!("perintah kustom ganda diabaikan: {name}"));
+                continue;
+            }
+            seen.push(name.clone());
+            commands.push(DictationCommand {
+                name,
+                text: c.text.clone(),
+            });
+            if commands.len() >= 500 {
+                break;
+            }
+        }
+        self.commands = commands;
+        warnings
+    }
+
+    /// Custom vocabulary additions for Gemini Live so the trigger + command
+    /// names are recognized correctly.
+    pub fn vocabulary_additions(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.trigger.trim().is_empty() {
+            return out;
+        }
+        out.push(self.trigger.clone());
+        for c in &self.commands {
+            if !c.name.trim().is_empty() {
+                out.push(format!("{} {}", self.trigger, c.name));
+            }
+        }
+        out
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BackupConfig {
@@ -1452,5 +1556,54 @@ mod tests {
         let back: Config = toml::from_str(&text).expect("deserialize config");
         assert_eq!(back.llm.max_tool_iterations, 999);
         assert_eq!(back.llm.request_timeout_s, 3600);
+    }
+
+    #[test]
+    fn dictation_config_defaults_roundtrip_and_normalizes() {
+        let d = DictationConfig::default();
+        assert!(d.enabled);
+        assert_eq!(d.keys, "lalt+lsuper");
+        assert_eq!(d.trigger, "ketik");
+        assert!(d.voice_commands);
+        assert!(d.commands.is_empty());
+
+        let mut c = Config::default();
+        c.dictation.commands = vec![
+            DictationCommand {
+                name: "  Email   Kantor ".into(),
+                text: "a@b.id".into(),
+            },
+            DictationCommand {
+                name: "email kantor".into(),
+                text: "dup".into(),
+            },
+            DictationCommand {
+                name: "".into(),
+                text: "x".into(),
+            },
+            DictationCommand {
+                name: "kosong".into(),
+                text: "".into(),
+            },
+        ];
+        c.dictation.trigger = "  Ketik  ".into();
+        c.dictation.keys = " LALT+LSUPER ".into();
+        c.dictation.max_seconds = 5;
+        let warn = c.dictation.normalized();
+        assert_eq!(c.dictation.trigger, "ketik");
+        assert_eq!(c.dictation.keys, "lalt+lsuper");
+        assert_eq!(c.dictation.max_seconds, 10);
+        assert_eq!(c.dictation.commands.len(), 1);
+        assert_eq!(c.dictation.commands[0].name, "email kantor");
+        assert!(c.dictation.commands[0].text == "a@b.id");
+        assert!(!warn.is_empty());
+        assert!(c
+            .dictation
+            .vocabulary_additions()
+            .contains(&"ketik email kantor".to_string()));
+
+        let text = toml::to_string(&c).expect("serialize");
+        let back: Config = toml::from_str(&text).expect("deserialize");
+        assert_eq!(back.dictation, c.dictation);
     }
 }

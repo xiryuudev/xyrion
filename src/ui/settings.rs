@@ -313,6 +313,7 @@ impl SettingsUi {
             }
         }
         d.voice.stt_vocabulary = seen_vocab;
+        let _dict_warnings = d.dictation.normalized();
         d.audio.wake_engine = wake_train::normalize_wake_engine(&d.audio.wake_engine).to_string();
         d.audio.wake_kws_threshold = if d.audio.wake_kws_threshold.is_finite() {
             d.audio.wake_kws_threshold.clamp(0.05, 0.8)

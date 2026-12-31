@@ -50,6 +50,7 @@ fn tab_glyph(tab: Tab) -> &'static str {
         Tab::Inbox => "✉",
         Tab::Jobs => "◔",
         Tab::Settings => "⚙",
+        Tab::Kamus => "▤",
     }
 }
 
@@ -83,6 +84,7 @@ fn build_items(c: &Ctx) -> Vec<Item> {
         (Tab::Inbox, tr(c, "Inbox", "Inbox")),
         (Tab::Jobs, tr(c, "Terjadwal", "Jobs")),
         (Tab::Settings, tr(c, "Pengaturan", "Settings")),
+        (Tab::Kamus, tr(c, "Kamus", "Dictionary")),
     ];
     for (t, label) in tabs {
         items.push(Item {

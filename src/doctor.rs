@@ -157,6 +157,7 @@ pub fn run(paths: &AppPaths, cfg: &Config) -> Vec<CheckItem> {
     items.extend(check_documents(cfg));
     items.push(check_niri());
     items.push(check_ydotool());
+    items.push(check_dictation(cfg));
     items.push(check_absptr());
     items.push(check_playerctl());
     items.extend(disk_checks(paths, false));
@@ -1882,6 +1883,64 @@ fn check_ydotool() -> CheckItem {
         None => warn("ydotool", "ydotool not found in PATH").with_hint(
             "install ydotool for keyboard/mouse fallback (computer_use); pointer moves alone can use xyrion-absptr",
         ),
+    }
+}
+
+fn check_dictation(cfg: &Config) -> CheckItem {
+    let d = &cfg.dictation;
+    if !d.enabled {
+        return skip(
+            "dikte",
+            "dictation disabled in config ([dictation] enabled=false)",
+        );
+    }
+    let key_ok = crate::hold_key::parse_hold_keys(&d.keys)
+        .ok()
+        .flatten()
+        .is_some();
+    let sock_ok = std::env::var("YDOTOOL_SOCKET")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| runtime_dir().join(".ydotool_socket"))
+        .exists();
+    let bin = find_binary("ydotool");
+    let keymap = crate::dictation::typing::Keymap::detect();
+    let layout = crate::dictation::typing::detect_layout();
+    let layout_txt = if layout.1.is_empty() {
+        layout.0.clone()
+    } else {
+        format!("{}/{}", layout.0, layout.1)
+    };
+    if !key_ok {
+        return warn("dikte", format!("keybind tidak valid: {:?}", d.keys)).with_hint(
+            "perbaiki [dictation] keys di config.toml atau tab Kamus (mis. lalt+lsuper)",
+        );
+    }
+    match (bin, sock_ok, keymap) {
+        (Some(p), true, Ok(_)) => ok(
+            "dikte",
+            format!(
+                "siap: {} · keybind {} · layout {} · {} perintah kustom · trigger {:?}",
+                p.display(),
+                d.keys,
+                layout_txt,
+                d.commands.len(),
+                d.trigger
+            ),
+        ),
+        (Some(p), true, Err(e)) => warn(
+            "dikte",
+            format!("ydotool {} siap, tetapi keymap xkb gagal: {e}", p.display()),
+        )
+        .with_hint("pastikan libxkbcommon terpasang"),
+        (Some(p), false, _) => warn(
+            "dikte",
+            format!("ydotool {} ada, tetapi ydotoold socket tidak ditemukan", p.display()),
+        )
+        .with_hint("jalankan `ydotoold` (socket $XDG_RUNTIME_DIR/.ydotool_socket); dikte akan berhenti dengan error saat mulai tanpa daemon"),
+        (None, _, _) => warn("dikte", "ydotool tidak ditemukan di PATH")
+            .with_hint("install ydotool atau nonaktifkan [dictation] enabled=false"),
     }
 }
 

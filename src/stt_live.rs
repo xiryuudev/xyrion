@@ -527,6 +527,259 @@ fn drain(
     }
 }
 
+/// Event emitted by [`stream_events`] for dictation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveSttEvent {
+    /// Speculative interim text for the current speech segment (replaces the
+    /// previous interim for that segment).
+    Interim(String),
+    /// A finalized segment (`inputTranscription`); committed to the transcript.
+    Final(String),
+}
+
+/// Streaming transcription session that surfaces every interim revision and
+/// every final segment separately (for live dictation). It has the same wire
+/// protocol and audio pumping as [`transcribe_live`], but does not merge
+/// segments and does not return early on a final.
+///
+/// * `setup_ok` receives `true` once the server confirmed setup.
+/// * `on_event` is called from the caller's thread for each interim/final.
+/// * Returns `Ok(())` after `audioStreamEnd` + a short drain window (or when
+///   `cancel` is set).
+pub fn stream_events(
+    cfg: &LiveConfig,
+    rx: Receiver<Vec<f32>>,
+    cancel: &AtomicBool,
+    on_event: &mut dyn FnMut(LiveSttEvent),
+) -> Result<(), String> {
+    if !cfg.is_available() {
+        return Err("Gemini Live tidak tersedia (API key kosong)".into());
+    }
+    let url = cfg.endpoint();
+    let mut request: tungstenite::handshake::client::Request =
+        tungstenite::client::IntoClientRequest::into_client_request(url.as_str())
+            .map_err(|e| format!("Gemini Live request invalid: {e}"))?;
+    request
+        .headers_mut()
+        .insert("User-Agent", "Mozilla/5.0 (Xyrion)".parse().unwrap());
+    let debug = std::env::var("XYRION_STT_LIVE_DEBUG")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false);
+    let (mut ws, _) = connect(request).map_err(|e| format!("Gemini Live connect gagal: {e}"))?;
+    set_read_timeout(ws.get_ref(), Some(Duration::from_millis(25)))
+        .map_err(|e| format!("Gemini Live set read timeout gagal: {e}"))?;
+    let _ = ws.get_mut().set_nodelay(true);
+    send_json(&mut ws, &build_setup(cfg))?;
+
+    // Wait for setupComplete.
+    let setup_deadline = Instant::now() + cfg.setup_timeout.max(Duration::from_millis(200));
+    let mut setup_ok = false;
+    while Instant::now() < setup_deadline {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("dibatalkan".into());
+        }
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                if debug {
+                    eprintln!("[live-events-setup] {text}");
+                }
+                if drain_message_events(&text, false, on_event)? {
+                    setup_ok = true;
+                    break;
+                }
+            }
+            Ok(Message::Binary(data)) => {
+                let text = String::from_utf8_lossy(&data).to_string();
+                if drain_message_events(&text, false, on_event)? {
+                    setup_ok = true;
+                    break;
+                }
+            }
+            Ok(Message::Close(_)) => return Err("Gemini Live menutup koneksi saat setup".into()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("Gemini Live setup gagal: {e}")),
+        }
+    }
+    if !setup_ok {
+        return Err("Gemini Live setup timeout".into());
+    }
+
+    let mut pending: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES * 2);
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("dibatalkan".into());
+        }
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(chunk) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                push_samples(&mut ws, &mut pending, &chunk)?;
+                drain_events(&mut ws, on_event)?;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                drain_events(&mut ws, on_event)?;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if !pending.is_empty() {
+        send_audio(&mut ws, &pending)?;
+        pending.clear();
+    }
+    let end = json!({"realtimeInput": {"audioStreamEnd": true}});
+    send_json(&mut ws, &end)?;
+
+    let deadline = Instant::now() + cfg.final_timeout.max(Duration::from_millis(250));
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("dibatalkan".into());
+        }
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                if debug {
+                    eprintln!("[live-events-final] {text}");
+                }
+                if drain_message_events(&text, false, on_event)? {
+                    // Drain trailing frames: stop after ~300 ms of quiet, at
+                    // most the final_timeout budget (capped at 800 ms).
+                    let max_wait = cfg
+                        .final_timeout
+                        .min(Duration::from_millis(800))
+                        .max(Duration::from_millis(100));
+                    let hard_deadline = Instant::now() + max_wait;
+                    let mut quiet_since = Instant::now();
+                    while Instant::now() < hard_deadline {
+                        if quiet_since.elapsed() >= Duration::from_millis(300) {
+                            break;
+                        }
+                        match ws.read() {
+                            Ok(Message::Text(t)) => {
+                                if drain_message_events(&t, false, on_event)? {
+                                    quiet_since = Instant::now();
+                                }
+                            }
+                            Ok(Message::Binary(d)) => {
+                                let t = String::from_utf8_lossy(&d).to_string();
+                                if drain_message_events(&t, false, on_event)? {
+                                    quiet_since = Instant::now();
+                                }
+                            }
+                            Err(tungstenite::Error::Io(e))
+                                if e.kind() == ErrorKind::WouldBlock
+                                    || e.kind() == ErrorKind::TimedOut =>
+                            {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(_) => break,
+                            _ => {}
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            Ok(Message::Binary(data)) => {
+                let text = String::from_utf8_lossy(&data).to_string();
+                if drain_message_events(&text, false, on_event)? {
+                    return Ok(());
+                }
+            }
+            Ok(Message::Close(_)) => break,
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("Gemini Live final gagal: {e}")),
+        }
+    }
+    Ok(())
+}
+
+fn drain_events(
+    ws: &mut WebSocket<MaybeTlsStream<std::net::TcpStream>>,
+    on_event: &mut dyn FnMut(LiveSttEvent),
+) -> Result<(), String> {
+    loop {
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                drain_message_events(&text, false, on_event)?;
+            }
+            Ok(Message::Binary(data)) => {
+                let text = String::from_utf8_lossy(&data).to_string();
+                drain_message_events(&text, false, on_event)?;
+            }
+            Ok(Message::Close(_)) => return Err("Gemini Live menutup koneksi".into()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
+            {
+                return Ok(())
+            }
+            Err(e) => return Err(format!("Gemini Live baca gagal: {e}")),
+        }
+    }
+}
+
+/// Parse one server message into interim/final events. Returns `Ok(true)` when
+/// setup completed (or a final was seen), `Ok(false)` otherwise.
+fn drain_message_events(
+    text: &str,
+    setup_only: bool,
+    on_event: &mut dyn FnMut(LiveSttEvent),
+) -> Result<bool, String> {
+    let value: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+    if let Some(err) = value.get("error") {
+        return Err(format!("Gemini Live error: {err}"));
+    }
+    if value.get("setupComplete").is_some() || value.get("setup_complete").is_some() {
+        return Ok(true);
+    }
+    if setup_only {
+        return Ok(false);
+    }
+    let content = value
+        .get("serverContent")
+        .or_else(|| value.get("server_content"));
+    let Some(content) = content else {
+        return Ok(false);
+    };
+    let mut saw_final = false;
+    if let Some(interim) = content
+        .get("interimInputTranscription")
+        .or_else(|| content.get("interim_input_transcription"))
+    {
+        if let Some(t) = interim.get("text").and_then(|t| t.as_str()) {
+            let t = t.trim();
+            if !t.is_empty() {
+                on_event(LiveSttEvent::Interim(t.to_string()));
+            }
+        }
+    }
+    if let Some(final_part) = content
+        .get("inputTranscription")
+        .or_else(|| content.get("input_transcription"))
+    {
+        if let Some(t) = final_part.get("text").and_then(|t| t.as_str()) {
+            let t = t.trim();
+            if !t.is_empty() {
+                on_event(LiveSttEvent::Final(t.to_string()));
+                saw_final = true;
+            }
+        }
+    }
+    Ok(saw_final)
+}
+
 fn set_read_timeout(
     stream: &MaybeTlsStream<std::net::TcpStream>,
     timeout: Option<Duration>,
@@ -761,5 +1014,59 @@ mod tests {
             "final interim must include all segments: {interims:?}"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn stream_events_emits_interim_revisions_and_finals_separately() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let _setup = wait_messages(&mut ws, 1);
+            ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()))
+                .unwrap();
+            // Interim revisions + two finals.
+            ws.send(Message::Text(
+                r#"{"serverContent":{"interimInputTranscription":{"text":"halo"}}}"#.into(),
+            ))
+            .unwrap();
+            ws.send(Message::Text(
+                r#"{"serverContent":{"interimInputTranscription":{"text":"halo dunia"}}}"#.into(),
+            ))
+            .unwrap();
+            ws.send(Message::Text(
+                r#"{"serverContent":{"inputTranscription":{"text":"halo dunia"}}}"#.into(),
+            ))
+            .unwrap();
+            ws.send(Message::Text(
+                r#"{"serverContent":{"interimInputTranscription":{"text":"apa kabar"}}}"#.into(),
+            ))
+            .unwrap();
+            ws.send(Message::Text(
+                r#"{"serverContent":{"inputTranscription":{"text":"apa kabar"}}}"#.into(),
+            ))
+            .unwrap();
+            thread::sleep(Duration::from_millis(200));
+        });
+        let mut cfg = LiveConfig::default();
+        cfg.ws_url = Some(format!("ws://{addr}/ws"));
+        let (tx, rx) = mpsc::channel::<Vec<f32>>();
+        drop(tx); // no audio: stream ends immediately, events still drained
+        let cancel = AtomicBool::new(false);
+        let mut events: Vec<LiveSttEvent> = Vec::new();
+        stream_events(&cfg, rx, &cancel, &mut |ev| events.push(ev)).expect("stream");
+        server.join().unwrap();
+        assert!(events.contains(&LiveSttEvent::Interim("halo".into())));
+        assert!(events.contains(&LiveSttEvent::Interim("halo dunia".into())));
+        assert!(events.contains(&LiveSttEvent::Interim("apa kabar".into())));
+        assert!(events.contains(&LiveSttEvent::Final("halo dunia".into())));
+        assert!(events.contains(&LiveSttEvent::Final("apa kabar".into())));
+        // Finals are emitted as-is (not merged) for the dictation engine.
+        let finals: Vec<&LiveSttEvent> = events
+            .iter()
+            .filter(|e| matches!(e, LiveSttEvent::Final(_)))
+            .collect();
+        assert_eq!(finals.len(), 2);
     }
 }

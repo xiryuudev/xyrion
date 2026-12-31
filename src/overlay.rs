@@ -1308,7 +1308,7 @@ fn set_pin(shared: &Shared, pin: bool) -> Result<(), String> {
 /// v0.18: the orb overlay is always active alongside the dashboard (compact
 /// mode removed); returns `true` when the overlay is unavailable.
 pub fn sync_orb(shared: &Shared) -> bool {
-    let (overlay_enabled, orb_enabled, auto_hide, pinned, orb_visible, state) = {
+    let (overlay_enabled, orb_enabled, auto_hide, pinned, orb_visible, state, dictating) = {
         let s = shared.lock().unwrap_or_else(|p| p.into_inner());
         (
             s.config.overlay.enabled,
@@ -1317,6 +1317,7 @@ pub fn sync_orb(shared: &Shared) -> bool {
             s.config.ui.orb_pin,
             s.overlay.orb_visible,
             s.state,
+            s.dictating,
         )
     };
     if !overlay_enabled || !orb_enabled {
@@ -1359,11 +1360,18 @@ pub fn sync_orb(shared: &Shared) -> bool {
             return true;
         }
     }
-    let real_active = is_active_state(state);
+    let real_active = is_active_state(state) || dictating;
     // Keep the "acting" choreography (glide/tether/arrival) alive for its hold
     // window instead of snapping the orb back to idle on the next frame.
     let acting = !real_active && is_acting();
-    let mapped = if acting { "acting" } else { map_state(state) };
+    let mapped = if dictating && state == AssistantState::Idle {
+        // v0.25: dictation owns the listening orb state + "Mendikte…" label.
+        "listening"
+    } else if acting {
+        "acting"
+    } else {
+        map_state(state)
+    };
     let active = real_active || acting;
     if active {
         touch_active();
@@ -1672,6 +1680,86 @@ pub fn orb_cli(arg: &str, shared: &Shared, _tx: &BackendTx) -> Result<String, St
         }
         other => Err(format!("orb: perintah tidak dikenal '{other}' (show|hide|toggle|pin|unpin|reset|act|bubble|state|status|caption)")),
     }
+}
+
+/// v0.25 dictation: show the orb in the "listening" (active) state with a
+/// "Mendikte..." label and (when non-empty) the live typed preview as a sticky
+/// caption. Best-effort: overlay/QML errors are ignored.
+pub fn dictation_indicator(shared: &Shared, active: bool, preview: &str) {
+    if active {
+        let (pinned, auto_hide_ms, size) = {
+            let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                s.overlay.orb_pinned || s.config.ui.orb_pin,
+                s.config.ui.orb_auto_hide_ms,
+                s.config.ui.orb_size,
+            )
+        };
+        if orb_overlay_enabled(shared) {
+            if ensure_started(shared).is_ok() {
+                let action = {
+                    let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+                    if s.overlay.orb_visible {
+                        "state"
+                    } else {
+                        "show"
+                    }
+                };
+                let _ = request(
+                    "orb",
+                    json!({
+                        "action": action,
+                        "state": "listening",
+                        "say": "Mendikte…",
+                        "pinned": pinned,
+                        "auto_hide_ms": auto_hide_ms,
+                        "size": size,
+                    }),
+                    Duration::from_millis(1200),
+                );
+                with_shared(shared, |s| {
+                    s.overlay.orb_visible = true;
+                    s.overlay.orb_state = "listening".into();
+                });
+                let caption_text = if preview.trim().is_empty() {
+                    "Mendikte…"
+                } else {
+                    preview.trim()
+                };
+                let _ = orb_caption(shared, "interim", caption_text, None);
+            }
+        }
+        with_shared(shared, |s| {
+            s.dictating = true;
+            s.dictation_preview = preview.to_string();
+            s.status = "Mendikte...".into();
+        });
+    } else {
+        with_shared(shared, |s| {
+            s.dictating = false;
+            s.dictation_preview.clear();
+            if s.status == "Mendikte..." {
+                s.status = "Siap".into();
+            }
+        });
+        if orb_overlay_enabled(shared) {
+            orb_caption_hide(shared, 0);
+            let _ = set_orb_state(shared, "idle");
+        }
+    }
+}
+
+/// v0.25 dictation: flash an error/notice on the orb caption and stop the
+/// active indicator. Best-effort.
+pub fn dictation_notice(shared: &Shared, text: &str, error: bool) {
+    dictation_indicator(shared, false, "");
+    if orb_overlay_enabled(shared) && ensure_started(shared).is_ok() {
+        let role = if error { "interim" } else { "user" };
+        let _ = orb_caption(shared, role, text, Some(5000));
+    }
+    crate::state::with_shared(shared, |s| {
+        s.toast(text.to_string(), error);
+    });
 }
 
 /// Hide the orb (used by wake rejection to make false triggers disappear fast,

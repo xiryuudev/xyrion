@@ -335,6 +335,8 @@ fn run_gui(paths: &AppPaths, autostart: bool) -> ExitCode {
     xyrion::voice::spawn_wake_listener(shared.clone(), paths.clone(), tx.clone());
     // Global hold-to-talk hotkey (config `[audio] hold_keys`, default lctrl+lalt).
     xyrion::hold_key::spawn_listener(shared.clone(), tx.clone());
+    // v0.25 Mode Dikte: global hotkey -> Live streaming STT -> ydotool typing.
+    xyrion::dictation::spawn(shared.clone(), paths.clone(), tx.clone());
     // Orb overlay: prewarm the Quickshell process in `window_mode="orb"` so the
     // first summon is fast (no-op in compact/full or when disabled).
     xyrion::overlay::prewarm(&shared);

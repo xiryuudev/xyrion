@@ -13,7 +13,7 @@ use super::chat::ChatUi;
 use super::sessions::SessionsUi;
 use super::{orb, theme, widgets, Ctx, Tab};
 
-pub fn tabs() -> [(Tab, &'static str); 9] {
+pub fn tabs() -> [(Tab, &'static str); 10] {
     [
         (Tab::Chat, "tab_chat"),
         (Tab::Sessions, "tab_sessions"),
@@ -24,6 +24,7 @@ pub fn tabs() -> [(Tab, &'static str); 9] {
         (Tab::Inbox, "tab_inbox"),
         (Tab::Jobs, "tab_jobs"),
         (Tab::Settings, "tab_settings"),
+        (Tab::Kamus, "tab_kamus"),
     ]
 }
 
@@ -38,6 +39,7 @@ fn tab_glyph(tab: Tab) -> &'static str {
         Tab::Inbox => "✉",
         Tab::Jobs => "◔",
         Tab::Settings => "⚙",
+        Tab::Kamus => "▤",
     }
 }
 

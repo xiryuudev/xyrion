@@ -830,6 +830,10 @@ pub struct SharedState {
     /// v0.15 Gemini Live assistant transcript while the model is speaking.
     /// Shown as a live caption in chat/orb, cleared when the turn ends.
     pub assistant_interim: String,
+    /// v0.25 dictation (hold-to-type): true while a dictation session is live.
+    pub dictating: bool,
+    /// Live preview text of the current dictation session (shown in orb caption).
+    pub dictation_preview: String,
     /// One-time notice when automatic screen context fell back to OCR because
     /// the active profile has no vision support.
     pub screen_fallback_notified: bool,
@@ -894,6 +898,8 @@ impl SharedState {
             wake_save_request: None,
             voice_interim: String::new(),
             assistant_interim: String::new(),
+            dictating: false,
+            dictation_preview: String::new(),
             screen_fallback_notified: false,
             overlay: OverlayState::default(),
             wake_paused_until: None,

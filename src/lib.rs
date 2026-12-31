@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod config;
 pub mod cursor;
 pub mod db;
+pub mod dictation;
 pub mod doctor;
 pub mod files;
 pub mod hold_key;

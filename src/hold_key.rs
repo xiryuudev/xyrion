@@ -34,6 +34,11 @@ impl HoldKeySpec {
     pub fn key_count(&self) -> usize {
         self.keys.len()
     }
+
+    /// The evdev key codes in this combo (for the dictation listener).
+    pub fn codes(&self) -> &[u16] {
+        &self.keys
+    }
 }
 
 /// Parse `lctrl+lalt`-style combo. Empty renders `Ok(None)` (disabled).
@@ -54,8 +59,8 @@ pub fn parse_hold_keys(raw: &str) -> Result<Option<HoldKeySpec>, String> {
             "ralt" => 100,
             "lshift" | "shift" => 42,
             "rshift" => 54,
-            "lmeta" | "meta" | "super" | "win" => 125,
-            "rmeta" => 126,
+            "lmeta" | "meta" | "super" | "lsuper" | "win" | "lwin" => 125,
+            "rmeta" | "rsuper" | "rwin" => 126,
             _ => {
                 return Err(format!(
                     "tombol hold_keys tidak dikenal: {:?} (pakai lctrl, lalt, lshift, lmeta, rctrl, ralt, rshift, rmeta)",

@@ -245,7 +245,8 @@ pub fn record_utterance_for_live(
     finish: Arc<AtomicBool>,
     live_tx: mpsc::Sender<Vec<f32>>,
 ) -> Result<Vec<f32>, String> {
-    let result = record_utterance_inner(shared, audio, Some(&finish), Some(live_tx), false);
+    let result =
+        record_utterance_inner(shared, audio, Some(&finish), Some(live_tx), false, 0, false);
     set_level(shared, 0.0);
     result
 }
@@ -258,8 +259,34 @@ pub fn record_utterance_until(
 ) -> Result<Vec<f32>, String> {
     // Kept for API symmetry with the other voice entry points; recording needs no paths.
     let _ = paths;
-    let result = record_utterance_inner(shared, audio, Some(&finish), None, false);
+    let result = record_utterance_inner(shared, audio, Some(&finish), None, false, 0, false);
     // Always leave the orb at rest, including on errors and cancellation.
+    set_level(shared, 0.0);
+    result
+}
+
+/// v0.25 dictation: continuously record and tee 16 kHz mono chunks to
+/// `live_tx` until `finish` is set, cancelled, or `max_ms` elapses. Unlike the
+/// hold-to-talk recorder, this never stops on silence, never rejects audio
+/// just because the VAD saw no speech (the Live stream may still have words),
+/// and returns the captured audio for the batch-STT fallback.
+pub fn record_dictation_until(
+    shared: &Shared,
+    audio: &AudioConfig,
+    finish: Arc<AtomicBool>,
+    live_tx: mpsc::Sender<Vec<f32>>,
+    max_ms: u64,
+) -> Result<Vec<f32>, String> {
+    let max_ms = max_ms.max(5_000);
+    let result = record_utterance_inner(
+        shared,
+        audio,
+        Some(&finish),
+        Some(live_tx),
+        true,
+        max_ms,
+        true,
+    );
     set_level(shared, 0.0);
     result
 }
@@ -355,7 +382,15 @@ pub fn record_utterance_live_until(
     let _ = paths;
     let live_cfg = live_stt_config_for(voice);
     let Some(cfg) = live_cfg else {
-        let samples = record_utterance_inner(shared, audio, Some(&finish), None, hold)?;
+        let samples = record_utterance_inner(
+            shared,
+            audio,
+            Some(&finish),
+            None,
+            hold,
+            HOLD_MAX_RECORD_MS,
+            false,
+        )?;
         set_level(shared, 0.0);
         return Ok(LiveCapture {
             samples,
@@ -395,7 +430,15 @@ pub fn record_utterance_live_until(
         });
     if spawned.is_err() {
         // Live thread could not start: record without it, batch STT still works.
-        let samples = record_utterance_inner(shared, audio, Some(&finish), None, hold)?;
+        let samples = record_utterance_inner(
+            shared,
+            audio,
+            Some(&finish),
+            None,
+            hold,
+            HOLD_MAX_RECORD_MS,
+            false,
+        )?;
         set_level(shared, 0.0);
         return Ok(LiveCapture {
             samples,
@@ -404,7 +447,15 @@ pub fn record_utterance_live_until(
         });
     }
 
-    let recorded = record_utterance_inner(shared, audio, Some(&finish), Some(pcm_tx), hold);
+    let recorded = record_utterance_inner(
+        shared,
+        audio,
+        Some(&finish),
+        Some(pcm_tx),
+        hold,
+        HOLD_MAX_RECORD_MS,
+        false,
+    );
     set_level(shared, 0.0);
     let samples = recorded?;
     if samples.is_empty() {
@@ -1057,6 +1108,8 @@ fn record_should_stop(
     max_record_ms: u64,
 ) -> bool {
     if hold {
+        // Hold-to-talk ignores silence and audio.max_record_ms; it ends at
+        // the fixed 60 s safety cap.
         return elapsed_ms >= HOLD_MAX_RECORD_MS;
     }
     (has_speech && since_speech_ms >= silence_ms)
@@ -1070,6 +1123,8 @@ fn record_utterance_inner(
     finish: Option<&AtomicBool>,
     live_tx: Option<mpsc::Sender<Vec<f32>>>,
     hold: bool,
+    hold_max_ms: u64,
+    dictation: bool,
 ) -> Result<Vec<f32>, String> {
     let host = cpal::default_host();
     let device = select_input_device(&host, &audio.input_device)?;
@@ -1232,14 +1287,19 @@ fn record_utterance_inner(
             break false;
         }
 
-        if record_should_stop(
-            hold,
-            has_speech,
-            now.duration_since(last_speech).as_millis() as u64,
-            elapsed.as_millis() as u64,
-            silence_ms,
-            max_record_ms,
-        ) {
+        let stop = if dictation {
+            elapsed.as_millis() as u64 >= hold_max_ms
+        } else {
+            record_should_stop(
+                hold,
+                has_speech,
+                now.duration_since(last_speech).as_millis() as u64,
+                elapsed.as_millis() as u64,
+                silence_ms,
+                max_record_ms,
+            )
+        };
+        if stop {
             break false;
         }
     };
@@ -1269,7 +1329,9 @@ fn record_utterance_inner(
     }
     // `finish_requested` only shortens a recording that already contains speech;
     // pressing Enter on a silent recording must not transcribe ambient noise.
-    if cancelled || !has_speech {
+    // Dictation keeps its audio regardless of VAD so the Live/batch fallback
+    // still gets everything that was said.
+    if cancelled || (!has_speech && !dictation) {
         return Ok(Vec::new());
     }
 
@@ -1284,7 +1346,7 @@ fn record_utterance_inner(
     }
     let trim_threshold = (effective_threshold * 0.55).max(0.006);
     let trimmed = trim_near_silence(&mono_16k, TARGET_SAMPLE_RATE, trim_threshold);
-    if trimmed.len() < MIN_UTTERANCE_SAMPLES {
+    if trimmed.len() < MIN_UTTERANCE_SAMPLES && !dictation {
         return Ok(Vec::new());
     }
     Ok(trimmed)

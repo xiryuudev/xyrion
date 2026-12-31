@@ -15,6 +15,7 @@ pub mod icon;
 pub mod inbox;
 pub mod input;
 pub mod jobs;
+pub mod kamus;
 pub mod markdown;
 pub mod media;
 pub mod memory;
@@ -225,6 +226,7 @@ pub enum Tab {
     Inbox,
     Jobs,
     Settings,
+    Kamus,
 }
 
 impl Tab {
@@ -238,6 +240,7 @@ impl Tab {
             "inbox" => Tab::Inbox,
             "jobs" | "job" | "terjadwal" => Tab::Jobs,
             "settings" | "pengaturan" => Tab::Settings,
+            "kamus" | "dictionary" | "dict" => Tab::Kamus,
             _ => Tab::Chat,
         }
     }
@@ -270,6 +273,7 @@ fn tab_key(tab: Tab) -> &'static str {
         Tab::Inbox => "tab_inbox",
         Tab::Jobs => "tab_jobs",
         Tab::Settings => "tab_settings",
+        Tab::Kamus => "tab_kamus",
     }
 }
 
@@ -385,7 +389,7 @@ impl Snapshot {
                     snap.facts = s.facts.clone();
                     snap.notes = s.notes.clone();
                 }
-                Tab::Jobs | Tab::Inbox | Tab::Settings => {}
+                Tab::Jobs | Tab::Inbox | Tab::Settings | Tab::Kamus => {}
             }
         }
         snap
@@ -445,6 +449,7 @@ pub struct App {
     memory: memory::MemoryUi,
     jobs: jobs::JobsUi,
     settings: settings::SettingsUi,
+    kamus: kamus::KamusUi,
     overlay: OverlayUi,
     shot: Option<ShotState>,
     tray: tray::TrayState,
@@ -533,6 +538,7 @@ impl App {
             memory: memory::MemoryUi::default(),
             jobs: jobs::JobsUi::default(),
             settings: settings::SettingsUi::new(&cfg),
+            kamus: kamus::KamusUi::default(),
             overlay: OverlayUi::default(),
             shot,
             tray,
@@ -1173,6 +1179,7 @@ impl eframe::App for App {
                         Tab::Inbox => inbox::show(ui, &c),
                         Tab::Jobs => jobs::show(ui, &c, &mut self.jobs),
                         Tab::Settings => settings::show(ui, &c, &mut self.settings),
+                        Tab::Kamus => kamus::show(ui, &c, &mut self.kamus),
                     });
             });
 
