@@ -190,6 +190,7 @@ fn run_session(
     let mut last_preview_text = String::new();
 
     let started = Instant::now();
+    let now_ms = || started.elapsed().as_millis() as u64;
     let max_dur = Duration::from_millis(max_ms.saturating_add(1500));
     loop {
         // Stop requests (combo again / Esc / other key / click / focus change).
@@ -214,7 +215,7 @@ fn run_session(
                     if !t.trim().is_empty() {
                         live_text_seen = true;
                     }
-                    engine.on_interim(&t)
+                    engine.on_interim_at(&t, now_ms())
                 }
                 LiveSttEvent::Final(t) => {
                     live_text_seen = true;
@@ -235,6 +236,23 @@ fn run_session(
         }
         if stop_reason.is_some() {
             break;
+        }
+        // v0.25.1: execute a pending voice command (or guarded literal
+        // revision) once the interim has been unchanged for STABLE_MS, without
+        // waiting for the next word or the final segment.
+        let tick_step = engine.tick(now_ms());
+        if let Some(reason) = apply_step(shared, &mut writer, &tick_step, &mut typed_any) {
+            writer_failed = true;
+            stop_reason = Some(reason);
+            break;
+        }
+        if !tick_step.is_empty() {
+            send_preview(
+                shared,
+                engine.preview(),
+                &mut last_preview_text,
+                &mut last_preview_sent,
+            );
         }
         if let Ok(Err(e)) = live_res_rx.try_recv() {
             live_error = Some(e);
@@ -459,6 +477,26 @@ mod tests {
         cfg2.voice.stt_gemini_api_key.clear();
         cfg2.voice.stt_live = "off".into();
         assert!(live_stream_config(&cfg2).is_none());
+    }
+
+    #[test]
+    fn stable_timer_fires_command_without_final_or_next_word() {
+        // Mirrors the controller loop: interim arrives, no final, only ticks.
+        let mut cfg = crate::config::DictationConfig::default();
+        cfg.voice_commands = true;
+        let mut e = crate::dictation::engine::Engine::new(&cfg);
+        let _ = e.on_interim_at("satu dua tiga", 0);
+        assert_eq!(e.typed(), "satu dua tiga");
+        let step = e.on_interim_at("satu dua tiga hapus 2 kata", 100);
+        assert!(step.is_empty());
+        assert_eq!(e.typed(), "satu dua tiga");
+        // Before 300 ms of stability: nothing happens.
+        assert!(e.tick(250).is_empty());
+        // At 400 ms (300 ms after last change): executes.
+        let step = e.tick(400);
+        assert_eq!(step.backspaces, 9); // " tiga" + " dua"
+        assert_eq!(step.insert, "");
+        assert_eq!(e.typed(), "satu");
     }
 
     #[test]
